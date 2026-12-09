@@ -99,6 +99,7 @@ dependencies = [
  "dtls13-cookie",
  "dtls13-crypto",
  "dtls13-fragment",
+ "dtls13-handshake",
  "dtls13-keys",
  "dtls13-record",
 ]
@@ -152,6 +153,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dtls13-handshake"
+version = "0.0.0"
+dependencies = [
+ "dtls13-cert",
+ "dtls13-codec",
+ "dtls13-cookie",
+ "dtls13-crypto",
+ "dtls13-fragment",
+ "dtls13-keys",
+ "dtls13-record",
+ "dtls13-sim",
+ "proptest",
+]
+
+[[package]]
 name = "dtls13-keys"
 version = "0.0.0"
 dependencies = [
@@ -170,6 +186,10 @@ dependencies = [
  "dtls13-keys",
  "proptest",
 ]
+
+[[package]]
+name = "dtls13-sim"
+version = "0.0.0"
 
 [[package]]
 name = "dunce"

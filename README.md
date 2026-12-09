@@ -9,8 +9,10 @@ draft-ietf-tls-ecdhe-mlkem) on top of DTLS 1.3.
 provider traits with the aws-lc-rs provider (`dtls13-crypto`), key
 derivation (`dtls13-keys`), the record layer (`dtls13-record`), handshake
 fragmentation, flights and retransmission (`dtls13-fragment`), stateless
-cookies (`dtls13-cookie`) and certificates (`dtls13-cert`) exist so far;
-nothing here can run a handshake yet.**
+cookies (`dtls13-cookie`), certificates (`dtls13-cert`) and a first DTLS 1.3
+server (`dtls13-handshake`: the stateless acceptor and the server
+connection, tested with the network simulator `dtls13-sim`) exist so far.
+DTLS 1.2, the client side and X25519MLKEM768 are not there yet.**
 
 ## Why
 
@@ -63,6 +65,7 @@ the codec for a sniffer or a proxy, can depend on that crate alone.
 | `dtls13-keys` | Key derivation: the DTLS 1.2 PRF and the DTLS 1.3 key schedule |
 | `dtls13-cert` | Certificate selection and verification traits, with a webpki verifier |
 | `dtls13-handshake` | The sans-I/O handshake state machines and the stateless acceptor |
+| `dtls13-sim` | A deterministic network simulator for testing sans-I/O endpoints (loss, duplication, reordering, MTU changes, forgeries) |
 
 The core crates have no async runtime dependency; the crypto provider and the
 certificate verifier are traits that can be replaced.

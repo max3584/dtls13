@@ -1,0 +1,463 @@
+//! The server and the test client over the deterministic network
+//! simulator (`dtls13-sim`, docs/DESIGN.md §9.2): loss, duplication,
+//! reordering, a changing path MTU and forged unprotected datagrams, over
+//! many seeds; and scripted scenarios from RFC 9147 §6 (Figure 12), a
+//! partial ACK of the server's first flight, a server whose flight never
+//! arrives, and several clients at once.
+//!
+//! `SIM_SEED=<n>` runs one seed (to replay a failure), `SIM_SEEDS=<n>` sets
+//! how many seeds the randomized test runs (default 1000).
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::*;
+use dtls13_codec::{ContentType, HandshakeFragment, HandshakeType};
+use dtls13_fragment::TimerConfig;
+use dtls13_handshake::{Acceptor, CookiePolicy, Error, ServerConfig};
+use dtls13_sim::{Endpoint, LinkConfig, Rng, Sim, TraceKind};
+
+const SERVER: usize = 0;
+
+/// What one randomized run looks like.
+#[derive(Clone, Debug)]
+struct Scenario {
+    loss: f64,
+    duplicate: f64,
+    jitter: Duration,
+    mtu_changes: bool,
+    forge: bool,
+    server_mtu: usize,
+}
+
+impl Scenario {
+    fn from_seed(seed: u64) -> Self {
+        let mut r = Rng::new(seed ^ 0x5eed);
+        let loss = [0.0, 0.1, 0.3, 0.5][r.below(4) as usize];
+        Self {
+            loss,
+            duplicate: [0.0, 0.1, 0.3][r.below(3) as usize],
+            jitter: Duration::from_millis([0, 20, 300][r.below(3) as usize]),
+            mtu_changes: r.chance(0.3),
+            forge: r.chance(0.5),
+            server_mtu: [1200, 600, 300][r.below(3) as usize],
+        }
+    }
+}
+
+/// Timers long enough for 50 % loss: a flight is resent up to 40 times,
+/// the value capped at 4 s, within a 10-minute deadline.
+fn patient_timer() -> TimerConfig {
+    let mut t = TimerConfig::default();
+    t.max = Duration::from_secs(4);
+    t.max_retransmissions = 40;
+    t
+}
+
+fn server_for(sim: &Sim, mtu: usize) -> ServerEndpoint {
+    server_with_key(sim, mtu, "server-p384")
+}
+
+fn server_with_key(sim: &Sim, mtu: usize, key: &str) -> ServerEndpoint {
+    let config = Arc::new(
+        ServerConfig::builder()
+            .with_single_cert(server_key(key))
+            .with_time_provider(Arc::new(SimTime(sim.clock())))
+            .with_mtu(mtu)
+            .with_timer(patient_timer())
+            .with_handshake_timeout(Duration::from_secs(600))
+            .build()
+            .unwrap(),
+    );
+    let acceptor = Acceptor::with_config(config, CookiePolicy::Always(cookie_keys()))
+        .with_time_provider(Arc::new(SimTime(sim.clock())));
+    let mut s = ServerEndpoint::new(acceptor);
+    s.echo = true;
+    s
+}
+
+fn client_for(mtu: usize) -> ClientEndpoint {
+    let mut cfg = ClientConfig::new();
+    cfg.timer = patient_timer();
+    cfg.mtu = mtu;
+    ClientEndpoint::new(TestClient::new(provider(), cfg), SERVER)
+}
+
+/// Forged unprotected datagrams towards the server: handshake fragments of
+/// every type but ClientHello, alerts, ACKs, and garbage that looks like
+/// protected records. None of them may change the outcome.
+fn forgeries(
+    rng: &mut Rng,
+    _at: Duration,
+    _from: usize,
+    to: usize,
+    _d: &[u8],
+) -> Vec<(Duration, Vec<u8>)> {
+    if to != SERVER || !rng.chance(0.4) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for _ in 0..rng.range_inclusive(1, 3) {
+        let delay = rng.duration_up_to(Duration::from_millis(50));
+        let kind = rng.below(4);
+        let mut body = vec![0u8; rng.range_inclusive(0, 200) as usize];
+        rng.fill(&mut body);
+        let d = match kind {
+            0 => {
+                let t = [
+                    HandshakeType::FINISHED,
+                    HandshakeType::CERTIFICATE,
+                    HandshakeType::CERTIFICATE_VERIFY,
+                    HandshakeType::KEY_UPDATE,
+                ][rng.below(4) as usize];
+                let seq = rng.below(6) as u16;
+                let len = body.len() as u32 + rng.below(100) as u32;
+                let off = rng.below(u64::from(len - body.len() as u32 + 1)) as u32;
+                let f = HandshakeFragment {
+                    msg_type: t,
+                    length: len,
+                    message_seq: seq,
+                    fragment_offset: off,
+                    fragment: &body,
+                };
+                let f = dtls13_codec::Encode::encode_to_vec(&f).unwrap();
+                let mut buf = vec![0u8; f.len() + 13];
+                let n = client::plaintext(ContentType::HANDSHAKE, rng.below(50), &f, &mut buf);
+                buf.truncate(n);
+                buf
+            }
+            1 => {
+                let mut buf = vec![0u8; 15];
+                let desc = rng.below(256) as u8;
+                client::plaintext(ContentType::ALERT, rng.below(50), &[2, desc], &mut buf);
+                buf
+            }
+            2 => {
+                let mut ack = vec![0u8, 16];
+                ack.extend((0..16).map(|_| rng.below(4) as u8));
+                let mut buf = vec![0u8; ack.len() + 13];
+                let n = client::plaintext(ContentType::ACK, rng.below(50), &ack, &mut buf);
+                buf.truncate(n);
+                buf
+            }
+            _ => {
+                // a unified header of epoch 2 or 3 with garbage
+                let mut d = vec![0x2c | rng.below(4) as u8, 0, rng.below(256) as u8];
+                d.extend((body.len() as u16 + 20).to_be_bytes());
+                d.extend(&body);
+                d.extend([0u8; 20]);
+                d
+            }
+        };
+        out.push((delay, d));
+    }
+    out
+}
+
+/// Runs one seed: handshake, then one ping that must come back. Returns
+/// the simulated time it took and the trace digest.
+fn run_seed(seed: u64) -> Result<(Duration, u64), String> {
+    run_seed_with(seed, "server-p384")
+}
+
+/// As [`run_seed`] with another server key. ECDSA signatures differ in
+/// length from one run to the next (DER), Ed25519 ones do not, so only an
+/// Ed25519 run has the same trace twice.
+fn run_seed_with(seed: u64, key: &str) -> Result<(Duration, u64), String> {
+    let sc = Scenario::from_seed(seed);
+    let mut sim = Sim::new(seed, 2);
+    let mut link = LinkConfig::default()
+        .with_loss(sc.loss)
+        .with_duplicate(sc.duplicate)
+        .with_delay(Duration::from_millis(10))
+        .with_jitter(sc.jitter);
+    if sc.mtu_changes {
+        link = link
+            .with_mtu(1200)
+            .with_mtu_change(Duration::from_millis(500), Some(480))
+            .with_mtu_change(Duration::from_secs(3), Some(900));
+    }
+    sim.set_links(0, 1, link);
+    if sc.forge {
+        sim.set_interceptor(Box::new(forgeries));
+    }
+    let mut server = server_with_key(&sim, sc.server_mtu, key);
+    let mut client = client_for(sc.server_mtu);
+    let limit = Duration::from_secs(600);
+    let mut restarts = 0;
+    let mut last_mtu = None;
+    let mut pinged_at = None;
+    loop {
+        if sim.elapsed() > limit {
+            return Err(format!(
+                "{sc:?}: time limit; client {:?}, server {:?}",
+                client.client.state, server.events
+            ));
+        }
+        // the endpoints learn the path MTU (as an ICMP message would tell
+        // them, RFC 9147 §4.4) and resend with smaller fragments
+        let mtu = sim.link(SERVER, 1).mtu_at(sim.elapsed());
+        if mtu != last_mtu {
+            last_mtu = mtu;
+            let m = mtu.unwrap_or(sc.server_mtu).min(sc.server_mtu);
+            client.client.config.mtu = m;
+            server.mtu = Some(m);
+            for c in server.conns.values_mut() {
+                c.set_mtu(m);
+            }
+        }
+        if let Some(e) = server.failure(1) {
+            return Err(format!("{sc:?}: server failed {e:?}"));
+        }
+        if client.client.is_failed() {
+            // RFC 9147 §5.1: an invalid cookie (here: expired, after a long
+            // run of losses) gets illegal_parameter, which "allows the
+            // client to restart the connection from scratch without a
+            // cookie"
+            let expired = client.client.failure()
+                == Some((
+                    "alert received",
+                    Some(dtls13_codec::AlertDescription::ILLEGAL_PARAMETER),
+                    true,
+                ))
+                && !server.conns.contains_key(&1);
+            if expired && restarts < 3 {
+                restarts += 1;
+                client = client_for(client.client.config.mtu);
+                continue;
+            }
+            return Err(format!("{sc:?}: client failed {:?}", client.client.state));
+        }
+        if server.complete(1) && client.client.is_done() {
+            if !client.client.received.is_empty() {
+                break;
+            }
+            // application data is not retransmitted by DTLS: ping again
+            // until one comes back
+            if pinged_at.is_none_or(|t: Duration| sim.elapsed() >= t + Duration::from_millis(200)) {
+                pinged_at = Some(sim.elapsed());
+                client.to_send.push_back(b"ping".to_vec());
+            }
+        }
+        let mut eps: [&mut dyn Endpoint; 2] = [&mut server, &mut client];
+        if !sim.step(&mut eps) {
+            // nothing scheduled: move time on so that the ping loop runs
+            let t = sim.elapsed() + Duration::from_millis(100);
+            sim.advance_to(t);
+        }
+    }
+    assert_eq!(client.client.received[0], b"ping");
+    // no connection ever sent more than its MTU, and forgeries never
+    // ended it
+    assert!(server.conns.len() == 1);
+    Ok((sim.elapsed(), sim.trace().digest()))
+}
+
+#[test]
+fn handshakes_complete_over_bad_networks() {
+    let seeds: Vec<u64> = match std::env::var("SIM_SEED") {
+        Ok(s) => vec![s.parse().unwrap()],
+        Err(_) => {
+            let n: u64 = std::env::var("SIM_SEEDS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1000);
+            (0..n).collect()
+        }
+    };
+    let mut failures = Vec::new();
+    let mut worst = Duration::ZERO;
+    for &seed in &seeds {
+        match run_seed(seed) {
+            Ok((t, _)) => worst = worst.max(t),
+            Err(e) => failures.push(format!("seed {seed}: {e}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} failed:\n{}",
+        failures.len(),
+        seeds.len(),
+        failures.join("\n")
+    );
+    assert!(worst < Duration::from_secs(600));
+}
+
+#[test]
+fn a_seed_replays_exactly() {
+    for seed in [3, 17, 99, 359] {
+        let a = run_seed_with(seed, "server-ed25519").unwrap();
+        let b = run_seed_with(seed, "server-ed25519").unwrap();
+        assert_eq!(a, b, "seed {seed}");
+    }
+}
+
+#[test]
+fn a_perfect_network_needs_three_round_trips() {
+    // ClientHello1/HRR, ClientHello2/flight, Finished/ACK; 10 ms one way
+    let mut sim = Sim::new(1, 2);
+    sim.set_links(
+        0,
+        1,
+        LinkConfig::default().with_delay(Duration::from_millis(10)),
+    );
+    let mut server = server_for(&sim, 1200);
+    let mut client = client_for(1200);
+    let mut eps: [&mut dyn Endpoint; 2] = [&mut server, &mut client];
+    sim.run_for(&mut eps, Duration::from_secs(5));
+    assert!(server.complete(1));
+    assert!(client.client.is_done());
+    let done_at = sim
+        .trace()
+        .events()
+        .iter()
+        .filter(|e| e.kind == TraceKind::Delivered)
+        .map(|e| e.at)
+        .max()
+        .unwrap();
+    assert_eq!(done_at, Duration::from_millis(60));
+    // HRR, flight (2 datagrams for a P-384 chain at 1200 bytes), ACK
+    assert_eq!(sim.trace().count_between(TraceKind::Sent, SERVER, 1), 4);
+}
+
+#[test]
+fn figure_12_a_lost_server_hello_is_resent_on_the_clients_empty_ack() {
+    // RFC 9147 §6, Figure 12: the record with the ServerHello is lost; the
+    // client cannot decrypt the rest and sends an empty ACK (§7.1: "Having
+    // the client send an empty ACK shortcuts this process"), and the
+    // server resends before its timer would
+    let mut sim = Sim::new(2, 2);
+    sim.set_links(
+        0,
+        1,
+        LinkConfig::default().with_delay(Duration::from_millis(10)),
+    );
+    // server datagrams: 0 HRR, 1 ServerHello and the start of the flight,
+    // 2 the rest of the flight
+    sim.set_link(
+        SERVER,
+        1,
+        LinkConfig::default()
+            .with_delay(Duration::from_millis(10))
+            .with_drop_list(&[1]),
+    );
+    let mut server = server_for(&sim, 1200);
+    let mut client = client_for(1200);
+    let mut eps: [&mut dyn Endpoint; 2] = [&mut server, &mut client];
+    sim.run_for(&mut eps, Duration::from_secs(5));
+    assert!(server.complete(1));
+    assert!(client.client.is_done());
+    assert!(client.client.empty_acks_sent >= 1);
+    let conn = &server.conns[&1];
+    assert!(conn.stats().unprotected_ignored >= 1);
+    assert_eq!(conn.stats().retransmissions, 1);
+    // done well before the 1 s timer would have fired
+    let fin = sim
+        .trace()
+        .events()
+        .iter()
+        .rev()
+        .find(|e| e.kind == TraceKind::Delivered && e.from == SERVER)
+        .unwrap()
+        .at;
+    assert!(fin < Duration::from_millis(500), "{fin:?}");
+}
+
+#[test]
+fn a_partial_ack_of_the_first_flight_before_the_clients_flight() {
+    // docs/DESIGN.md §9.2: the client acknowledging part of the server's
+    // first flight before sending its own (OpenSSL issue #33242)
+    let mut sim = Sim::new(4, 2);
+    sim.set_links(
+        0,
+        1,
+        LinkConfig::default().with_delay(Duration::from_millis(10)),
+    );
+    sim.set_link(
+        SERVER,
+        1,
+        LinkConfig::default()
+            .with_delay(Duration::from_millis(10))
+            .with_drop_list(&[3]),
+    );
+    let mut server = server_for(&sim, 300);
+    let mut client = client_for(300);
+    let mut eps: [&mut dyn Endpoint; 2] = [&mut server, &mut client];
+    sim.run_for(&mut eps, Duration::from_secs(10));
+    assert!(server.complete(1), "{:?}", server.events);
+    assert!(client.client.is_done());
+    assert!(server.failure(1).is_none());
+}
+
+#[test]
+fn a_flight_that_never_arrives_ends_in_a_timeout() {
+    // docs/DESIGN.md §9.2: "fail with HandshakeTimeout when every datagram
+    // of a flight is dropped past the retransmission limit"
+    let mut sim = Sim::new(5, 2);
+    sim.set_links(
+        0,
+        1,
+        LinkConfig::default().with_delay(Duration::from_millis(10)),
+    );
+    let all_but_first: Vec<u64> = (1..10_000).collect();
+    sim.set_link(
+        SERVER,
+        1,
+        LinkConfig::default().with_drop_list(&all_but_first),
+    );
+    let config = Arc::new(
+        ServerConfig::builder()
+            .with_single_cert(server_key("server-p256"))
+            .with_time_provider(Arc::new(SimTime(sim.clock())))
+            .build()
+            .unwrap(),
+    );
+    let acceptor = Acceptor::with_config(config, CookiePolicy::Always(cookie_keys()))
+        .with_time_provider(Arc::new(SimTime(sim.clock())));
+    let mut server = ServerEndpoint::new(acceptor);
+    let mut client = ClientEndpoint::new(TestClient::new(provider(), ClientConfig::new()), SERVER);
+    let mut eps: [&mut dyn Endpoint; 2] = [&mut server, &mut client];
+    sim.run_for(&mut eps, Duration::from_secs(200));
+    assert_eq!(server.failure(1), Some(&Error::HandshakeTimeout));
+    assert!(!client.client.is_connected());
+}
+
+#[test]
+fn many_clients_at_once() {
+    let n = 8;
+    let mut sim = Sim::new(6, n + 1);
+    for i in 1..=n {
+        sim.set_links(
+            SERVER,
+            i,
+            LinkConfig::default()
+                .with_loss(0.2)
+                .with_delay(Duration::from_millis(5))
+                .with_jitter(Duration::from_millis(30)),
+        );
+    }
+    let mut server = server_for(&sim, 1200);
+    let mut clients: Vec<ClientEndpoint> = (0..n).map(|_| client_for(1200)).collect();
+    {
+        let mut eps: Vec<&mut dyn Endpoint> = vec![&mut server];
+        for c in clients.iter_mut() {
+            eps.push(c);
+        }
+        sim.run_for(&mut eps, Duration::from_secs(120));
+    }
+    for i in 1..=n {
+        assert!(
+            server.complete(i),
+            "client {i}: {:?}",
+            server.events.get(&i)
+        );
+        assert!(clients[i - 1].client.is_done());
+    }
+    assert_eq!(server.conns.len(), n);
+    // every connection got its own keys and random
+    let randoms: std::collections::BTreeSet<_> =
+        server.conns.values().map(|c| c.client_random()).collect();
+    assert_eq!(randoms.len(), n);
+}

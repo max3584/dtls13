@@ -1,0 +1,21 @@
+[package]
+name = "dtls13-sim"
+description = "A deterministic, seeded network simulator for sans-I/O datagram protocols (loss, duplication, reordering, delay, MTU changes, corruption, injection), for testing DTLS 1.3 and DTLS 1.2 endpoints"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["dtls", "simulator", "testing", "network", "sans-io"]
+categories = ["development-tools::testing", "network-programming", "simulation"]
+# Nothing is published before the first release (docs/DESIGN.md, "Library hygiene").
+publish = false
+
+# No dependencies: the simulator carries bytes between endpoints that
+# implement `Endpoint`, so it knows nothing about DTLS and can test any
+# sans-I/O datagram protocol (docs/DESIGN.md §9.2, decision Q12).
+[dependencies]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
