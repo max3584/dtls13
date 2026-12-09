@@ -20,7 +20,7 @@ texts on rfc-editor.org (fetched on 2026-12-09). Anything not checked is marked
 8. [Library hygiene](#8-library-hygiene)
 9. [Test plan](#9-test-plan)
 10. [Milestones](#10-milestones)
-11. [Open questions](#11-open-questions)
+11. [Decisions](#11-decisions)
 12. [Things not verified](#12-things-not-verified)
 
 ---
@@ -1280,8 +1280,9 @@ gives a 4.2 KB budget, which normally suffices; otherwise the flight waits.
   same version number (lockstep), so users of the facade never mix versions
   (Q3). After 1.0, normal semver; `#[non_exhaustive]` on public enums and
   config structs keeps additions non-breaking.
-- **MSRV: Rust 1.85** (`rust-version` in the workspace, edition 2024). Chosen
-  because rustls-webpki 0.103 requires 1.85 and edition 2024 needs it.
+- **MSRV: Rust 1.88** (`rust-version` in the workspace, edition 2024). Edition
+  2024 and rustls-webpki 0.103 need 1.85; 1.88 adds let-chains, which keep the
+  parsers flat (Q5).
   Tested by the `msrv` CI job (library code; dev-dependencies such as proptest
   may need newer). Raising the MSRV is a minor-version change, done only to a
   release that is at least six months old, and noted in the changelog.
@@ -1617,39 +1618,41 @@ Each step is one pull request (or a few small ones), with its tests.
 
 ---
 
-## 11. Open questions
+## 11. Decisions
 
-- **Q1. Cookie policy in rproxy.** Always do the cookie exchange (one extra
-  round trip per handshake, full protection), or allow turning it off per
-  rule? RFC 9147 §5.1 says the exchange SHOULD be done and MAY be skipped only
-  where amplification is not a problem (for example after ICE) or for PSK
-  resumption from the same address, which we do not plan.
-- **Q2. Default limits.** Are 8 KiB for the ClientHello, 16 KiB for a client
-  Certificate, a 30 s handshake deadline and a 60 s timer cap right for rproxy,
-  or should rproxy's existing handshake timeout (and a shorter timer cap)
-  become the defaults?
-- **Q3. Versioning.** Lockstep versions for all crates (proposed), or
-  independent versions per crate?
-- **Q4. Crypto traits.** Own small `CryptoProvider` trait (proposed), or reuse
-  rustls's `CryptoProvider` so existing ring and RustCrypto providers plug in?
-  Reuse saves provider work but ties our semver to rustls and its TLS-specific
-  shapes (and rustls's key schedule helpers assume the `"tls13 "` prefix).
-- **Q5. MSRV.** 1.85 (proposed). A later MSRV (1.88, for let-chains) is
-  possible if nobody needs older compilers.
-- **Q6. Post-quantum policy.** Should the server ever require the hybrid group
-  by default, or only when configured (`require_post_quantum`, proposed off)?
-  Should SecP256r1MLKEM768 (FIPS-friendly) come before the first release?
-- **Q7. `no_std`.** Not a goal now. Is there a user (embedded) who needs it?
-- **Q8. A ready-made `Endpoint`** in the facade for users who do not want their
-  own session table: worth adding, or leave it to the example?
-- **Q9. Connection IDs.** When: before or after the client side? rproxy keys
-  sessions by address today; CIDs would let sessions survive NAT rebinding.
-- **Q10. Cookie address binding.** IP and port (proposed) or IP only?
-- **Q11. Interop builds.** Is it acceptable for CI to build OpenSSL 4.1 and
-  wolfSSL from source tarballs (with caching), or should we wait for
-  distribution packages?
-- **Q12. The `dtls13-sim` crate.** Publish it (useful to users testing their own
-  integrations) or keep it internal?
+Decided by the owner on 2026-12-09 (these were the open questions of the first
+draft).
+
+- **Scope of `dtls13-codec`: DTLS only.** It encodes and decodes DTLS records
+  and DTLS handshake messages, nothing else. QUIC is out of scope for this
+  project: QUIC carries TLS 1.3 handshake messages in its own CRYPTO frames and
+  uses none of DTLS's record layer, fragmentation, retransmission or cookies
+  (in rproxy, QUIC is terminated by quinn and rustls, and its Initial packets
+  are sniffed by rproxy itself). The only overlap is the bodies of TLS 1.3
+  handshake messages and extensions; if another project ever needs them, they
+  can be split into their own crate then. Using the AEAD-based mask from
+  `aws_lc_rs::aead::quic` for DTLS 1.3 record number encryption (RFC 9147
+  §4.2.3 specifies the same construction as RFC 9001 §5.4) is a use of a
+  primitive, not QUIC support.
+- **Q1. Cookies: always on** in rproxy. The cookie exchange is the
+  amplification defence, and rproxy has no case where it can be skipped.
+- **Q2. Default limits: as proposed** (ClientHello 8 KiB, client Certificate
+  16 KiB, handshake deadline 30 s, timer cap 60 s). rproxy can override them.
+- **Q3. Versioning: lockstep** for all crates.
+- **Q4. Crypto traits: our own small `CryptoProvider`**, shaped for what DTLS
+  needs, not rustls's.
+- **Q5. MSRV: 1.88.**
+- **Q6. Post-quantum: not required by default.** X25519MLKEM768 is preferred
+  first; `require_post_quantum` exists and is off. SecP256r1MLKEM768 comes
+  later, not before the first release.
+- **Q7. `no_std`: not a goal.**
+- **Q8. A ready-made `Endpoint` in the facade: later**, after the first
+  release; useful for projects without their own session table.
+- **Q9. Connection IDs: after the client side.**
+- **Q10. Cookie binding: IP address and port.**
+- **Q11. Interop builds: yes.** CI may build OpenSSL 4.1 and wolfSSL from
+  source tarballs (hash-pinned, cached). wolfSSL is run only, never read.
+- **Q12. `dtls13-sim`: published**, so users can test their own integrations.
 
 ---
 
