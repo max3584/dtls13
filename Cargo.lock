@@ -96,6 +96,7 @@ version = "0.0.0"
 dependencies = [
  "dtls13-codec",
  "dtls13-crypto",
+ "dtls13-keys",
 ]
 
 [[package]]
@@ -111,6 +112,16 @@ version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
  "dtls13-codec",
+ "proptest",
+ "zeroize",
+]
+
+[[package]]
+name = "dtls13-keys"
+version = "0.0.0"
+dependencies = [
+ "dtls13-codec",
+ "dtls13-crypto",
  "proptest",
  "zeroize",
 ]
