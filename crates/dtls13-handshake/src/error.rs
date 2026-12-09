@@ -56,6 +56,10 @@ pub enum Error {
     /// passed or the flight was retransmitted the configured number of
     /// times without an answer (docs/DESIGN.md §5.5). No alert is sent.
     HandshakeTimeout,
+    /// A KeyUpdate of this server was retransmitted the configured number
+    /// of times without an acknowledgement: the client is gone. No alert
+    /// is sent.
+    KeyUpdateTimeout,
     /// The client's certificate or CertificateVerify was refused; the
     /// alert is [`CertError::alert`].
     Certificate(CertError),
@@ -85,6 +89,14 @@ pub enum Error {
     /// The sending keys are used up (RFC 8446 §5.5) and the KeyUpdate that
     /// replaces them is not acknowledged yet: try again later.
     KeysExhausted,
+    /// `key_update`: a KeyUpdate of this server is not acknowledged yet
+    /// (RFC 9147 §8: "implementations MUST NOT ... send a new KeyUpdate
+    /// until the previous KeyUpdate has been acknowledged").
+    KeyUpdateInProgress,
+    /// `key_update`: the next sending epoch would pass `2^48 - 1` (RFC
+    /// 9147 §8: "sending implementations MUST NOT allow the epoch to
+    /// exceed 2^48-1").
+    EpochsExhausted,
     /// The configuration is not usable; the text says why.
     Config(&'static str),
 }
@@ -97,6 +109,7 @@ impl Error {
             | Self::NoCommonParameters { .. }
             | Self::AlertReceived(_)
             | Self::HandshakeTimeout
+            | Self::KeyUpdateTimeout
             | Self::Certificate(_)
             | Self::Record(_)
             | Self::Crypto(_)
@@ -106,6 +119,8 @@ impl Error {
             | Self::PayloadTooLarge { .. }
             | Self::BufferTooSmall { .. }
             | Self::KeysExhausted
+            | Self::KeyUpdateInProgress
+            | Self::EpochsExhausted
             | Self::Config(_) => Disposition::Refused,
         }
     }
@@ -128,11 +143,14 @@ impl Error {
             Self::Crypto(_) | Self::Internal(_) => Some(AlertDescription::INTERNAL_ERROR),
             Self::AlertReceived(_)
             | Self::HandshakeTimeout
+            | Self::KeyUpdateTimeout
             | Self::Closed
             | Self::NotEstablished
             | Self::PayloadTooLarge { .. }
             | Self::BufferTooSmall { .. }
             | Self::KeysExhausted
+            | Self::KeyUpdateInProgress
+            | Self::EpochsExhausted
             | Self::Config(_) => None,
         }
     }
@@ -167,6 +185,7 @@ impl fmt::Display for Error {
             }
             Self::AlertReceived(a) => write!(f, "received fatal alert {}", alert_name(*a)),
             Self::HandshakeTimeout => write!(f, "handshake timed out"),
+            Self::KeyUpdateTimeout => write!(f, "KeyUpdate never acknowledged"),
             Self::Certificate(e) => write!(f, "client certificate: {e}"),
             Self::Record(e) => write!(f, "record layer: {e}"),
             Self::Crypto(e) => write!(f, "crypto provider: {e}"),
@@ -180,6 +199,8 @@ impl fmt::Display for Error {
                 write!(f, "buffer too small ({needed} bytes needed)")
             }
             Self::KeysExhausted => write!(f, "sending keys used up; key update pending"),
+            Self::KeyUpdateInProgress => write!(f, "a KeyUpdate is not acknowledged yet"),
+            Self::EpochsExhausted => write!(f, "no sending epoch left"),
             Self::Config(what) => write!(f, "invalid configuration: {what}"),
         }
     }
@@ -208,6 +229,7 @@ mod tests {
             },
             Error::AlertReceived(AlertDescription::DECODE_ERROR),
             Error::HandshakeTimeout,
+            Error::KeyUpdateTimeout,
             Error::Certificate(CertError::BadSignature),
             Error::Record(RecordError::EpochExhausted),
             Error::Crypto(CryptoError::Unspecified),
@@ -222,6 +244,8 @@ mod tests {
             Error::PayloadTooLarge { max: 1 },
             Error::BufferTooSmall { needed: 1 },
             Error::KeysExhausted,
+            Error::KeyUpdateInProgress,
+            Error::EpochsExhausted,
             Error::Config("x"),
         ];
         for e in &refused {

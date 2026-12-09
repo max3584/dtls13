@@ -36,3 +36,20 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   preference, the certificate resolver, ALPN, limits, timers, MTU,
   record_size_limit, the wall clock (`TimeProvider`).
 - `Error` with `Disposition` and the alert of each error; `Event`.
+- Client certificates: `ServerConfigBuilder::with_client_cert_verifier`
+  sends a CertificateRequest (the verifier's schemes and CA names), checks
+  the client's chain (`verify_client_cert`, at the configuration's wall
+  clock) and its CertificateVerify, ends the handshake with
+  certificate_required or the verifier's alert when authentication is
+  mandatory and goes on unauthenticated otherwise (RFC 8446 §4.4.2.4); a
+  CertificateVerify that fails always ends it (RFC 8446 §4.4.3).
+  `ServerConnection::peer_certificates`.
+- KeyUpdate (RFC 8446 §4.6.3, RFC 9147 §8): the client's KeyUpdates
+  (checked to come in its current epoch, one at a time), the server's own
+  (`ServerConnection::key_update`, on the client's update_requested at
+  most once per `key_update_answer_interval`, and by itself near the AEAD
+  limits), each acknowledged before the new keys are used, retransmitted
+  as its own flight; `Event::KeyUpdated`; the old read keys retired after
+  `old_epoch_linger`. After the handshake ACKs may name records of a
+  higher epoch than their own (RFC 9147 §7 restricts that during the
+  handshake only).

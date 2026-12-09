@@ -7,12 +7,14 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls13_cert::Side as CertSide;
+use dtls13_cert::pki_types::{CertificateDer, UnixTime};
+use dtls13_cert::{CertError, Side as CertSide};
 use dtls13_codec::{
-    Ack, Alert, AlertDescription, CertificateVerify, CipherSuite, ContentType, Decode, DtlsVersion,
-    Encode, EncryptedExtensions, Extension, Extensions, Finished, HandshakeFragment,
-    HandshakeMessage, HandshakeType, KeyShareEntry, List, NamedGroup, ProtocolName,
-    ProtocolVersion, RecordNumber, ServerHello, SignatureScheme,
+    Ack, Alert, AlertDescription, Certificate, CertificateRequest, CertificateVerify, CipherSuite,
+    ContentType, Decode, DistinguishedName, DtlsVersion, Encode, EncryptedExtensions, Extension,
+    Extensions, Finished, HandshakeFragment, HandshakeMessage, HandshakeType, KeyShareEntry,
+    KeyUpdate, KeyUpdateRequest, List, NamedGroup, ProtocolName, ProtocolVersion, RecordNumber,
+    ServerHello, SignatureScheme,
 };
 use dtls13_crypto::CryptoProvider;
 use dtls13_fragment::{
@@ -23,7 +25,9 @@ use dtls13_keys::{
     ClientHello1Hash, EPOCH_HANDSHAKE, Exporter, KeyError, KeySchedule, LabelPrefix, Side,
     TrafficSecret, Transcript,
 };
-use dtls13_record::{DatagramCursor, Disposition as RecordDisposition, RecordLayer13, SealOptions};
+use dtls13_record::{
+    DatagramCursor, Disposition as RecordDisposition, MAX_SEND_EPOCH, RecordLayer13, SealOptions,
+};
 
 use crate::config::ServerConfig;
 use crate::error::Error;
@@ -48,11 +52,30 @@ pub enum Event {
     /// [`poll_transmit`](ServerConnection::poll_transmit), which may hold
     /// the alert, then drop it.
     Failed(Error),
+    /// New keys are in use after a KeyUpdate (RFC 9147 §8): for receiving,
+    /// once the client's KeyUpdate was processed; for sending, once the
+    /// server's KeyUpdate was acknowledged.
+    KeyUpdated {
+        /// Which keys changed.
+        direction: KeyUpdateDirection,
+        /// The new epoch.
+        epoch: u64,
+    },
     /// A ClientHello with another `random` arrived on this connection: the
     /// client may have started a new association (RFC 9147 §5.11). Pass
     /// the datagram to the acceptor; keep this connection until the new
     /// one completes its handshake.
     NewAssociationRequested,
+}
+
+/// Which keys a KeyUpdate changed ([`Event::KeyUpdated`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum KeyUpdateDirection {
+    /// The client's keys (what the server reads).
+    Receiving,
+    /// The server's keys (what the server sends).
+    Sending,
 }
 
 /// The parameters the handshake agreed on.
@@ -142,6 +165,11 @@ impl<'a> Iterator for Incoming<'a> {
 /// The state of the handshake (RFC 9147 §5.8.1 for the flights).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
+    /// The server's flight with a CertificateRequest is out; the client's
+    /// Certificate is next.
+    WaitCertificate,
+    /// The client sent a certificate; its CertificateVerify is next.
+    WaitCertificateVerify,
     /// The server's flight is out; the client's Finished is next.
     WaitFinished,
     /// The handshake is complete.
@@ -211,6 +239,26 @@ pub struct ServerConnection {
     flight_needs_arm: bool,
     acks: AckTracker,
     ack_now: bool,
+    send_seq: SendSequence,
+    key_update: Flight,
+    key_update_timer: RetransmitTimer,
+    key_update_needs_arm: bool,
+    /// The epoch the client sends in now (3 after the handshake, one more
+    /// after each KeyUpdate it sent).
+    peer_epoch: u64,
+    /// For messages completed but not yet delivered: the epoch of the
+    /// record that completed each (message_seq, epoch).
+    completed_in: Vec<(u16, u64)>,
+    last_key_update_answer: Option<Instant>,
+    /// The read epoch in use the connection saw last, and when to retire
+    /// the one before it.
+    read_in_use: Option<u64>,
+    retire_read_at: Option<(u64, Instant)>,
+    /// The client's chain while the handshake runs, and whether
+    /// `verify_client_cert` accepted it.
+    client_chain: Vec<CertificateDer<'static>>,
+    client_verified: bool,
+    peer_certificates: Option<Vec<CertificateDer<'static>>>,
     transcript: Option<Transcript>,
     client_handshake: Option<TrafficSecret>,
     server_application: Option<TrafficSecret>,
@@ -223,7 +271,6 @@ pub struct ServerConnection {
     events: VecDeque<Event>,
     alert: Option<PendingAlert>,
     deadline: Option<Instant>,
-    retire_handshake_at: Option<Instant>,
     budget: Option<Budget>,
     mtu: usize,
     scratch: Vec<u8>,
@@ -382,6 +429,39 @@ impl ServerConnection {
             .add(HandshakeType::ENCRYPTED_EXTENSIONS, &encrypted_extensions)
             .map_err(key_error)?;
 
+        // CertificateRequest (RFC 8446 §4.3.2): an empty context (the main
+        // handshake), the verifier's signature schemes ("The
+        // "signature_algorithms" extension MUST be specified") and its CA
+        // names, if any
+        let verifier = config
+            .client_verifier
+            .as_ref()
+            .filter(|v| v.offer_client_auth());
+        let certificate_request = match verifier {
+            Some(v) => {
+                let hints: Vec<DistinguishedName<'_>> = v
+                    .root_hint_subjects()
+                    .iter()
+                    .map(|d| d.as_codec())
+                    .collect();
+                let mut items = vec![Extension::SignatureAlgorithms(List::from_items(
+                    v.supported_schemes(),
+                ))];
+                if !hints.is_empty() {
+                    items.push(Extension::CertificateAuthorities(List::from_items(&hints)));
+                }
+                let body = encode(&CertificateRequest {
+                    certificate_request_context: &[],
+                    extensions: Extensions::new(&items),
+                })?;
+                transcript
+                    .add(HandshakeType::CERTIFICATE_REQUEST, &body)
+                    .map_err(key_error)?;
+                Some(body)
+            }
+            None => None,
+        };
+
         // Certificate: the body shared by every connection with this key
         let certificate = Arc::clone(neg.key.certificate_body(DtlsVersion::Dtls13));
         transcript
@@ -440,6 +520,14 @@ impl ServerConnection {
             HandshakeType::ENCRYPTED_EXTENSIONS,
             encrypted_extensions.into(),
         )?;
+        let asks_certificate = certificate_request.is_some();
+        if let Some(cr) = certificate_request {
+            push(
+                EPOCH_HANDSHAKE,
+                HandshakeType::CERTIFICATE_REQUEST,
+                cr.into(),
+            )?;
+        }
         push(EPOCH_HANDSHAKE, HandshakeType::CERTIFICATE, certificate)?;
         push(
             EPOCH_HANDSHAKE,
@@ -468,7 +556,11 @@ impl ServerConnection {
         };
         Ok(Self {
             config: Arc::clone(config),
-            state: State::WaitFinished,
+            state: if asks_certificate {
+                State::WaitCertificate
+            } else {
+                State::WaitFinished
+            },
             record,
             reassembler,
             flight,
@@ -477,6 +569,20 @@ impl ServerConnection {
             acks: AckTracker::new(config.limits.max_ack_records)
                 .map_err(|_| Error::Internal("ack tracker"))?,
             ack_now: false,
+            send_seq,
+            key_update: Flight::new(FlightConfig::dtls13())
+                .map_err(|_| Error::Internal("flight"))?,
+            key_update_timer: RetransmitTimer::new(config.timer)
+                .map_err(|_| Error::Internal("timer"))?,
+            key_update_needs_arm: false,
+            peer_epoch: dtls13_keys::EPOCH_APPLICATION,
+            completed_in: Vec::new(),
+            last_key_update_answer: None,
+            read_in_use: None,
+            retire_read_at: None,
+            client_chain: Vec::new(),
+            client_verified: false,
+            peer_certificates: None,
             transcript: Some(transcript),
             client_handshake: Some(client_hs),
             server_application: Some(server_app),
@@ -489,7 +595,6 @@ impl ServerConnection {
             events: VecDeque::new(),
             alert: None,
             deadline: now.checked_add(config.handshake_timeout),
-            retire_handshake_at: None,
             budget: (!validated).then_some(Budget {
                 received: datagram_len as u64,
                 sent: 0,
@@ -510,7 +615,10 @@ impl ServerConnection {
 
     /// Whether the handshake is still running.
     pub fn is_handshaking(&self) -> bool {
-        self.state == State::WaitFinished
+        matches!(
+            self.state,
+            State::WaitCertificate | State::WaitCertificateVerify | State::WaitFinished
+        )
     }
 
     /// Whether the connection is over (closed or failed). Drain
@@ -533,6 +641,14 @@ impl ServerConnection {
     /// The negotiated application protocol (ALPN), if any.
     pub fn alpn(&self) -> Option<&[u8]> {
         self.alpn.as_deref()
+    }
+
+    /// The client's certificate chain (end entity first) once the handshake
+    /// is complete, if the client sent one that the verifier accepted
+    /// (`verify_client_cert`) and proved it holds the key
+    /// (CertificateVerify). `None` for an unauthenticated client.
+    pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
+        self.peer_certificates.as_deref()
     }
 
     /// The `random` of the client's ClientHello: a ClientHello datagram
@@ -579,6 +695,9 @@ impl ServerConnection {
             )
             .saturating_add(self.server_name.as_ref().map_or(0, String::len))
             .saturating_add(self.alpn.as_ref().map_or(0, Vec::len))
+            .saturating_add(self.key_update.bytes())
+            .saturating_add(chain_bytes(&self.client_chain))
+            .saturating_add(self.peer_certificates.as_deref().map_or(0, chain_bytes))
     }
 
     /// The next event, if any.
@@ -744,6 +863,10 @@ impl ServerConnection {
             self.stats.records_discarded += len as u64;
             len = 0;
         }
+        if self.state == State::Established {
+            self.track_read_epoch(now);
+            self.maybe_key_update(now);
+        }
         Incoming::new(datagram, items, len)
     }
 
@@ -753,7 +876,7 @@ impl ServerConnection {
             // The client retransmitted its ClientHello: our flight may be
             // lost (RFC 9147 §5.8.1, case 3). Anyone can replay it, so the
             // resend is rate-limited (docs/DESIGN.md §5.5).
-            if self.state == State::WaitFinished
+            if self.is_handshaking()
                 && !self.flight.is_fully_acked()
                 && self.timer.on_peer_retransmit(now)
             {
@@ -820,10 +943,23 @@ impl ServerConnection {
             match self.reassembler.push(&frag, protection) {
                 Ok(Push::Old { .. }) => old = true,
                 Ok(Push::Buffered {
-                    out_of_order: o, ..
+                    out_of_order: o,
+                    complete,
+                    ..
                 }) => {
                     buffered = true;
                     out_of_order |= o;
+                    // remember which epoch completed the message: a
+                    // KeyUpdate must come in the client's current epoch
+                    if complete
+                        && !self
+                            .completed_in
+                            .iter()
+                            .any(|&(q, _)| q == frag.message_seq)
+                        && self.completed_in.len() < 64
+                    {
+                        self.completed_in.push((frag.message_seq, rn.epoch));
+                    }
                 }
                 Ok(_) => buffered = true,
                 Err(e) if e.is_fatal() => {
@@ -864,9 +1000,7 @@ impl ServerConnection {
         // flight MUST be taken as an implicit acknowledgement for the
         // entire flight to which it is responding" (only protected
         // fragments count, dtls13-fragment `has_started`)
-        if self.state == State::WaitFinished
-            && self.reassembler.has_started()
-            && !self.flight.is_fully_acked()
+        if self.is_handshaking() && self.reassembler.has_started() && !self.flight.is_fully_acked()
         {
             self.flight.acknowledge_all();
             self.timer.disarm(now);
@@ -875,13 +1009,23 @@ impl ServerConnection {
             let Some(msg) = self.reassembler.pop() else {
                 break;
             };
-            if let Err(e) = self.on_message(now, msg) {
+            let epoch = match self
+                .completed_in
+                .iter()
+                .position(|&(q, _)| q == msg.message_seq)
+            {
+                Some(i) => self.completed_in.swap_remove(i).1,
+                None => rn.epoch,
+            };
+            if let Err(e) = self.on_message(now, msg, epoch) {
                 self.fail(e);
             }
         }
     }
 
-    fn on_message(&mut self, now: Instant, msg: Message) -> Result<(), Error> {
+    /// A complete message from the client; `epoch` is the epoch of the
+    /// record that completed it.
+    fn on_message(&mut self, now: Instant, msg: Message, epoch: u64) -> Result<(), Error> {
         let decoded = HandshakeMessage::decode(
             DtlsVersion::Dtls13,
             msg.msg_type,
@@ -895,18 +1039,120 @@ impl ServerConnection {
             )
         })?;
         match (self.state, decoded) {
+            (State::WaitCertificate, HandshakeMessage::Certificate(cert)) => {
+                self.on_certificate(cert, &msg.body)
+            }
+            (State::WaitCertificateVerify, HandshakeMessage::CertificateVerify(cv)) => {
+                self.on_certificate_verify(cv, &msg.body)
+            }
             (State::WaitFinished, HandshakeMessage::Finished(fin)) => {
                 self.on_finished(now, fin, &msg.body)
             }
-            // RFC 8446 §4.6.3 KeyUpdate and the other post-handshake
-            // messages a client may send come with a later change; a
-            // client's NewSessionTicket, a second ClientHello, or any
-            // message out of order is unexpected (RFC 8446 §4: "a peer
-            // which receives a handshake message in an unexpected order
-            // MUST abort the handshake with an "unexpected_message"
-            // alert").
+            (State::Established, HandshakeMessage::KeyUpdate(ku)) => {
+                self.on_key_update(now, ku, epoch)
+            }
+            // a client's NewSessionTicket, a second ClientHello, a
+            // post-handshake Certificate (post-handshake authentication is
+            // not supported, docs/DESIGN.md §2), or any message out of
+            // order is unexpected (RFC 8446 §4: "a peer which receives a
+            // handshake message in an unexpected order MUST abort the
+            // handshake with an "unexpected_message" alert")
             _ => Err(Error::unexpected("unexpected handshake message")),
         }
+    }
+
+    /// The client's Certificate (RFC 8446 §4.4.2, §4.4.2.4).
+    fn on_certificate(&mut self, cert: Certificate<'_>, body: &[u8]) -> Result<(), Error> {
+        // RFC 8446 §4.4.2: "certificate_request_context: If this message
+        // is in response to a CertificateRequest, the value of
+        // certificate_request_context in that message." Ours is empty.
+        if !cert.certificate_request_context.is_empty() {
+            return Err(Error::illegal("certificate_request_context is not empty"));
+        }
+        let verifier = self
+            .config
+            .client_verifier
+            .clone()
+            .ok_or(Error::Internal("no client verifier"))?;
+        // The CertificateEntry extensions are ignored: the server asked for
+        // none (RFC 8446 §4.4.2: extensions "MUST correspond to" ones in the
+        // CertificateRequest; unknown ones are ignored, dtls13-cert's TODO).
+        let chain: Vec<CertificateDer<'static>> = cert
+            .certificate_list
+            .iter()
+            .map(|e| CertificateDer::from(e.cert_data.to_vec()))
+            .collect();
+        self.transcript
+            .as_mut()
+            .ok_or(Error::Internal("no transcript"))?
+            .add(HandshakeType::CERTIFICATE, body)
+            .map_err(key_error)?;
+        let Some((end_entity, intermediates)) = chain.split_first() else {
+            // RFC 8446 §4.4.2.4: "If the client does not send any
+            // certificates (i.e., it sends an empty Certificate message),
+            // the server MAY at its discretion either continue the
+            // handshake without client authentication or abort the
+            // handshake with a "certificate_required" alert."
+            if verifier.client_auth_mandatory() {
+                return Err(Error::Certificate(CertError::CertificateRequired));
+            }
+            self.state = State::WaitFinished;
+            return Ok(());
+        };
+        let now = UnixTime::since_unix_epoch(self.config.time.now());
+        match verifier.verify_client_cert(end_entity, intermediates, now) {
+            Ok(_) => self.client_verified = true,
+            // RFC 8446 §4.4.2.4: "If some aspect of the certificate chain
+            // was unacceptable ... the server MAY at its discretion either
+            // continue the handshake (considering the client
+            // unauthenticated) or abort the handshake." Abort when
+            // authentication is mandatory.
+            Err(e) if verifier.client_auth_mandatory() => return Err(Error::Certificate(e)),
+            Err(_) => self.client_verified = false,
+        }
+        self.client_chain = chain;
+        self.state = State::WaitCertificateVerify;
+        Ok(())
+    }
+
+    /// The client's CertificateVerify (RFC 8446 §4.4.3). A failure always
+    /// ends the handshake, even when the chain was refused and the client
+    /// would have stayed unauthenticated: "If the verification fails, the
+    /// receiver MUST terminate the handshake with a "decrypt_error" alert."
+    fn on_certificate_verify(
+        &mut self,
+        cv: dtls13_codec::CertificateVerify<'_>,
+        body: &[u8],
+    ) -> Result<(), Error> {
+        let verifier = self
+            .config
+            .client_verifier
+            .clone()
+            .ok_or(Error::Internal("no client verifier"))?;
+        let transcript = self
+            .transcript
+            .as_mut()
+            .ok_or(Error::Internal("no transcript"))?;
+        let content =
+            dtls13_cert::tls13_signed_content(CertSide::Client, transcript.current().as_bytes());
+        let end_entity = self
+            .client_chain
+            .first()
+            .ok_or(Error::Internal("no client certificate"))?;
+        verifier
+            .verify_signature(
+                DtlsVersion::Dtls13,
+                &content,
+                end_entity,
+                cv.algorithm,
+                cv.signature,
+            )
+            .map_err(Error::Certificate)?;
+        transcript
+            .add(HandshakeType::CERTIFICATE_VERIFY, body)
+            .map_err(key_error)?;
+        self.state = State::WaitFinished;
+        Ok(())
     }
 
     fn on_finished(&mut self, now: Instant, fin: Finished<'_>, body: &[u8]) -> Result<(), Error> {
@@ -969,12 +1215,186 @@ impl ServerConnection {
         // RFC 9147 §5.8.1: the server keeps answering a retransmitted final
         // flight with an ACK "for at least twice the default MSL"; then the
         // client's handshake keys go
-        self.retire_handshake_at = now.checked_add(self.config.final_flight_linger);
+        self.retire_read_at = now
+            .checked_add(self.config.final_flight_linger)
+            .map(|t| (EPOCH_HANDSHAKE, t));
+        // the client is authenticated only if its chain was accepted; its
+        // CertificateVerify, if any, verified on the way here
+        let chain = core::mem::take(&mut self.client_chain);
+        if self.client_verified && !chain.is_empty() {
+            self.peer_certificates = Some(chain);
+        }
         // RFC 9147 §5.7: the client's final flight "must be acknowledged
         // with an ACK message"
         self.ack_now = true;
         self.events.push_back(Event::HandshakeComplete);
         Ok(())
+    }
+
+    // ------------------------------------------------------------ KeyUpdate
+
+    /// The client's KeyUpdate (RFC 8446 §4.6.3, RFC 9147 §8): its next read
+    /// keys are installed now (they come into use with the client's first
+    /// record in the new epoch; the old ones stay until then and for a
+    /// grace period after, §8: "receivers MUST retain the pre-update keying
+    /// material until receipt and successful decryption of a message using
+    /// the new keys"). The record is acknowledged like every post-handshake
+    /// record. With update_requested the server updates its own keys too,
+    /// at most once per `key_update_answer_interval`.
+    fn on_key_update(&mut self, now: Instant, ku: KeyUpdate, epoch: u64) -> Result<(), Error> {
+        // RFC 8446 §5.1: a KeyUpdate precedes a key change, so it comes in
+        // the epoch it replaces; RFC 9147 §8: the client "MUST NOT ... send
+        // a new KeyUpdate until the previous KeyUpdate has been
+        // acknowledged", and it switches only after our ACK, so a second
+        // KeyUpdate in the old epoch, or one while the new keys are unused,
+        // breaks the rules
+        if epoch != self.peer_epoch || self.record.has_waiting_read_epoch() {
+            return Err(Error::unexpected(
+                "KeyUpdate outside the client's current epoch",
+            ));
+        }
+        let current = self
+            .client_application
+            .take()
+            .ok_or(Error::Internal("no application secret"))?;
+        let next = current.into_next().map_err(key_error)?;
+        self.record
+            .install_read(next.read_keys().map_err(key_error)?)
+            .map_err(record_error)?;
+        self.peer_epoch = next.epoch();
+        self.client_application = Some(next);
+        self.events.push_back(Event::KeyUpdated {
+            direction: KeyUpdateDirection::Receiving,
+            epoch: self.peer_epoch,
+        });
+        if ku.request_update == KeyUpdateRequest::Requested {
+            let answered_lately = self.last_key_update_answer.is_some_and(|t| {
+                now.saturating_duration_since(t) < self.config.key_update_answer_interval
+            });
+            // RFC 9147 §8: a sender that would exceed the epoch limit
+            // "SHOULD instead ignore the "update_requested" flag"; one with
+            // a KeyUpdate in flight already updates (RFC 8446 §4.6.3)
+            if !answered_lately && self.key_update.is_empty() && self.next_send_epoch_allowed() {
+                self.last_key_update_answer = Some(now);
+                self.start_key_update(now, false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn next_send_epoch_allowed(&self) -> bool {
+        self.record
+            .current_write_epoch()
+            .and_then(|e| e.checked_add(1))
+            .is_some_and(|e| e <= MAX_SEND_EPOCH)
+    }
+
+    /// Starts a KeyUpdate of the server's sending keys (RFC 8446 §4.6.3):
+    /// the KeyUpdate goes out in the current epoch, and the server moves
+    /// to the next epoch once it is acknowledged (RFC 9147 §8 and erratum
+    /// 8047: "implementations MUST NOT send records with the new keys ...
+    /// until the previous KeyUpdate has been acknowledged").
+    /// `request_peer` sets update_requested, asking the client to update
+    /// its keys too.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotEstablished`] before the handshake is complete,
+    /// [`Error::Closed`] after it ended; [`Error::KeyUpdateInProgress`]
+    /// while the previous KeyUpdate is not acknowledged;
+    /// [`Error::EpochsExhausted`] when the next epoch would pass
+    /// `2^48 - 1`.
+    pub fn key_update(&mut self, now: Instant, request_peer: bool) -> Result<(), Error> {
+        match self.state {
+            State::Established => {}
+            State::Closed | State::Failed => return Err(Error::Closed),
+            _ => return Err(Error::NotEstablished),
+        }
+        if !self.key_update.is_empty() {
+            return Err(Error::KeyUpdateInProgress);
+        }
+        if !self.next_send_epoch_allowed() {
+            return Err(Error::EpochsExhausted);
+        }
+        self.start_key_update(now, request_peer)
+    }
+
+    fn start_key_update(&mut self, now: Instant, request_peer: bool) -> Result<(), Error> {
+        let epoch = self
+            .record
+            .current_write_epoch()
+            .ok_or(Error::Internal("no write epoch"))?;
+        let request_update = if request_peer {
+            KeyUpdateRequest::Requested
+        } else {
+            KeyUpdateRequest::NotRequested
+        };
+        let body = encode(&KeyUpdate { request_update })?;
+        // RFC 9147 §5.2: message_seq goes on after the handshake ("in DTLS
+        // 1.3 the message_seq is not reset")
+        let seq = self
+            .send_seq
+            .next()
+            .map_err(|_| Error::Internal("message_seq exhausted"))?;
+        self.key_update
+            .push(epoch, HandshakeType::KEY_UPDATE, seq, body.into())
+            .map_err(|_| Error::Internal("flight"))?;
+        self.key_update.begin_transmission(now);
+        self.key_update_needs_arm = true;
+        Ok(())
+    }
+
+    /// The client acknowledged the server's KeyUpdate: switch to the next
+    /// sending epoch.
+    fn finish_key_update(&mut self, now: Instant) -> Result<(), Error> {
+        self.key_update.clear();
+        self.key_update_timer.disarm(now);
+        let current = self
+            .server_application
+            .take()
+            .ok_or(Error::Internal("no application secret"))?;
+        let mut next = current.into_next().map_err(key_error)?;
+        self.record
+            .install_write(next.write_keys().map_err(key_error)?)
+            .map_err(record_error)?;
+        let epoch = next.epoch();
+        self.server_application = Some(next);
+        self.events.push_back(Event::KeyUpdated {
+            direction: KeyUpdateDirection::Sending,
+            epoch,
+        });
+        Ok(())
+    }
+
+    /// Starts a KeyUpdate on its own when the record layer advises one
+    /// (docs/DESIGN.md §5.8: well before the AEAD limits, RFC 9147 §4.5.3),
+    /// with update_requested when too many records failed authentication
+    /// under the client's keys.
+    fn maybe_key_update(&mut self, now: Instant) {
+        if self.state != State::Established || !self.key_update.is_empty() {
+            return;
+        }
+        let request = self.record.should_request_key_update();
+        if (self.record.needs_key_update() || request)
+            && self.next_send_epoch_allowed()
+            && let Err(e) = self.start_key_update(now, request)
+        {
+            self.fail(e);
+        }
+    }
+
+    /// Notes when the client starts using a new epoch, to retire the one
+    /// before after the grace period (RFC 9147 §4.2.1, §8).
+    fn track_read_epoch(&mut self, now: Instant) {
+        let in_use = self.record.read_epoch_in_use();
+        if in_use > self.read_in_use {
+            self.read_in_use = in_use;
+            if let Some(e) = in_use.filter(|&e| e > dtls13_keys::EPOCH_APPLICATION) {
+                self.retire_read_at = now
+                    .checked_add(self.config.old_epoch_linger)
+                    .map(|t| (e - 1, t));
+            }
+        }
     }
 
     fn on_ack_record(&mut self, now: Instant, rn: RecordNumber, protected: bool, body: &[u8]) {
@@ -986,7 +1406,7 @@ impl ServerConnection {
             // taken as a hint to resend, rate-limited like a retransmitted
             // ClientHello.
             self.stats.unprotected_ignored += 1;
-            if self.state == State::WaitFinished
+            if self.is_handshaking()
                 && !self.flight.is_fully_acked()
                 && self.timer.on_peer_retransmit(now)
             {
@@ -1003,14 +1423,27 @@ impl ServerConnection {
                 return;
             }
         };
-        match self.flight.on_ack(now, rn.epoch, ack.record_numbers.iter()) {
+        // RFC 9147 §7: "During the handshake, ACK records MUST be sent with
+        // an epoch which is equal to or higher than the record which is
+        // being acknowledged" (erratum 8108 asks the receiver to check it).
+        // After the handshake the two directions change epochs on their
+        // own, so a KeyUpdate of a server ahead of the client can only be
+        // acknowledged from a lower epoch: an ACK protected with
+        // application keys may name any record (docs/DESIGN.md §3.12, "As
+        // implemented (M8)"). An unprotected ACK never got here.
+        let limit = if rn.epoch >= dtls13_keys::EPOCH_APPLICATION {
+            u64::MAX
+        } else {
+            rn.epoch
+        };
+        match self.flight.on_ack(now, limit, ack.record_numbers.iter()) {
             Ok(outcome) => {
                 if let Some(rtt) = outcome.rtt_sample {
                     self.timer.on_rtt_sample(rtt);
                 }
                 if outcome.complete {
                     self.timer.disarm(now);
-                } else if self.state == State::WaitFinished {
+                } else if self.is_handshaking() {
                     // RFC 9147 §5.8.1 case 2: "upon receiving an ACK for a
                     // partial flight ... retransmits the unacknowledged
                     // portion of the flight"
@@ -1020,6 +1453,34 @@ impl ServerConnection {
             Err(e) => {
                 // RFC 9147 §7 and erratum 8108: an ACK naming a record of a
                 // higher epoch than its own
+                let alert = e.alert().unwrap_or(AlertDescription::ILLEGAL_PARAMETER);
+                self.fail(Error::peer(alert, "ACK names a record of a higher epoch"));
+                return;
+            }
+        }
+        if self.key_update.is_empty() {
+            return;
+        }
+        // the KeyUpdate is its own flight (RFC 9147 §5.8.4: "reliability is
+        // established via independent state machines")
+        match self
+            .key_update
+            .on_ack(now, limit, ack.record_numbers.iter())
+        {
+            Ok(outcome) if outcome.complete => {
+                if let Err(e) = self.finish_key_update(now) {
+                    self.fail(e);
+                }
+            }
+            Ok(outcome) => {
+                if let Some(rtt) = outcome.rtt_sample {
+                    self.key_update_timer.on_rtt_sample(rtt);
+                }
+                if outcome.newly_acked {
+                    self.key_update.begin_transmission(now);
+                }
+            }
+            Err(e) => {
                 let alert = e.alert().unwrap_or(AlertDescription::ILLEGAL_PARAMETER);
                 self.fail(Error::peer(alert, "ACK names a record of a higher epoch"));
             }
@@ -1086,27 +1547,29 @@ impl ServerConnection {
         [
             self.timer.deadline(),
             self.acks.deadline(),
-            if self.state == State::WaitFinished {
+            if self.is_handshaking() {
                 self.deadline
             } else {
                 None
             },
-            self.retire_handshake_at,
+            self.key_update_timer.deadline(),
+            self.retire_read_at.map(|(_, t)| t),
         ]
         .into_iter()
         .flatten()
         .min()
     }
 
-    /// Time passed: retransmits the flight on timeout (RFC 9147 §5.8.1),
-    /// ends a handshake past its deadline or its retransmission limit
-    /// ([`Error::HandshakeTimeout`]), and retires the client's handshake
-    /// keys after the grace period.
+    /// Time passed: retransmits the flight or the KeyUpdate on timeout (RFC
+    /// 9147 §5.8.1, §5.8.4), ends a handshake past its deadline or its
+    /// retransmission limit ([`Error::HandshakeTimeout`]) and a KeyUpdate
+    /// past its limit ([`Error::KeyUpdateTimeout`]), and retires the
+    /// client's old read keys after their grace period.
     pub fn handle_timeout(&mut self, now: Instant) {
         if self.is_terminal() {
             return;
         }
-        if self.state == State::WaitFinished && self.deadline.is_some_and(|d| now >= d) {
+        if self.is_handshaking() && self.deadline.is_some_and(|d| now >= d) {
             self.fail(Error::HandshakeTimeout);
             return;
         }
@@ -1116,18 +1579,34 @@ impl ServerConnection {
                     self.flight.begin_transmission(now);
                     self.stats.retransmissions += 1;
                 }
-                TimerAction::GiveUp if self.state == State::WaitFinished => {
+                TimerAction::GiveUp if self.is_handshaking() => {
                     self.fail(Error::HandshakeTimeout);
                     return;
                 }
                 _ => {}
             }
         }
-        if self.retire_handshake_at.is_some_and(|t| now >= t) {
-            self.retire_handshake_at = None;
-            // fails only if the client never used epoch 3; then the keys
-            // stay until it does
-            let _ = self.record.retire_read(EPOCH_HANDSHAKE);
+        if self.key_update_timer.deadline().is_some_and(|d| now >= d) {
+            match self.key_update_timer.on_timeout(now) {
+                TimerAction::Retransmit => {
+                    self.key_update.begin_transmission(now);
+                    self.stats.retransmissions += 1;
+                }
+                TimerAction::GiveUp => {
+                    self.fail(Error::KeyUpdateTimeout);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Some((epoch, t)) = self.retire_read_at
+            && now >= t
+        {
+            self.retire_read_at = None;
+            // fails only if the client still uses that epoch (it never sent
+            // in the next one); then the record layer drops it when the
+            // client moves on
+            let _ = self.record.retire_read(epoch);
         }
     }
 
@@ -1164,6 +1643,7 @@ impl ServerConnection {
             self.stats.acks_sent += 1;
         }
         pos = self.write_flight(now, out, pos);
+        pos = self.write_key_update(now, out, pos);
         self.sent(pos)
     }
 
@@ -1179,80 +1659,61 @@ impl ServerConnection {
         Some(len)
     }
 
-    /// Appends flight records to `out` from `pos`; returns the new end.
-    fn write_flight(&mut self, now: Instant, out: &mut [u8], mut pos: usize) -> usize {
-        let opts = SealOptions::default();
-        // a protected record costs more than a DTLSPlaintext header (13)
-        let overhead = self.record.overhead(&opts).max(wire::PLAINTEXT_HEADER_LEN);
-        let mut sealed_any = false;
-        loop {
-            let mut room = out.len().saturating_sub(pos);
-            if let Some(b) = &self.budget {
-                // RFC 9147 §5.1: before the address is validated, at most
-                // three times what the client sent
-                room = room.min(b.left().saturating_sub(pos));
+    /// Appends records of the handshake flight to `out` from `pos`;
+    /// returns the new end.
+    fn write_flight(&mut self, now: Instant, out: &mut [u8], pos: usize) -> usize {
+        let budget = self.budget.map(|b| b.left());
+        match seal_flight(
+            &mut self.flight,
+            &mut self.record,
+            &mut self.scratch,
+            budget,
+            out,
+            pos,
+        ) {
+            Ok((end, sealed_any)) => {
+                if sealed_any && self.flight_needs_arm && !self.flight.has_pending() {
+                    // RFC 9147 §5.8.1: "Once the messages have been sent,
+                    // the implementation then sets a retransmit timer and
+                    // enters the WAITING state."
+                    self.timer.arm(now);
+                    self.flight_needs_arm = false;
+                }
+                end
             }
-            // a record with at least a handshake fragment header and a byte
-            let Some(payload_room) = room
-                .checked_sub(overhead)
-                .filter(|&r| r > dtls13_fragment::HANDSHAKE_HEADER_LEN)
-            else {
-                break;
-            };
-            let payload_room = payload_room
-                .min(self.record.max_payload(&opts))
-                .min(self.scratch.len());
-            let Some(buf) = self.scratch.get_mut(..payload_room) else {
-                break;
-            };
-            let payload = match self.flight.next_record(buf) {
-                Ok(Some(p)) => p,
-                Ok(None) => break,
-                Err(FragmentError::BufferTooSmall { .. }) => break,
-                Err(_) => {
-                    self.fail(Error::Internal("flight"));
-                    break;
-                }
-            };
-            let Some(data) = self.scratch.get(..payload.len) else {
-                break;
-            };
-            let Some(dst) = out.get_mut(pos..) else {
-                break;
-            };
-            let sealed = if payload.epoch == 0 {
-                self.record.seal_plaintext(payload.content_type, data, dst)
-            } else {
-                self.record
-                    .seal(payload.epoch, payload.content_type, data, &opts, dst)
-            };
-            match sealed {
-                Ok(s) => {
-                    pos += s.len;
-                    sealed_any = true;
-                    self.flight.record_sent(RecordNumber {
-                        epoch: s.epoch,
-                        sequence_number: s.seq,
-                    });
-                }
-                Err(e) => {
-                    self.fail(if e.is_fatal() {
-                        Error::Record(e)
-                    } else {
-                        Error::Internal("sealing a flight record")
-                    });
-                    break;
-                }
+            Err(e) => {
+                self.fail(e);
+                pos
             }
         }
-        if sealed_any && self.flight_needs_arm && !self.flight.has_pending() {
-            // RFC 9147 §5.8.1: "Once the messages have been sent, the
-            // implementation then sets a retransmit timer and enters the
-            // WAITING state."
-            self.timer.arm(now);
-            self.flight_needs_arm = false;
+    }
+
+    /// Appends the records of a KeyUpdate being sent (its own flight, RFC
+    /// 9147 §5.8.4).
+    fn write_key_update(&mut self, now: Instant, out: &mut [u8], pos: usize) -> usize {
+        if self.key_update.is_empty() || self.is_terminal() {
+            return pos;
         }
-        pos
+        match seal_flight(
+            &mut self.key_update,
+            &mut self.record,
+            &mut self.scratch,
+            None,
+            out,
+            pos,
+        ) {
+            Ok((end, sealed_any)) => {
+                if sealed_any && self.key_update_needs_arm && !self.key_update.has_pending() {
+                    self.key_update_timer.arm(now);
+                    self.key_update_needs_arm = false;
+                }
+                end
+            }
+            Err(e) => {
+                self.fail(e);
+                pos
+            }
+        }
     }
 
     /// Seals an ACK of the recorded records into `out`, in the highest
@@ -1268,7 +1729,15 @@ impl ServerConnection {
             .min(self.record.max_payload(&opts))
             .min(self.scratch.len());
         let buf = self.scratch.get_mut(..room)?;
-        let n = self.acks.write_ack(epoch, buf).ok()?;
+        // after the handshake an ACK may name records of a higher epoch
+        // than its own (a client ahead after its KeyUpdates; see
+        // `on_ack_record`)
+        let names = if self.state == State::Established {
+            u64::MAX
+        } else {
+            epoch
+        };
+        let n = self.acks.write_ack(names, buf).ok()?;
         let body = self.scratch.get(..n)?;
         match self.record.seal(epoch, ContentType::ACK, body, &opts, out) {
             Ok(s) => Some(s.len),
@@ -1313,10 +1782,12 @@ impl ServerConnection {
     /// the client's record_size_limit); [`Error::KeysExhausted`] when the
     /// sending keys reached their limit; a fatal record error ends the
     /// connection.
-    pub fn send(&mut self, _now: Instant, data: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    pub fn send(&mut self, now: Instant, data: &[u8], out: &mut [u8]) -> Result<usize, Error> {
         match self.state {
             State::Established => {}
-            State::WaitFinished => return Err(Error::NotEstablished),
+            State::WaitCertificate | State::WaitCertificateVerify | State::WaitFinished => {
+                return Err(Error::NotEstablished);
+            }
             State::Closed | State::Failed => return Err(Error::Closed),
         }
         let epoch = self
@@ -1339,6 +1810,7 @@ impl ServerConnection {
             Ok(s) => {
                 self.stats.datagrams_sent += 1;
                 self.stats.bytes_sent += s.len as u64;
+                self.maybe_key_update(now);
                 Ok(s.len)
             }
             Err(dtls13_record::RecordError::KeyExhausted { .. }) => Err(Error::KeysExhausted),
@@ -1366,6 +1838,74 @@ impl ServerConnection {
             description: AlertDescription::CLOSE_NOTIFY,
         });
     }
+}
+
+/// Appends records of `flight`'s current transmission to `out` from `pos`
+/// (at most `budget` bytes in all, when the address is not validated):
+/// the new end and whether anything was sealed.
+fn seal_flight(
+    flight: &mut Flight,
+    record: &mut RecordLayer13,
+    scratch: &mut [u8],
+    budget: Option<usize>,
+    out: &mut [u8],
+    mut pos: usize,
+) -> Result<(usize, bool), Error> {
+    let opts = SealOptions::default();
+    // a protected record costs more than a DTLSPlaintext header (13)
+    let overhead = record.overhead(&opts).max(wire::PLAINTEXT_HEADER_LEN);
+    let mut sealed_any = false;
+    loop {
+        let mut room = out.len().saturating_sub(pos);
+        if let Some(left) = budget {
+            // RFC 9147 §5.1: before the address is validated, at most three
+            // times what the client sent
+            room = room.min(left.saturating_sub(pos));
+        }
+        // a record with at least a handshake fragment header and a byte
+        let Some(payload_room) = room
+            .checked_sub(overhead)
+            .filter(|&r| r > dtls13_fragment::HANDSHAKE_HEADER_LEN)
+        else {
+            break;
+        };
+        let payload_room = payload_room
+            .min(record.max_payload(&opts))
+            .min(scratch.len());
+        let Some(buf) = scratch.get_mut(..payload_room) else {
+            break;
+        };
+        let payload = match flight.next_record(buf) {
+            Ok(Some(p)) => p,
+            Ok(None) | Err(FragmentError::BufferTooSmall { .. }) => break,
+            Err(_) => return Err(Error::Internal("flight")),
+        };
+        let (Some(data), Some(dst)) = (scratch.get(..payload.len), out.get_mut(pos..)) else {
+            break;
+        };
+        let sealed = if payload.epoch == 0 {
+            record.seal_plaintext(payload.content_type, data, dst)
+        } else {
+            record.seal(payload.epoch, payload.content_type, data, &opts, dst)
+        };
+        match sealed {
+            Ok(s) => {
+                pos += s.len;
+                sealed_any = true;
+                flight.record_sent(RecordNumber {
+                    epoch: s.epoch,
+                    sequence_number: s.seq,
+                });
+            }
+            Err(e) if e.is_fatal() => return Err(Error::Record(e)),
+            Err(_) => return Err(Error::Internal("sealing a flight record")),
+        }
+    }
+    Ok((pos, sealed_any))
+}
+
+fn chain_bytes(chain: &[CertificateDer<'static>]) -> usize {
+    chain.iter().map(|c| c.as_ref().len()).sum()
 }
 
 fn fragment_reason(e: &FragmentError) -> &'static str {

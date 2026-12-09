@@ -22,7 +22,10 @@
 //!   EncryptedExtensions, Certificate, CertificateVerify and Finished in
 //!   epoch 2), retransmits it on timeout or partial ACK (RFC 9147 §5.8),
 //!   verifies the client's Finished, acknowledges the client's final
-//!   flight (§7), and then carries application data in epoch 3.
+//!   flight (§7), and then carries application data in epoch 3 and up.
+//!   With a `ClientCertVerifier` it asks for and checks client
+//!   certificates (RFC 8446 §4.3.2, §4.4.2); KeyUpdates in both
+//!   directions follow RFC 9147 §8.
 //!
 //! The pieces come from the other crates of this project: records from
 //! `dtls13-record`, fragments, flights, timers and ACKs from
@@ -87,8 +90,10 @@ pub use acceptor::{
 };
 pub use config::{
     DEFAULT_CIPHER_SUITES, DEFAULT_FINAL_FLIGHT_LINGER, DEFAULT_GROUPS, DEFAULT_HANDSHAKE_TIMEOUT,
-    DEFAULT_MTU, Limits, MIN_MTU, ServerConfig, ServerConfigBuilder, SystemTimeProvider,
-    TimeProvider,
+    DEFAULT_KEY_UPDATE_ANSWER_INTERVAL, DEFAULT_MTU, DEFAULT_OLD_EPOCH_LINGER, Limits, MIN_MTU,
+    ServerConfig, ServerConfigBuilder, SystemTimeProvider, TimeProvider,
 };
 pub use error::{Disposition, Error};
-pub use server::{Event, Incoming, MAX_INCOMING_RECORDS, Negotiated, ServerConnection, Stats};
+pub use server::{
+    Event, Incoming, KeyUpdateDirection, MAX_INCOMING_RECORDS, Negotiated, ServerConnection, Stats,
+};

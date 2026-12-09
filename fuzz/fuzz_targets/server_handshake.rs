@@ -2,8 +2,8 @@
 //! §9.3): the connection starts from a genuine, validated ClientHello2 of
 //! the test client, which then holds the client's keys, so the fuzzer can
 //! send protected records (any handshake payload, any content type) as
-//! well as genuine, changed, replayed and arbitrary datagrams, and move
-//! time. Checked: no panic; datagrams never exceed the MTU; memory stays
+//! well as genuine, changed, replayed and arbitrary datagrams, start
+//! KeyUpdates on either side, and move time. Checked: no panic; datagrams never exceed the MTU; memory stays
 //! within the limits (docs/DESIGN.md §5.4); after a failure the connection
 //! sends at most its one alert and takes nothing more.
 //!
@@ -45,7 +45,7 @@ fuzz_target!(|data: &[u8]| {
         let len = usize::from(input[1]).min(input.len() - 2);
         let bytes = &input[2..2 + len];
         input = &input[2 + len..];
-        match op % 9 {
+        match op % 10 {
             // the server's datagrams to the client
             0 => {
                 while let Some(m) = conn.poll_transmit(now, &mut out) {
@@ -87,7 +87,7 @@ fuzz_target!(|data: &[u8]| {
                 if !genuine.is_empty() {
                     let i = usize::from(bytes.first().copied().unwrap_or(0)) % genuine.len();
                     let mut g = genuine[i].clone();
-                    if op % 9 == 6 {
+                    if op % 10 == 6 {
                         for (x, m) in g.iter_mut().zip(bytes.iter().skip(1)) {
                             *x ^= m;
                         }
@@ -104,6 +104,15 @@ fuzz_target!(|data: &[u8]| {
                 }
                 if c.poll_timeout().is_some_and(|t| t <= now) {
                     c.handle_timeout(now);
+                }
+            }
+            // KeyUpdates (RFC 9147 §8) from either side
+            9 => {
+                let request = bytes.first().is_some_and(|b| b & 1 == 1);
+                if bytes.first().is_some_and(|b| b & 2 == 2) {
+                    let _ = conn.key_update(now, request);
+                } else {
+                    c.key_update(now, request);
                 }
             }
             // application data both ways

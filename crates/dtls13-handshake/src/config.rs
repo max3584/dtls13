@@ -4,7 +4,7 @@ use core::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use dtls13_cert::{CertifiedKey, ResolvesServerCert, StaticCertResolver};
+use dtls13_cert::{CertifiedKey, ClientCertVerifier, ResolvesServerCert, StaticCertResolver};
 use dtls13_codec::{CipherSuite, NamedGroup};
 use dtls13_crypto::{CryptoProvider, KxGroup, Tls13Suite};
 use dtls13_fragment::{DEFAULT_MAX_ACK_RECORDS, ReassemblyLimits, TimerConfig};
@@ -50,6 +50,17 @@ pub const MIN_MTU: usize = 128;
 /// retransmit of its ACK").
 pub const DEFAULT_FINAL_FLIGHT_LINGER: Duration = Duration::from_secs(240);
 
+/// How long the client's previous read keys are kept after it moved to
+/// new keys with a KeyUpdate, for reordered records: one maximum segment
+/// lifetime (RFC 9147 §4.2.1: implementations "MAY choose to retain keying
+/// material from previous epochs for up to the default MSL").
+pub const DEFAULT_OLD_EPOCH_LINGER: Duration = Duration::from_secs(120);
+
+/// The shortest time between two KeyUpdates the server sends in answer to
+/// the client's update_requested (docs/DESIGN.md §5.8: the peer's
+/// KeyUpdates are rate-limited).
+pub const DEFAULT_KEY_UPDATE_ANSWER_INTERVAL: Duration = Duration::from_secs(1);
+
 /// The bounds on what a connection keeps for the peer (docs/DESIGN.md
 /// §5.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +96,7 @@ pub struct ServerConfig {
     pub(crate) suites: Vec<&'static Tls13Suite>,
     pub(crate) groups: Vec<&'static dyn KxGroup>,
     pub(crate) cert_resolver: Arc<dyn ResolvesServerCert>,
+    pub(crate) client_verifier: Option<Arc<dyn ClientCertVerifier>>,
     pub(crate) alpn: Vec<Vec<u8>>,
     pub(crate) limits: Limits,
     pub(crate) timer: TimerConfig,
@@ -94,6 +106,8 @@ pub struct ServerConfig {
     pub(crate) record_size_limit: u16,
     pub(crate) time: Arc<dyn TimeProvider>,
     pub(crate) final_flight_linger: Duration,
+    pub(crate) old_epoch_linger: Duration,
+    pub(crate) key_update_answer_interval: Duration,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -108,6 +122,7 @@ impl fmt::Debug for ServerConfig {
                 &self.groups.iter().map(|g| g.name()).collect::<Vec<_>>(),
             )
             .field("alpn", &self.alpn)
+            .field("client_auth", &self.client_verifier.is_some())
             .field("mtu", &self.mtu)
             .field("handshake_timeout", &self.handshake_timeout)
             .finish_non_exhaustive()
@@ -129,6 +144,7 @@ impl ServerConfig {
             suites: None,
             groups: None,
             cert_resolver: None,
+            client_verifier: None,
             alpn: Vec::new(),
             limits: Limits::default(),
             timer: TimerConfig::default(),
@@ -138,6 +154,8 @@ impl ServerConfig {
             record_size_limit: MAX_INNER_PLAINTEXT_LEN as u16,
             time: Arc::new(SystemTimeProvider),
             final_flight_linger: DEFAULT_FINAL_FLIGHT_LINGER,
+            old_epoch_linger: DEFAULT_OLD_EPOCH_LINGER,
+            key_update_answer_interval: DEFAULT_KEY_UPDATE_ANSWER_INTERVAL,
         }
     }
 
@@ -154,6 +172,12 @@ impl ServerConfig {
     /// The key exchange groups, in the server's order of preference.
     pub fn groups(&self) -> impl Iterator<Item = NamedGroup> + '_ {
         self.groups.iter().map(|g| g.name())
+    }
+
+    /// The client certificate verifier, if clients are asked for
+    /// certificates.
+    pub fn client_cert_verifier(&self) -> Option<&Arc<dyn ClientCertVerifier>> {
+        self.client_verifier.as_ref()
     }
 
     /// The application protocols (ALPN), in the server's order of
@@ -194,6 +218,7 @@ pub struct ServerConfigBuilder {
     suites: Option<Vec<CipherSuite>>,
     groups: Option<Vec<NamedGroup>>,
     cert_resolver: Option<Arc<dyn ResolvesServerCert>>,
+    client_verifier: Option<Arc<dyn ClientCertVerifier>>,
     alpn: Vec<Vec<u8>>,
     limits: Limits,
     timer: TimerConfig,
@@ -203,6 +228,8 @@ pub struct ServerConfigBuilder {
     record_size_limit: u16,
     time: Arc<dyn TimeProvider>,
     final_flight_linger: Duration,
+    old_epoch_linger: Duration,
+    key_update_answer_interval: Duration,
 }
 
 impl fmt::Debug for ServerConfigBuilder {
@@ -246,6 +273,17 @@ impl ServerConfigBuilder {
     /// One certificate chain and key for every client.
     pub fn with_single_cert(self, key: Arc<CertifiedKey>) -> Self {
         self.with_cert_resolver(Arc::new(StaticCertResolver::new(key)))
+    }
+
+    /// Client certificates (RFC 8446 §4.3.2, §4.4.2): when the verifier
+    /// offers client authentication, the server sends a
+    /// CertificateRequest with its signature schemes and CA names, checks
+    /// the client's chain with `verify_client_cert` and its
+    /// CertificateVerify with `verify_signature`. Without a verifier (the
+    /// default) no certificate is asked for.
+    pub fn with_client_cert_verifier(mut self, verifier: Arc<dyn ClientCertVerifier>) -> Self {
+        self.client_verifier = Some(verifier);
+        self
     }
 
     /// The cipher suites, in order of preference. Default
@@ -320,6 +358,21 @@ impl ServerConfigBuilder {
     /// to acknowledge a retransmitted final flight. Default 240 s.
     pub fn with_final_flight_linger(mut self, linger: Duration) -> Self {
         self.final_flight_linger = linger;
+        self
+    }
+
+    /// How long the client's previous read keys are kept after a KeyUpdate.
+    /// Default 120 s.
+    pub fn with_old_epoch_linger(mut self, linger: Duration) -> Self {
+        self.old_epoch_linger = linger;
+        self
+    }
+
+    /// The shortest time between two KeyUpdates sent in answer to the
+    /// client's update_requested; requests in between get no new update
+    /// (the client's own new keys are still taken). Default 1 s.
+    pub fn with_key_update_answer_interval(mut self, interval: Duration) -> Self {
+        self.key_update_answer_interval = interval;
         self
     }
 
@@ -415,6 +468,7 @@ impl ServerConfigBuilder {
             suites,
             groups,
             cert_resolver,
+            client_verifier: self.client_verifier,
             alpn: self.alpn,
             limits: self.limits,
             timer: self.timer,
@@ -424,6 +478,8 @@ impl ServerConfigBuilder {
             record_size_limit: self.record_size_limit,
             time: self.time,
             final_flight_linger: self.final_flight_linger,
+            old_epoch_linger: self.old_epoch_linger,
+            key_update_answer_interval: self.key_update_answer_interval,
         })
     }
 }

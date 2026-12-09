@@ -461,3 +461,128 @@ fn many_clients_at_once() {
         server.conns.values().map(|c| c.client_random()).collect();
     assert_eq!(randoms.len(), n);
 }
+
+/// KeyUpdates in both directions over a bad network, with a client
+/// certificate in half the seeds (RFC 9147 §8, §5.8.4; docs/DESIGN.md
+/// §9.2: "KeyUpdate with lost ACKs and reordered records around the epoch
+/// change").
+fn run_key_update_seed(seed: u64) -> Result<(), String> {
+    let mut r = Rng::new(seed ^ 0x4b55);
+    let loss = [0.0, 0.1, 0.3][r.below(3) as usize];
+    let with_cert = r.chance(0.5);
+    let mut sim = Sim::new(seed, 2);
+    sim.set_links(
+        0,
+        1,
+        LinkConfig::default()
+            .with_loss(loss)
+            .with_duplicate(0.1)
+            .with_delay(Duration::from_millis(10))
+            .with_jitter(Duration::from_millis([0, 40][r.below(2) as usize])),
+    );
+    let mut b = ServerConfig::builder()
+        .with_single_cert(server_key("server-p256"))
+        .with_time_provider(Arc::new(SimTime(sim.clock())))
+        .with_timer(patient_timer())
+        .with_handshake_timeout(Duration::from_secs(600))
+        .with_key_update_answer_interval(Duration::ZERO);
+    if with_cert {
+        let v = dtls13_cert::WebPkiClientVerifier::builder(vec![cert("root-p384")], provider())
+            .build()
+            .unwrap();
+        b = b.with_client_cert_verifier(Arc::new(v));
+    }
+    let config = Arc::new(b.build().unwrap());
+    let acceptor = Acceptor::with_config(config, CookiePolicy::Always(cookie_keys()))
+        .with_time_provider(Arc::new(SimTime(sim.clock())));
+    let mut server = ServerEndpoint::new(acceptor);
+    server.echo = true;
+    let mut cfg = ClientConfig::new();
+    cfg.timer = patient_timer();
+    if with_cert {
+        let chain = vec![cert("client-p384"), cert("inter-p384")];
+        let key = fixture("client-p384.key.der");
+        cfg.client_cert = Some(Arc::new(
+            dtls13_cert::CertifiedKey::from_der(
+                chain,
+                dtls13_crypto::PrivateKeyDer::Pkcs8(&key),
+                &*provider(),
+            )
+            .unwrap(),
+        ));
+    }
+    let mut client = ClientEndpoint::new(TestClient::new(provider(), cfg), SERVER);
+    let mut next_action = Duration::ZERO;
+    let target = 8;
+    loop {
+        if sim.elapsed() > Duration::from_secs(900) {
+            return Err(format!(
+                "loss {loss}: time limit; client w{} r{}, server {:?}",
+                client.client.write_epoch,
+                client.client.read_epoch,
+                server.events.get(&1)
+            ));
+        }
+        if let Some(e) = server.failure(1) {
+            return Err(format!("loss {loss}: server failed {e:?}"));
+        }
+        if client.client.is_failed() {
+            return Err(format!(
+                "loss {loss}: client failed {:?}",
+                client.client.state
+            ));
+        }
+        let done = client.client.write_epoch >= target && client.client.read_epoch >= target;
+        if done && client.client.received.len() >= 3 {
+            break;
+        }
+        if server.complete(1) && client.client.is_done() && sim.elapsed() >= next_action {
+            next_action = sim.elapsed() + Duration::from_millis(300);
+            let now = sim.now();
+            if !done {
+                if !client.client.key_update_pending() && client.client.write_epoch < target {
+                    client.client.key_update(now, sim.rng().chance(0.3));
+                }
+                if let Some(c) = server.conns.get_mut(&1)
+                    && client.client.read_epoch < target
+                {
+                    let _ = c.key_update(now, false);
+                }
+            }
+            client.to_send.push_back(b"ping".to_vec());
+            if done {
+                client.client.received.push(Vec::new());
+            }
+        }
+        let mut eps: [&mut dyn Endpoint; 2] = [&mut server, &mut client];
+        if !sim.step(&mut eps) {
+            let t = sim.elapsed() + Duration::from_millis(100);
+            sim.advance_to(t);
+        }
+    }
+    if with_cert {
+        assert!(server.conns[&1].peer_certificates().is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn key_updates_over_bad_networks() {
+    let n: u64 = std::env::var("SIM_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(200, |n: u64| n / 5);
+    let failures: Vec<String> = (0..n)
+        .filter_map(|seed| {
+            run_key_update_seed(seed)
+                .err()
+                .map(|e| format!("seed {seed}: {e}"))
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {n}:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
