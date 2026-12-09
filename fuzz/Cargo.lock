@@ -78,6 +78,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dtls13-fragment"
+version = "0.0.0"
+dependencies = [
+ "dtls13-codec",
+]
+
+[[package]]
 name = "dtls13-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -85,6 +92,7 @@ dependencies = [
  "bumpalo",
  "dtls13-codec",
  "dtls13-crypto",
+ "dtls13-fragment",
  "dtls13-keys",
  "dtls13-record",
  "libfuzzer-sys",

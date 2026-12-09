@@ -28,6 +28,10 @@ dtls13-keys = { version = "0.0.0", path = "../dtls13-keys" }
 # by both versions of the handshake, so always on and re-exported as
 # `dtls13::record`.
 dtls13-record = { version = "0.0.0", path = "../dtls13-record" }
+# Handshake fragmentation, flights, the retransmission timer and ACKs,
+# needed by both versions of the handshake, so always on and re-exported as
+# `dtls13::fragment`.
+dtls13-fragment = { version = "0.0.0", path = "../dtls13-fragment" }
 
 [features]
 # The planned features (docs/DESIGN.md, "The facade crate"): server, client,

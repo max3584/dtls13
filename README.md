@@ -7,8 +7,9 @@ draft-ietf-tls-ecdhe-mlkem) on top of DTLS 1.3.
 
 **Status: in development. The wire codec (`dtls13-codec`), the crypto
 provider traits with the aws-lc-rs provider (`dtls13-crypto`), key
-derivation (`dtls13-keys`) and the record layer (`dtls13-record`) exist so
-far; nothing here can run a handshake yet.**
+derivation (`dtls13-keys`), the record layer (`dtls13-record`) and handshake
+fragmentation, flights and retransmission (`dtls13-fragment`) exist so far;
+nothing here can run a handshake yet.**
 
 ## Why
 
@@ -56,7 +57,7 @@ the codec for a sniffer or a proxy, can depend on that crate alone.
 | `dtls13-codec` | Encoding and decoding of records and handshake messages (pure functions) |
 | `dtls13-crypto` | The crypto provider traits, with aws-lc-rs as the default provider |
 | `dtls13-record` | Record layer: protection, epochs, the replay window |
-| `dtls13-fragment` | Handshake message fragmentation, reassembly and retransmission |
+| `dtls13-fragment` | Handshake message fragmentation, reassembly, flights, the retransmission timer and ACKs |
 | `dtls13-cookie` | Stateless cookies (HelloVerifyRequest in 1.2, HelloRetryRequest in 1.3) |
 | `dtls13-keys` | Key derivation: the DTLS 1.2 PRF and the DTLS 1.3 key schedule |
 | `dtls13-cert` | Certificate selection and verification traits, with a webpki verifier |
