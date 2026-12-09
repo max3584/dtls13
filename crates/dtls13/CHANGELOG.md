@@ -9,3 +9,5 @@ the rules in docs/DESIGN.md ("Library hygiene").
 ### Added
 
 - `dtls13::codec`, a re-export of `dtls13-codec`.
+- `dtls13::crypto`, a re-export of `dtls13-crypto`, and the default feature
+  `aws-lc-rs` that builds its aws-lc-rs provider.

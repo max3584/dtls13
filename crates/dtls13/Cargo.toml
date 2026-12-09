@@ -17,11 +17,18 @@ publish = false
 # The codec is level 0 of the crate graph and needed by every feature, so it
 # is always on and re-exported as `dtls13::codec` (docs/DESIGN.md §3.13).
 dtls13-codec = { version = "0.0.0", path = "../dtls13-codec" }
+# The crypto provider traits are needed by every protocol feature, so they are
+# always on and re-exported as `dtls13::crypto`; the `aws-lc-rs` feature
+# chooses whether the default provider is built.
+dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", default-features = false }
 
 [features]
 # The planned features (docs/DESIGN.md, "The facade crate"): server, client,
 # dtls12, mlkem, aws-lc-rs, webpki. They are added together with the crates
 # they turn on, so that no feature is a no-op.
+default = ["aws-lc-rs"]
+# The default crypto provider, `dtls13::crypto::aws_lc_rs`.
+aws-lc-rs = ["dtls13-crypto/aws-lc-rs"]
 
 [package.metadata.docs.rs]
 all-features = true
