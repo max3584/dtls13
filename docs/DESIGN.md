@@ -352,6 +352,14 @@ pub enum EncodeError { BufferTooSmall { needed: usize }, TooLong { field: &'stat
 Duplicate extensions are rejected in the codec (RFC 8446 §4.2: "There MUST NOT
 be more than one extension of the same type in a given extension block").
 
+As implemented (M1/M2): errors from framing a datagram are a separate
+`RecordError` whose `alert()` is always `None`, because invalid records are
+dropped silently (RFC 9147 §4.5.2). Encoding refuses what decoding refuses
+(spec bounds, duplicates, extensions in a message where they do not belong);
+the `Limits` caps apply to decoding only and are receiver policy. Where RFC
+9846 relaxed an RFC 8446 bound (CertificateRequest and NewSessionTicket
+extensions, both `<0..2^16-1>`), the codec follows RFC 9846.
+
 ### 3.6 `dtls13-crypto`
 
 **Responsibility.** The boundary to the cryptographic library. Defines the
@@ -758,6 +766,14 @@ output is polled. No clock, no sockets, no threads, no async.
 §4.1, §4.2, §4.3, §4.4, §4.6.3, §6, §9.2 (mandatory extensions), §9.3; RFC
 6347 §4.2; RFC 5246 §7.4; RFC 8422 §5; RFC 7627 §5.2; RFC 6066 §3; RFC 7301
 §3.2; RFC 8449 §4; RFC 10024 §4. Details in §4 and §5 of this document.
+
+Checks left to this crate by the codec (TODO when the state machines are
+written): `pre_shared_key` must be the last extension of a ClientHello, and
+servers MUST check that and fail with illegal_parameter (RFC 8446 §4.2.11),
+even though PSK is not supported; which extensions may appear in
+which message (RFC 8446 §4.2 table); the version-dependent minimums (DTLS
+1.3 ClientHello extensions, an empty `legacy_cookie`, one ALPN name from a
+server); a record without a connection ID when one was negotiated.
 
 **API sketch.** See §4.
 
