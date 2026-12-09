@@ -194,7 +194,7 @@ impl CookieKeys {
         let out = out
             .get_mut(..len)
             .ok_or(CookieError::BufferTooSmall { needed: len })?;
-        let (key_id, key) = self.current();
+        let (key_id, key) = self.minting_key(now)?;
         let body_len = len.saturating_sub(TAG_LEN);
         let (body, tag_out) = out
             .split_at_mut_checked(body_len)
@@ -202,7 +202,7 @@ impl CookieKeys {
         write_body(body, key_id, now.stamp(), state)
             .ok_or(CookieError::BufferTooSmall { needed: len })?;
         let mut tag = [0u8; TAG_LEN];
-        Self::tag(key, LABEL, client, &[body], &mut tag);
+        Self::tag(key.get(), LABEL, client, &[body], &mut tag);
         tag_out.copy_from_slice(&tag);
         Ok(len)
     }
@@ -238,10 +238,9 @@ impl CookieKeys {
         cookie: &'c [u8],
     ) -> Result<HrrState<'c>, CookieError> {
         let p = parse(cookie).ok_or(CookieError::Malformed)?;
-        let key = self.key_for(p.key_id).ok_or(CookieError::UnknownKey)?;
-        self.check_fresh(now, p.stamp)?;
+        let key = self.verifying_key(now, p.key_id, p.stamp)?;
         let mut expected = [0u8; TAG_LEN];
-        Self::tag(key, LABEL, client, &[p.body], &mut expected);
+        Self::tag(key.get(), LABEL, client, &[p.body], &mut expected);
         if !self.tags_equal(&expected, p.tag) {
             return Err(CookieError::BadTag);
         }

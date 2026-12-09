@@ -28,8 +28,12 @@ the rules in docs/DESIGN.md ("Library hygiene").
 - `CookieKeys`: key rotation with acceptance of the previous key, by hand
   (`rotate`, `rotate_to`, `retire_previous`) or on a schedule derived from
   a shared seed (`with_schedule`, `refresh`: generations `g - 1`, `g` and
-  `g + 1` of `unix_seconds / rotation_period`), so that several server
-  instances accept each other's cookies with no coordination.
+  `g + 1` of `unix_seconds / rotation_period`, cached), so that several
+  server instances accept each other's cookies with no coordination.
+  Scheduled cookies are minted with the key of the generation of `now`
+  and checked with the key of the generation of their issue time
+  (derived if not cached), so acceptance depends only on the cookie's age,
+  not on when a set was refreshed.
   `CookieSecret` is wiped on drop.
 - `CookieError` with a `Disposition`: an invalid cookie (`Malformed`,
   `UnknownKey`, `Expired`, `FromFuture`, `BadTag`) maps to illegal_parameter

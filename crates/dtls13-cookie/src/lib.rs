@@ -19,9 +19,10 @@
 //! key that made it, and ends with a 16-byte HMAC-SHA256 tag, checked in
 //! constant time with the provider's `ct_eq`. A cookie is accepted only
 //! from the address and port it was sent to, only for its lifetime (30 s
-//! by default, [`CookieConfig`]), and only while its key is held
-//! ([`CookieKeys`]: the current key and the previous one, rotated by hand
-//! or on a schedule shared by several server instances).
+//! by default, [`CookieConfig`]), and only under a key of the set
+//! ([`CookieKeys`]: the current key and the previous one, rotated by hand,
+//! or keys derived per period from a seed shared by several server
+//! instances).
 //!
 //! What to do with an invalid cookie depends on the version
 //! ([`Disposition::Invalid`]): DTLS 1.3 ends the handshake with
@@ -111,7 +112,7 @@
 //! | Tag | 16 bytes of HMAC-SHA256 ([`TAG_LEN`]) | RFC 2104 §5 |
 //! | Lifetime | 30 s by default, 1 s to 1 h | docs/DESIGN.md §5.1 |
 //! | Clock skew | 5 s by default, up to 60 s | Several instances |
-//! | Keys held | The current key and the previous one; on a schedule also the next | RFC 9147 §5.1 (overlapping lifetimes) |
+//! | Keys held | The current key and the previous one; on a schedule the generations around `now` are cached, others derived on demand | RFC 9147 §5.1 (overlapping lifetimes) |
 //! | Address | 23 bytes (IPv6, port, scope id); opaque up to 64 ([`MAX_OPAQUE_ADDRESS_LEN`]) | Bounded tag input |
 //!
 //! [RFC 9147]: https://www.rfc-editor.org/rfc/rfc9147

@@ -216,29 +216,37 @@ proptest! {
         }
     }
 
-    /// On a schedule, a verifier refreshed to any moment accepts exactly
-    /// the cookies that are fresh by their timestamp, minted by an
-    /// instance refreshed to the moment of minting.
+    /// On a schedule, a cookie is accepted exactly when it is fresh by its
+    /// timestamp, whenever the minter's and the verifier's sets were last
+    /// refreshed (review of PR #9: acceptance must not depend on the
+    /// cache).
     #[test]
     fn scheduled_rotation(
         period in 35u64..=600,
         now in (1u64 << 20)..(1 << 33),
         delta in -10i64..=40,
+        minter_refreshed in -5_000i64..=5_000,
+        verifier_refreshed in -5_000i64..=5_000,
     ) {
         let mut config = CookieConfig::default();
         config.rotation_period = Duration::from_secs(period);
+        let at_offset = |base: UnixTime, d: i64| UnixTime::from_secs(base.as_secs().checked_add_signed(d).unwrap());
         let now = UnixTime::from_secs(now);
-        let minter = CookieKeys::with_schedule(provider(), config, &secret(5), now).unwrap();
+        let minter =
+            CookieKeys::with_schedule(provider(), config, &secret(5), at_offset(now, minter_refreshed)).unwrap();
         let c = mint13(&minter, now, &client(), &state());
-        let at = UnixTime::from_secs(now.as_secs().checked_add_signed(delta).unwrap());
-        let mut verifier = CookieKeys::with_schedule(provider(), config, &secret(5), now).unwrap();
-        verifier.refresh(at).unwrap();
+        let at = at_offset(now, delta);
+        let verifier =
+            CookieKeys::with_schedule(provider(), config, &secret(5), at_offset(at, verifier_refreshed)).unwrap();
         let r = verifier.verify_dtls13(at, &client(), &c).map(|_| ());
         if (-5..=30).contains(&delta) {
             prop_assert_eq!(r, Ok(()));
         } else {
-            prop_assert!(r.is_err());
+            prop_assert!(r.unwrap_err().is_invalid());
         }
+        // the same cookie from a fresh set
+        let fresh = CookieKeys::with_schedule(provider(), config, &secret(5), at).unwrap();
+        prop_assert_eq!(fresh.verify_dtls13(at, &client(), &c).map(|_| ()), r);
     }
 
     /// DTLS 1.2: round trip, and any one changed field is refused.

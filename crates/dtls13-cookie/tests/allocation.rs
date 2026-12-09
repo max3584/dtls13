@@ -75,6 +75,19 @@ fn verifying_and_minting_do_not_allocate() {
     assert!(r.is_ok());
     assert_eq!(n, 0, "verify_dtls12, 120 suites");
 
+    // scheduled keys with a refreshed cache do not allocate either
+    let sched = dtls13_cookie::CookieKeys::with_schedule(
+        provider(),
+        dtls13_cookie::CookieConfig::default(),
+        &secret(4),
+        T0,
+    )
+    .unwrap();
+    let c = mint13(&sched, T0, &client(), &state());
+    let (n, r) = allocations(|| sched.verify_dtls13(T0.saturating_add_secs(1), &client(), &c));
+    assert!(r.is_ok());
+    assert_eq!(n, 0, "verify_dtls13, scheduled");
+
     let mut out = [0u8; 200];
     let (n, r) = allocations(|| keys.mint_dtls13(T0, &client(), &state(), &mut out));
     assert!(r.is_ok());

@@ -161,19 +161,82 @@ fn cookies_cross_a_period_boundary() {
     assert!(a.verify_dtls13(before, &client(), &c).is_ok());
 }
 
-/// Cookies of generation `g - 2` are refused once the set moved on.
+/// A cookie two generations old is refused by its age (the key would be
+/// derived on demand, but the timestamp is far too old).
 #[test]
-fn two_generations_old_is_unknown() {
+fn two_generations_old_is_refused() {
     let g = 470_000;
     let mut keys = scheduled(1, gen_start(g));
     let c = mint13(&keys, gen_start(g), &client(), &state());
     keys.refresh(gen_start(g + 1)).unwrap();
     keys.refresh(gen_start(g + 2)).unwrap();
-    // the timestamp is far too old anyway; the key is gone too
     assert_eq!(
         keys.verify_dtls13(gen_start(g + 2), &client(), &c),
-        Err(CookieError::UnknownKey)
+        Err(CookieError::Expired)
     );
+}
+
+/// Review of PR #9: a verifier last refreshed more than a period ago (it
+/// caches generations `g - 1 ..= g + 1`) gets a cookie from an instance
+/// whose clock is 3 s ahead and already in `g + 2`. The key is derived for
+/// the call; the legitimate client is accepted.
+#[test]
+fn a_stale_verifier_accepts_a_cookie_from_an_instance_ahead() {
+    let g = 440_000;
+    let b = gen_start(g + 2); // a period boundary
+    let verifier = scheduled(6, b.saturating_sub_secs(PERIOD + 1)); // caches g - 1 ..= g + 1
+    let minted_at = b.saturating_add_secs(1); // 3 s ahead of the verifier
+    let minter = scheduled(6, minted_at);
+    let c = mint13(&minter, minted_at, &client(), &state());
+    assert_eq!(c[0], ((g + 2) & 0xff) as u8);
+    let now = b.saturating_sub_secs(2);
+    assert_eq!(verifier.verify_dtls13(now, &client(), &c), Ok(state()));
+    let c12 = mint12(&minter, minted_at, &client(), &hello());
+    assert!(
+        verifier
+            .verify_dtls12(now, &client(), &hello(), &c12)
+            .is_ok()
+    );
+    // past the skew it is refused by its age, not by its key
+    let early = minted_at.saturating_sub_secs(6);
+    assert_eq!(
+        verifier.verify_dtls13(early, &client(), &c),
+        Err(CookieError::FromFuture)
+    );
+}
+
+/// Review of PR #9: a minter that never refreshed mints with the key of
+/// the generation of `now`, not with its stale cached key.
+#[test]
+fn a_stale_minter_uses_the_generation_of_now() {
+    let g = 430_000;
+    let minter = scheduled(2, gen_start(g));
+    let now = gen_start(g + 5).saturating_add_secs(10);
+    let c = mint13(&minter, now, &client(), &state());
+    assert_eq!(c[0], ((g + 5) & 0xff) as u8);
+    let fresh = scheduled(2, now);
+    assert_eq!(fresh.verify_dtls13(now, &client(), &c), Ok(state()));
+    // and the stale minter verifies its own cookie
+    assert_eq!(minter.verify_dtls13(now, &client(), &c), Ok(state()));
+    // the cached current key is not the one used
+    assert_eq!(minter.current_key_id(), (g & 0xff) as u8);
+}
+
+/// On a schedule the key id must be the id of the generation the cookie
+/// was issued in; another id is refused before any tag is computed.
+#[test]
+fn a_scheduled_key_id_must_match_the_issue_time() {
+    let g = 420_000;
+    let keys = scheduled(3, gen_start(g).saturating_add_secs(100));
+    let t = gen_start(g).saturating_add_secs(100);
+    let mut c = mint13(&keys, t, &client(), &state());
+    for id in [c[0].wrapping_sub(1), c[0].wrapping_add(1), c[0] ^ 0x80] {
+        c[0] = id;
+        assert_eq!(
+            keys.verify_dtls13(t, &client(), &c),
+            Err(CookieError::UnknownKey)
+        );
+    }
 }
 
 /// `refresh` is cheap and does nothing inside a period; it rebuilds the

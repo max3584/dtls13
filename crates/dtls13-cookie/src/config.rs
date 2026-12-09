@@ -31,6 +31,25 @@ pub const MAX_ROTATION_PERIOD: Duration = Duration::from_secs(u32::MAX as u64);
 
 /// Cookie timing. Durations count in whole seconds (cookies carry a
 /// timestamp in seconds); fractions of a second are dropped.
+///
+/// The struct is `#[non_exhaustive]`: start from
+/// [`CookieConfig::default()`] and assign the fields to change:
+///
+/// ```
+/// # use std::time::Duration;
+/// let mut config = dtls13_cookie::CookieConfig::default();
+/// config.lifetime = Duration::from_secs(60);
+/// config.rotation_period = Duration::from_secs(600);
+/// assert!(config.validate().is_ok());
+/// ```
+///
+/// The default lifetime (30 s) is shorter than the longest retransmission
+/// timeout (60 s, RFC 9147 §5.8.2): a DTLS 1.3 ClientHello2 retransmitted
+/// more than 30 s after its cookie was issued gets
+/// [`CookieError::Expired`](crate::CookieError::Expired), so the server
+/// sends illegal_parameter (RFC 9147 §5.1, MUST) and the client starts
+/// again from a new ClientHello. A longer lifetime trades this for a
+/// longer replay window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CookieConfig {
@@ -46,8 +65,8 @@ pub struct CookieConfig {
     pub max_skew: Duration,
     /// The rotation period of a scheduled key set: the key changes every
     /// `rotation_period` seconds of Unix time. At least `lifetime +
-    /// max_skew`, so a cookie that is fresh enough is always under one of
-    /// the three keys a scheduled set holds; up to
+    /// max_skew`, so a fresh cookie's generation is always within one of
+    /// the generation of `now`, which a refreshed set caches; up to
     /// [`MAX_ROTATION_PERIOD`]. Not used by keys set by hand.
     /// [`DEFAULT_ROTATION_PERIOD`] by default.
     pub rotation_period: Duration,

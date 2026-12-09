@@ -95,13 +95,13 @@ impl CookieKeys {
             .ok_or(CookieError::BufferTooSmall {
                 needed: DTLS12_COOKIE_LEN,
             })?;
-        let (key_id, key) = self.current();
+        let (key_id, key) = self.minting_key(now)?;
         let mut head = [0u8; 5];
         let [id, s0, s1, s2, s3] = &mut head;
         *id = key_id;
         [*s0, *s1, *s2, *s3] = now.stamp().to_be_bytes();
         let mut tag = [0u8; TAG_LEN];
-        tag_dtls12(key, client, &head, hello, &mut tag);
+        tag_dtls12(key.get(), client, &head, hello, &mut tag);
         let (h, t) = out
             .split_at_mut_checked(head.len())
             .ok_or(CookieError::BufferTooSmall {
@@ -145,11 +145,10 @@ impl CookieKeys {
         let (Ok(key_id), Ok(stamp), Ok(tag)) = (r.u8(), r.u32(), r.take(TAG_LEN)) else {
             return Err(CookieError::Malformed);
         };
-        let key = self.key_for(key_id).ok_or(CookieError::UnknownKey)?;
-        self.check_fresh(now, stamp)?;
+        let key = self.verifying_key(now, key_id, stamp)?;
         let head = cookie.get(..5).ok_or(CookieError::Malformed)?;
         let mut expected = [0u8; TAG_LEN];
-        tag_dtls12(key, client, head, hello, &mut expected);
+        tag_dtls12(key.get(), client, head, hello, &mut expected);
         if !self.tags_equal(&expected, tag) {
             return Err(CookieError::BadTag);
         }

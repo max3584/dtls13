@@ -86,7 +86,25 @@ impl fmt::Debug for CookieSecret {
 /// provider's HMAC key.
 struct Slot {
     id: u8,
+    /// The generation of a scheduled key (0 for keys set by hand).
+    generation: u64,
     key: Box<dyn HmacKey>,
+}
+
+/// A key for one cookie: one the set holds, or one of a scheduled set
+/// derived for this call because the set was not refreshed.
+pub(crate) enum KeyRef<'a> {
+    Held(&'a dyn HmacKey),
+    Derived(Box<dyn HmacKey>),
+}
+
+impl KeyRef<'_> {
+    pub(crate) fn get(&self) -> &dyn HmacKey {
+        match self {
+            Self::Held(k) => *k,
+            Self::Derived(k) => &**k,
+        }
+    }
 }
 
 enum Mode {
@@ -122,10 +140,16 @@ enum Mode {
 /// - **On a schedule** ([`CookieKeys::with_schedule`]): from a shared seed,
 ///   key `g` is `HKDF-Expand(HKDF-Extract(seed), "dtls13 cookie" || g, 32)`
 ///   with `g = unix_seconds / rotation_period`. Every instance with the
-///   same seed derives the same keys with no coordination. The set holds
-///   the keys of generations `g - 1`, `g` and `g + 1` (an instance whose
-///   clock is a little ahead may already use `g + 1`);
-///   [`refresh`](CookieKeys::refresh) moves it along.
+///   same seed derives the same keys with no coordination. A cookie is
+///   made with the key of the generation of its `issued_at` and checked
+///   with the key of that same generation (the cookie's age gives its
+///   issue time exactly), so acceptance depends only on the cookie's age,
+///   whatever the clocks of the instances (within `max_skew`) and however
+///   long ago a set was refreshed. The set caches the keys of generations
+///   `g - 1`, `g` and `g + 1`; [`refresh`](CookieKeys::refresh) moves the
+///   cache along, and a key it does not hold is derived for the call (one
+///   HKDF-Expand and one HMAC key), so refreshing is only an
+///   optimisation.
 ///
 /// Making and checking cookies take `&self`, so one key set can be shared
 /// by every receive loop (`Arc<CookieKeys>`); rotation takes `&mut self`
@@ -173,6 +197,7 @@ impl CookieKeys {
         let hmac = hmac_sha256(&*provider)?;
         let current = Slot {
             id: key_id,
+            generation: 0,
             key: hmac.with_key(secret.bytes()),
         };
         Ok(Self {
@@ -232,8 +257,10 @@ impl CookieKeys {
         self.current.id
     }
 
-    /// The ids of the keys whose cookies are accepted, the current one
-    /// first.
+    /// The ids of the keys held, the current one first: the keys whose
+    /// cookies are accepted (keys set by hand), or the cached generations
+    /// (scheduled keys, which also accept cookies of other generations by
+    /// their age).
     pub fn accepted_key_ids(&self) -> impl Iterator<Item = u8> + '_ {
         core::iter::once(&self.current)
             .chain(self.previous.as_ref())
@@ -285,6 +312,7 @@ impl CookieKeys {
         }
         let new = Slot {
             id: key_id,
+            generation: 0,
             key: self.hmac.with_key(secret.bytes()),
         };
         let old = core::mem::replace(&mut self.current, new);
@@ -292,18 +320,21 @@ impl CookieKeys {
         Ok(())
     }
 
-    /// Stops accepting cookies of the previous key (manual keys), or of
-    /// the previous generation until the next change of generation
-    /// (scheduled keys).
+    /// Stops accepting cookies of the previous key (keys set by hand). For
+    /// scheduled keys it only drops the cached key of the previous
+    /// generation: acceptance follows the cookie's age, and the key is
+    /// derived again when needed.
     pub fn retire_previous(&mut self) {
         self.previous = None;
     }
 
     /// Moves scheduled keys to the generation of `now`: when the period
     /// changed, the keys of generations `g - 1`, `g` and `g + 1` are held,
-    /// with `g = now / rotation_period`. Cheap when nothing changes; call
-    /// it at least once per period (for example once per received
-    /// datagram, or from a timer). Keys set by hand do not change.
+    /// with `g = now / rotation_period`. Cheap when nothing changes. Only an
+    /// optimisation: minting and verifying derive a key the cache does not
+    /// hold, so call it about once per period (for example once per
+    /// received datagram, or from a timer) to keep them from deriving.
+    /// Keys set by hand do not change.
     ///
     /// Returns whether the keys changed.
     ///
@@ -336,23 +367,90 @@ impl CookieKeys {
         Ok(true)
     }
 
-    /// The key with id `id`, if it is accepted.
-    pub(crate) fn key_for(&self, id: u8) -> Option<&dyn HmacKey> {
-        core::iter::once(&self.current)
-            .chain(self.previous.as_ref())
-            .chain(self.next.as_ref())
-            .find(|s| s.id == id)
-            .map(|s| &*s.key)
+    /// The key that makes a cookie issued at `now`, and its id. Keys set
+    /// by hand: the current key. Scheduled keys: the key of the
+    /// generation of `now`, whatever the set was last refreshed to (held
+    /// keys are used when they match; otherwise the key is derived for
+    /// this call), so a minter that did not refresh never mints with a
+    /// stale key.
+    ///
+    /// # Errors
+    ///
+    /// [`CookieError::Crypto`] if a derivation fails.
+    pub(crate) fn minting_key(&self, now: UnixTime) -> Result<(u8, KeyRef<'_>), CookieError> {
+        match &self.mode {
+            Mode::Manual => Ok((self.current.id, KeyRef::Held(&*self.current.key))),
+            Mode::Schedule { prk, .. } => {
+                let g = generation_at(now, &self.config);
+                self.scheduled_key(prk, g)
+            }
+        }
     }
 
-    /// The current key and its id.
-    pub(crate) fn current(&self) -> (u8, &dyn HmacKey) {
-        (self.current.id, &*self.current.key)
+    /// The key that checks a cookie with id `key_id` issued at `stamp`,
+    /// after checking its age at `now` (at most `lifetime` old, at most
+    /// `max_skew` in the future).
+    ///
+    /// Keys set by hand: the held key with that id. Scheduled keys: the key
+    /// of the generation the cookie was issued in, which the age gives
+    /// exactly (`issued = now - age`), whatever the set was last refreshed
+    /// to; the id must be that generation's. At most one derivation, and
+    /// only when the set does not hold that generation.
+    ///
+    /// # Errors
+    ///
+    /// [`CookieError::UnknownKey`], [`CookieError::Expired`],
+    /// [`CookieError::FromFuture`]; [`CookieError::Crypto`] if a
+    /// derivation fails.
+    pub(crate) fn verifying_key(
+        &self,
+        now: UnixTime,
+        key_id: u8,
+        stamp: u32,
+    ) -> Result<KeyRef<'_>, CookieError> {
+        match &self.mode {
+            Mode::Manual => {
+                let key = core::iter::once(&self.current)
+                    .chain(self.previous.as_ref())
+                    .find(|s| s.id == key_id)
+                    .ok_or(CookieError::UnknownKey)?;
+                self.check_fresh(now, stamp)?;
+                Ok(KeyRef::Held(&*key.key))
+            }
+            Mode::Schedule { prk, .. } => {
+                self.check_fresh(now, stamp)?;
+                let issued = now
+                    .as_secs()
+                    .checked_add_signed(now.age_of(stamp).saturating_neg())
+                    .ok_or(CookieError::UnknownKey)?;
+                let g = generation_at(UnixTime::from_secs(issued), &self.config);
+                let (id, key) = self.scheduled_key(prk, g)?;
+                if id != key_id {
+                    return Err(CookieError::UnknownKey);
+                }
+                Ok(key)
+            }
+        }
+    }
+
+    /// The scheduled key of generation `g`: held, or derived now.
+    fn scheduled_key(&self, prk: &Secret, g: u64) -> Result<(u8, KeyRef<'_>), CookieError> {
+        if let Some(s) = core::iter::once(&self.current)
+            .chain(self.previous.as_ref())
+            .chain(self.next.as_ref())
+            .find(|s| s.generation == g)
+        {
+            return Ok((s.id, KeyRef::Held(&*s.key)));
+        }
+        let hkdf = hkdf_sha256(&*self.provider)?;
+        let s = derive(hkdf, self.hmac, prk, Some(g))?
+            .ok_or(CookieError::Crypto(dtls13_crypto::CryptoError::Unspecified))?;
+        Ok((s.id, KeyRef::Derived(s.key)))
     }
 
     /// Checks a cookie's timestamp against `now`: at most `lifetime`
     /// seconds old and at most `max_skew` seconds in the future.
-    pub(crate) fn check_fresh(&self, now: UnixTime, stamp: u32) -> Result<(), CookieError> {
+    fn check_fresh(&self, now: UnixTime, stamp: u32) -> Result<(), CookieError> {
         let age = now.age_of(stamp);
         if age < 0 {
             if age.saturating_neg() > self.config.skew_secs() {
@@ -462,6 +560,7 @@ fn derive(
     Ok(Some(Slot {
         // the low byte of the generation: three consecutive ones differ
         id: g.to_be_bytes()[7],
+        generation: g,
         key: hmac.with_key(key.as_slice()),
     }))
 }

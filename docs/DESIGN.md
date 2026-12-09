@@ -1160,15 +1160,22 @@ rules were checked against the RFC texts (RFC 9147 §5, §5.1; RFC 6347
   sketched (`with_schedule`): key `g = unix_seconds / rotation_period`
   is `HKDF-Expand(HKDF-Extract(seed), "dtls13 cookie" || g (8 bytes),
   32)`, its id the low byte of `g`. The extract step makes any 32-byte
-  seed a proper PRK (RFC 5869 §2.3). A scheduled set holds `g - 1`, `g`
-  and `g + 1`: the next key too, because an instance whose clock is
-  ahead by up to `max_skew` may already mint with it.
+  seed a proper PRK (RFC 5869 §2.3). **Acceptance does not depend on a
+  cache** (review of the M7 pull request): a cookie is minted with the
+  key of the generation of `now`, and checked with the key of the
+  generation of its issue time, which its age gives exactly (`issued =
+  now - age`, after the age check); its key id must be that
+  generation's. The set caches `g - 1`, `g` and `g + 1` around the time
+  of its last `refresh(&mut self, now)`; a generation it does not cache
+  is derived for the call (one HKDF-Expand and one HMAC key, a heap
+  allocation). So a minter or verifier that was not refreshed, or whose
+  clock differs from the other's within `max_skew`, still agrees, and
+  `refresh` (cheap within a period) is only an optimisation.
   `rotation_period` must be at least `lifetime + max_skew` (1 hour by
-  default), so every fresh cookie is under a held key. The cache is not
-  refreshed under `&self` (no lock, no interior mutability): the caller
-  calls `refresh(now)` (cheap within a period) at least once per period,
-  and minting and verifying stay `&self` and lock-free, so one
-  `Arc<CookieKeys>` serves every receive loop. With timestamps in every
+  default), so a fresh cookie is within one generation of `now`, which a
+  refreshed set caches. Minting and verifying stay `&self` and lock-free
+  (no interior mutability), so one `Arc<CookieKeys>` serves every
+  receive loop. With timestamps in every
   cookie, rotation is defence in depth (RFC 9147 §5.1 offers the two as
   alternatives); it bounds how long one key is in use.
 - **Address binding: IP and port only** (Q10); the "IP only" option of
@@ -1183,8 +1190,14 @@ rules were checked against the RFC texts (RFC 9147 §5, §5.1; RFC 6347
   `issued_at` is 32 bits and ages are computed modulo 2^32, so the wrap
   in 2106 does not matter. A cookie is accepted from `issued_at -
   max_skew` to `issued_at + lifetime` inclusive; `lifetime` 30 s by
-  default (1 s to 1 h), `max_skew` 5 s (up to 60 s).
-- **Order of checks**: length and layout, key id, age, then the tag with
+  default (1 s to 1 h), `max_skew` 5 s (up to 60 s). The default
+  lifetime is shorter than the longest retransmission timeout (60 s, RFC
+  9147 §5.8.2): a DTLS 1.3 ClientHello2 retransmitted more than 30 s
+  after its cookie was issued gets illegal_parameter (§5.1, MUST) and the
+  client starts again. `CookieConfig` is `#[non_exhaustive]`: start from
+  `default()` and assign fields.
+- **Order of checks**: length and layout, key id, age (scheduled keys:
+  age, then key id), then the tag with
   the provider's `ct_eq`. No HMAC is computed for a malformed, unknown-key
   or stale cookie. None of these is a secret (the client sees the
   cookie), and the error goes to the caller only.
@@ -1200,7 +1213,8 @@ rules were checked against the RFC texts (RFC 9147 §5, §5.1; RFC 6347
   allocate nothing on the Rust heap (a test with a counting allocator);
   only a DTLS 1.2 ClientHello with more than about 190 cipher suites falls
   back to the multi-part call. Keys are built (and boxed) only at
-  construction and rotation.
+  construction and rotation (and, for scheduled keys, for a generation
+  the cache does not hold).
 - **Replay** (documented in the crate): a cookie verifies only from its
   address and port and within its lifetime, so replaying it gains
   nothing over asking for a fresh one from that address; the DTLS 1.2
