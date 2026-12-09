@@ -4,8 +4,9 @@
 //! **Status: in development.** This is the facade that re-exports the
 //! protocol crates behind cargo features. So far it has the wire codec,
 //! [`codec`], the crypto provider traits, [`crypto`] (with the aws-lc-rs
-//! provider behind the default feature `aws-lc-rs`), and key derivation,
-//! [`keys`]; the handshake, record layer and the rest follow (see
+//! provider behind the default feature `aws-lc-rs`), key derivation,
+//! [`keys`], and the record layer, [`record`]; the handshake and the rest
+//! follow (see
 //! [docs/DESIGN.md](https://github.com/max3584/dtls13/blob/main/docs/DESIGN.md),
 //! "Milestones").
 //!
@@ -28,3 +29,7 @@ pub use dtls13_crypto as crypto;
 /// Key derivation: the DTLS 1.3 key schedule, the DTLS 1.2 PRF and the
 /// transcript hash (the [`dtls13-keys`](https://docs.rs/dtls13-keys) crate).
 pub use dtls13_keys as keys;
+
+/// The record layer: record protection, epochs, the replay window and the
+/// AEAD limits (the [`dtls13-record`](https://docs.rs/dtls13-record) crate).
+pub use dtls13_record as record;

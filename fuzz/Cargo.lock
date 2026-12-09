@@ -85,7 +85,27 @@ dependencies = [
  "bumpalo",
  "dtls13-codec",
  "dtls13-crypto",
+ "dtls13-keys",
+ "dtls13-record",
  "libfuzzer-sys",
+]
+
+[[package]]
+name = "dtls13-keys"
+version = "0.0.0"
+dependencies = [
+ "dtls13-codec",
+ "dtls13-crypto",
+ "zeroize",
+]
+
+[[package]]
+name = "dtls13-record"
+version = "0.0.0"
+dependencies = [
+ "dtls13-codec",
+ "dtls13-crypto",
+ "dtls13-keys",
 ]
 
 [[package]]

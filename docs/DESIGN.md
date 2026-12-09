@@ -195,7 +195,7 @@ Arrows point from a crate to the workspace crates it depends on.
 dtls13 (facade) ──> dtls13-handshake
 dtls13-handshake ─> dtls13-codec, dtls13-crypto, dtls13-record, dtls13-fragment,
                     dtls13-cookie, dtls13-keys, dtls13-cert
-dtls13-record ────> dtls13-codec, dtls13-crypto
+dtls13-record ────> dtls13-codec, dtls13-crypto, dtls13-keys   (M5: see §3.7)
 dtls13-keys ──────> dtls13-codec, dtls13-crypto
 dtls13-cert ──────> dtls13-codec, dtls13-crypto       (+ optional rustls-webpki)
 dtls13-cookie ────> dtls13-crypto
@@ -204,10 +204,13 @@ dtls13-crypto ────> dtls13-codec                      (+ optional aws-lc
 dtls13-codec ─────> (nothing)
 ```
 
-Levels: codec (0); crypto, fragment (1); record, keys, cookie, cert (2);
-handshake (3); facade (4).
+Levels: codec (0); crypto, fragment (1); keys, cookie, cert (2); record
+(3); handshake (4); facade (5).
 
-The longest path is facade, handshake, record, crypto, codec: four edges. No
+The longest path is facade, handshake, record, keys, crypto, codec: five
+edges. (Until M5 the record layer was planned at level 2, beside keys; it
+takes the key types of `dtls13-keys` by value, see §3.7, "As
+implemented".) No
 crate depends on a crate at its own level. External dependencies, all
 permissively licensed: `aws-lc-rs` (optional, default), `rustls-webpki` and
 `rustls-pki-types` (in `dtls13-cert`), `zeroize`. No tokio, no async runtime,
@@ -588,6 +591,133 @@ deliberately not detailed), `Replay`, `UnknownEpoch`, `TooShort`,
 `EpochExhausted`, `AuthFailureLimit` (the connection must close),
 `BufferTooSmall`. The handshake layer silently drops records for the first
 four, as RFC 9147 §4.5.2 recommends.
+
+**As implemented (M5).** Differences from the sketch above, and why. The
+rules were checked against the RFC texts (RFC 9147, 8446, 8449, 6347,
+5288, 7905, fetched 2026-12-09) and RFC 9147's errata (below).
+
+- **Two types, `RecordLayer13` and `RecordLayer12`**, instead of one
+  `RecordLayer` with a version: the keys they take differ (`WriteKeys` and
+  `ReadKeys` per epoch; one `Tls12Keys` for DTLS 1.2's single protected
+  epoch), so a version mix-up is a type error, not a runtime one. Both are
+  built from their suite (`Tls13Suite`, `Tls12Suite`), which gives the
+  AEAD limits and the DTLS 1.2 explicit nonce length.
+- **The crate depends on `dtls13-keys`** (§3.3 changed): it takes
+  `WriteKeys`, `ReadKeys` and `Tls12Keys` by value. A traffic secret gives
+  its sealing keys once (§3.10), so the record layer is the one owner of
+  each epoch's sealing key and sequence numbers; accepting a bare
+  `Box<dyn AeadKey>` would let a second sealing key in. `OpenKey` cannot
+  seal.
+- **Sealing takes the epoch** (`seal(epoch, ...)`): RFC 9147 §4.2.1,
+  "Implementations MUST send retransmissions of lost messages using the
+  same epoch and keying material as the original transmission". The layer
+  keeps two write epochs (the current and the previous); installing a
+  third drops the oldest. Write epochs are installed in order, and a
+  sender refuses epochs past `2^48 - 1` (RFC 9147 §8: "sending
+  implementations MUST NOT allow the epoch to exceed 2^48-1"; receivers
+  do not enforce it: "receiving implementations MUST NOT enforce this
+  rule"). Unprotected records have their own counter, up to `2^48 - 1`
+  (§4).
+- **Read epochs: up to three consecutive** (`MAX_READ_EPOCHS`), not two
+  as §5.4's table said: the one in use (the newest a record deprotected
+  in), the one before it, and the one after it, installed when the peer's
+  KeyUpdate arrives and before the peer uses it. RFC 9147 §8: "receivers
+  MUST retain the pre-update keying material until receipt and successful
+  decryption of a message using the new keys"; §4.2.1 allows keeping old
+  keys "for up to the default MSL". The layer has no clock: when a record
+  deprotects in a newer epoch, epochs older than the one before it are
+  dropped, and the caller ends the grace period of the one before with
+  `retire_read`. At most one epoch may be unused (a second KeyUpdate
+  before the first is used is refused, `Misuse::TooManyEpochs`; RFC 9147
+  §8 forbids it), so three consecutive epochs differ in their two epoch
+  bits and the header always names one.
+- **Epoch reconstruction** (`reconstruct_epoch`, RFC 9147 §4.2.2): the
+  epoch in use if its bits match ("If the epoch bits match those of the
+  current epoch"), else the newer held epoch, else "the most recent past
+  epoch which has matching bits". With three consecutive epochs at most
+  one matches. A record four epochs old is taken as a newer epoch with the
+  same bits and fails deprotection (counted against that key), which is
+  what the two bits allow.
+- **Sequence number reconstruction** (`reconstruct_seq(next_expected,
+  wire, sixteen_bit)`): "the full sequence number which is numerically
+  closest to one plus the sequence number of the highest successfully
+  deprotected record in the current epoch" (§4.2.2), within `0..2^64`;
+  on a tie (exactly half the wire range) the larger, as QUIC does (RFC
+  9000 Appendix A.3). The reference is the replay window's highest
+  accepted number, so only authenticated records move it.
+- **The replay window** is a runtime size from 32 (RFC 6347 §4.1.2.6: "A
+  minimum window size of 32 MUST be supported") to 1024, 128 by default
+  (§5.3), on a fixed 1024-bit ring bitmap, rather than a const generic, so
+  that the size is configuration. One window per epoch. DTLS 1.3 checks
+  and updates it after deprotection (RFC 9147 §4.5.1: "This check SHOULD
+  happen after deprotecting the record"; "The window MUST NOT be updated
+  ... until that record has been deprotected successfully"). DTLS 1.2
+  checks it first and updates it after (RFC 6347 §4.1.2.6: "This SHOULD
+  be the first check"; "The receive window is updated only if the MAC
+  verification succeeds"). Unprotected records have no window: they
+  cannot be authenticated, and the handshake layer deduplicates them by
+  `message_seq`.
+- **Errors carry a `Disposition`** (`Discard`, `Fatal`, `Refused`) instead
+  of the caller knowing which kinds to drop. Every invalid received record
+  is `RecordError::Discarded(Discard::...)` (framing, unexpected layout,
+  unknown epoch, too short, too long, failed deprotection, replay) with no
+  alert. Two received-record errors are fatal: `MissingContentType`
+  (unexpected_message, RFC 8446 §5.4; the record is authentic, so it is
+  the peer's error) and `AuthFailureLimit` (no alert; RFC 9147 §4.5.3
+  names none).
+- **No `RecordOverflow` alert.** Every length limit is visible before
+  deprotection (the DTLS 1.3 inner plaintext is the ciphertext less the
+  16-byte tag), so an over-long record is not known to be the peer's and
+  is discarded like any invalid record (RFC 9147 §4.5.2). For the
+  record_size_limit RFC 8449 §4 allows it: "a DTLS endpoint that receives
+  a record larger than its advertised limit MAY either generate a fatal
+  "record_overflow" alert or discard the record".
+- **Records with less than 16 bytes of ciphertext** are discarded (RFC
+  9147 §4.2.3) but **not counted** against the integrity limit: no
+  forgery attempt reached the AEAD. A record whose deprotection fails is
+  zeroed in the caller's buffer.
+- **The integrity limit** (RFC 9147 §4.5.3: 2^36 failures for AES-GCM and
+  ChaCha20-Poly1305, from `AeadLimits`): failures are counted per read
+  key. Past the limit, if newer read keys are installed the old keys are
+  dropped and the connection goes on ("Once a key update has been
+  initiated, the previous keys can be dropped when the limit is reached
+  rather than closing the connection"); otherwise `AuthFailureLimit`
+  ("SHOULD immediately close the connection"). `should_request_key_update`
+  advises an update_requested KeyUpdate from 2^35 failures (half).
+- **The confidentiality limit** (RFC 8446 §5.5: 2^24.5 records for
+  AES-GCM, none below the sequence space for ChaCha20-Poly1305): the count
+  is the next sequence number, so numbers skipped with
+  `advance_write_seq` count. `needs_key_update` from 2^23 (§5.8), and
+  sealing is refused at the limit (`KeyExhausted`); DTLS 1.3 sequence
+  numbers stop one short of `2^64 - 1` so no counter wraps, DTLS 1.2 ones
+  at `2^48 - 1` (and DTLS 1.2, with no key update, must close). Both
+  limits can be lowered in `RecordConfig` (tests use that), never raised.
+- **record_size_limit** (RFC 8449 §4): for DTLS 1.3 the limit is the
+  DTLSInnerPlaintext ("The value includes the content type and padding
+  added in TLS 1.3", up to 2^14 + 1); for DTLS 1.2 the plaintext (up to
+  2^14). Values below 64 are `InvalidRecordSizeLimit` (illegal_parameter);
+  larger values than the protocol's maximum are lowered to it ("an
+  endpoint MUST NOT send records larger than the protocol-defined limit").
+  Unprotected records are not subject to it. The peer's limit bounds what
+  is sealed; ours bounds what is accepted.
+- **Opening is one record at a time** (`open_next` with a
+  `DatagramCursor`), so that the caller can install keys between two
+  records of one datagram (a DTLS 1.2 client's ClientKeyExchange,
+  ChangeCipherSpec and encrypted Finished arrive together);
+  `open_datagram` iterates for callers that do not need that. The
+  plaintext is a range of the caller's datagram (deprotected in place).
+- **DTLS 1.2**: the additional data uses the version on the wire (RFC
+  6347 §4.1.2.1); the AES-GCM explicit nonce is `epoch ||
+  sequence_number` when sealing and whatever the record carries when
+  opening (dimpl draws it at random, which RFC 5288 §3 allows).
+- **RFC 9147 errata** (checked 2026-12-09): 8100 (verified, editorial,
+  §4.1) changes nothing here. Reported, not verified: 8066 (§4: the AEAD
+  uses the 64-bit sequence number, not the 128-bit record number), which
+  is what this crate does; 8048 (§8: let receivers enforce an epoch limit
+  of 2^16 - 1), not adopted, since the published text forbids receivers to
+  enforce the sender's limit; 8047 (§8: KeyUpdate and ACK ordering) is the
+  handshake layer's (M8). RFC 9853 updates RFC 9147 for connection IDs
+  only.
 
 ### 3.8 `dtls13-fragment`
 
@@ -1257,7 +1387,7 @@ and `memory_usage()` reports the sum. Defaults (to tune with measurements):
 | Pending ClientHello pool (acceptor, before validation) | 2 fragments and 8 KiB per address, 1 MiB in total, 2 s lifetime, oldest evicted first | Fragmented hybrid ClientHellos (§7) must be reassembled before the cookie can be computed or checked |
 | Outgoing flight | Shared `Arc` for the Certificate message; per-connection bytes only for ServerHello, EncryptedExtensions, CertificateVerify, Finished (about 1.5 KB with a hybrid share) | |
 | ACK tracker | 64 record numbers | ACKs are best effort (RFC 9147 §7) |
-| Epochs kept for reading | 2 (current and previous) | RFC 9147 §8 requires keeping pre-update keys only until the new ones are used |
+| Epochs kept for reading | 3 (previous, in use, next; M5, §3.7) | RFC 9147 §8 requires keeping pre-update keys until the new ones are used; the next epoch's keys are installed when the peer's KeyUpdate arrives |
 
 Targets: under 32 KiB per connection at the peak of a handshake with default
 limits, under 4 KiB once established (keys, two replay windows, counters). A
@@ -1601,6 +1731,21 @@ The owner allows thick test coverage. The plan below is deliberately broad.
   fires; reaching the failure limit closes.
 - Epoch and sequence exhaustion: set counters near 2^48 / 2^64 and check the
   refusal.
+- As done in M5: RFC 8448 §3 (every protected TLS 1.3 record sealed and
+  opened through the crate's inner-plaintext code, with the TLS header as
+  additional data); the recorded dimpl 0.9.0 handshakes of `dtls13-keys`
+  (all six suites) opened record by record through the layers with keys
+  from `dtls13-keys`, the application data compared, and every DTLS 1.3
+  record (and every DTLS 1.2 ChaCha20-Poly1305 record) resealed byte for
+  byte; the wire format recomputed by hand (header bits, mask, additional
+  data, explicit nonce); every single-bit flip refused; the replay window
+  against a set model; sequence number reconstruction against a
+  brute-force oracle, across the 8- and 16-bit wraps and near `2^64`;
+  epoch reconstruction; duplicates, reordering and forgeries through the
+  layers; a deterministic simulation (loss, duplication, reordering,
+  forgeries, very late copies, KeyUpdates and grace periods) over about
+  18,000 records; the negative cases of §9.4 for records. Details in
+  `crates/dtls13-record/tests/README.md`.
 
 **dtls13-fragment**
 
@@ -1739,7 +1884,8 @@ captures:
 | `codec_client_hello` | A ClientHello body (with extension walking) |
 | `codec_handshake` | Any handshake message body by type byte |
 | `codec_roundtrip` | Decode, re-encode, compare (canonical form) |
-| `record_open` | Datagrams into a `RecordLayer` with fixed keys |
+| `record_open` | Datagrams into a `RecordLayer` with fixed keys; anything accepted must be in the table of what the sealer made (M5) |
+| `record_roundtrip` | Sealed records delivered in any order with duplicates: each opens once, to what was sealed (M5) |
 | `replay_window` | A sequence of u64 operations, checked against the model |
 | `fragment_reassembly` | A sequence of fragments into a `Reassembler` with small limits; checks the memory bound |
 | `cookie_verify` | Arbitrary cookies and addresses into `verify` (must never accept) |
@@ -1920,7 +2066,8 @@ draft).
   documentation only).
 - pion/dtls DTLS 1.3 status; DTLS-Fuzzer and TLS-Attacker DTLS 1.3 support and
   licences.
-- RFC 9147 errata relevant to the implementation (check before M5 and M8).
+- RFC 9147 errata relevant to the implementation: checked for M5 (§3.7,
+  "As implemented"); check again before M8.
 - Size estimates for ClientHello and server flights (§7.2, §7.5) are estimates,
   to be replaced by measured values.
 

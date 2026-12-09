@@ -18,6 +18,8 @@ libfuzzer-sys = "0.4"
 bumpalo = "3"
 dtls13-codec = { path = "../crates/dtls13-codec" }
 dtls13-crypto = { path = "../crates/dtls13-crypto" }
+dtls13-keys = { path = "../crates/dtls13-keys" }
+dtls13-record = { path = "../crates/dtls13-record" }
 # to compare with AWS-LC's own ML-KEM key check directly
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 
@@ -62,6 +64,27 @@ bench = false
 [[bin]]
 name = "crypto_public_keys"
 path = "fuzz_targets/crypto_public_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record_open"
+path = "fuzz_targets/record_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record_roundtrip"
+path = "fuzz_targets/record_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replay_window"
+path = "fuzz_targets/replay_window.rs"
 test = false
 doc = false
 bench = false

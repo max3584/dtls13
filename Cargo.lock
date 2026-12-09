@@ -97,6 +97,7 @@ dependencies = [
  "dtls13-codec",
  "dtls13-crypto",
  "dtls13-keys",
+ "dtls13-record",
 ]
 
 [[package]]
@@ -124,6 +125,16 @@ dependencies = [
  "dtls13-crypto",
  "proptest",
  "zeroize",
+]
+
+[[package]]
+name = "dtls13-record"
+version = "0.0.0"
+dependencies = [
+ "dtls13-codec",
+ "dtls13-crypto",
+ "dtls13-keys",
+ "proptest",
 ]
 
 [[package]]

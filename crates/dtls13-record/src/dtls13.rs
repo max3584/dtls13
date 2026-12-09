@@ -1,0 +1,875 @@
+//! The DTLS 1.3 record layer (RFC 9147 §4).
+
+use core::fmt;
+use core::ops::Range;
+
+use dtls13_codec::{ContentType, Encode, PlaintextRecord, ProtocolVersion, UnifiedHeader, Writer};
+use dtls13_crypto::{AeadKey, SN_SAMPLE_LEN, SnMaskKey, TAG_LEN, Tls13Suite};
+use dtls13_keys::{OpenKey, ReadKeys, WriteKeys};
+
+use crate::config::{
+    KeyLimits, MAX_CIPHERTEXT_LEN_13, MAX_INNER_PLAINTEXT_LEN, MAX_PLAINTEXT_LEN, MAX_READ_EPOCHS,
+    MAX_SEND_EPOCH, MAX_SEQ_48, MAX_WRITE_EPOCHS, MIN_RECORD_SIZE_LIMIT, RecordConfig, SealOptions,
+    Sealed, Usage,
+};
+use crate::error::{Discard, Misuse, RecordError};
+use crate::inner::{OpenFailure, open_inner, seal_inner};
+use crate::open::{DatagramCursor, Frame, Opened, next_frame};
+use crate::seq::{reconstruct_epoch, reconstruct_seq};
+use crate::window::{ReplayCheck, ReplayWindow};
+
+/// The longest unified header without a connection ID: first byte, 16-bit
+/// sequence number, length.
+const MAX_HEADER_LEN: usize = 5;
+
+struct WriteEpoch {
+    epoch: u64,
+    aead: Box<dyn AeadKey>,
+    sn_mask: Box<dyn SnMaskKey>,
+    next_seq: u64,
+}
+
+struct ReadEpoch {
+    epoch: u64,
+    aead: OpenKey,
+    sn_mask: Box<dyn SnMaskKey>,
+    window: ReplayWindow,
+    failed: u64,
+}
+
+/// The DTLS 1.3 record layer of one connection: seals and opens records,
+/// keeps the keys of each epoch, the sequence numbers, the replay windows
+/// and the AEAD usage counters (RFC 9147 §4).
+///
+/// # Keys
+///
+/// - **Writing**: [`RecordLayer13::install_write`] takes the
+///   [`WriteKeys`] of an epoch by value; a traffic secret gives them out
+///   once, so this layer is the one owner of the epoch's sealing key and
+///   its sequence numbers. It keeps the current epoch and the previous one
+///   ([`MAX_WRITE_EPOCHS`]): implementations "MUST send retransmissions of
+///   lost messages using the same epoch and keying material as the
+///   original transmission" (RFC 9147 §4.2.1), so
+///   [`RecordLayer13::seal`] takes the epoch.
+/// - **Reading**: [`RecordLayer13::install_read`] takes [`ReadKeys`],
+///   epoch after epoch. The layer keeps at most [`MAX_READ_EPOCHS`]
+///   consecutive epochs: the newest one a record deprotected in (in use),
+///   the one before it, and the one after it (installed when the peer's
+///   KeyUpdate arrives). When a record deprotects in a newer epoch, that
+///   epoch is in use and epochs older than the one before it are dropped;
+///   RFC 9147 §8: "receivers MUST retain the pre-update keying material
+///   until receipt and successful decryption of a message using the new
+///   keys". The one before stays for reordered records until
+///   [`RecordLayer13::retire_read`] (RFC 9147 §4.2.1 allows keeping it "for
+///   up to the default MSL"; the layer has no clock, so the caller's timer
+///   decides) or until the next epoch comes into use.
+///
+/// # Opening
+///
+/// [`RecordLayer13::open_next`] opens the records of a datagram one at a
+/// time, in place. For a protected record it: finds the epoch from the two
+/// epoch bits ([`reconstruct_epoch`](crate::reconstruct_epoch)); rejects
+/// less than 16 bytes of ciphertext (RFC 9147 §4.2.3) and lengths past the
+/// limits; removes the record number mask; reconstructs the full sequence
+/// number ([`reconstruct_seq`](crate::reconstruct_seq)); opens the AEAD with
+/// the header as additional data (with the sequence number unmasked, RFC
+/// 9147 §4); checks and updates the replay window, only now that the record
+/// is authentic (§4.5.1); and finds the content type behind the padding.
+/// Invalid records are discarded silently (§4.5.2,
+/// [`Disposition::Discard`](crate::Disposition::Discard)); failures to
+/// authenticate are counted per key (§4.5.3).
+///
+/// Unprotected records (DTLSPlaintext, epoch 0) are passed through with
+/// their epoch and sequence number: they cannot be authenticated, so they
+/// do not go through a replay window; the handshake layer deduplicates
+/// them by `message_seq`.
+pub struct RecordLayer13 {
+    suite: &'static Tls13Suite,
+    limits: KeyLimits,
+    window_size: usize,
+    /// The longest DTLSInnerPlaintext to send (the peer's record_size_limit).
+    send_limit: usize,
+    /// The longest DTLSInnerPlaintext to accept (our record_size_limit).
+    recv_limit: usize,
+    plain_next_seq: u64,
+    write: Vec<WriteEpoch>,
+    read: Vec<ReadEpoch>,
+    /// The newest epoch a record deprotected in.
+    in_use: Option<u64>,
+}
+
+impl RecordLayer13 {
+    /// A layer for `suite`, with no keys yet: it can seal and open
+    /// unprotected records only.
+    ///
+    /// # Errors
+    ///
+    /// [`Misuse::InvalidSuite`] when the suite's parts do not match its
+    /// code point; [`Misuse::ReplayWindowSize`] for a bad window size.
+    pub fn new(suite: &'static Tls13Suite, config: RecordConfig) -> Result<Self, RecordError> {
+        suite.validate().map_err(|_| Misuse::InvalidSuite)?;
+        config.check()?;
+        Ok(Self {
+            suite,
+            // the sequence number is 64 bits; the last value is never used,
+            // so that no counter wraps
+            limits: KeyLimits::new(suite.aead().id().limits(), &config, u64::MAX),
+            window_size: config.replay_window,
+            send_limit: MAX_INNER_PLAINTEXT_LEN,
+            recv_limit: MAX_INNER_PLAINTEXT_LEN,
+            plain_next_seq: 0,
+            write: Vec::with_capacity(MAX_WRITE_EPOCHS),
+            read: Vec::with_capacity(MAX_READ_EPOCHS),
+            in_use: None,
+        })
+    }
+
+    /// The cipher suite.
+    pub fn suite(&self) -> &'static Tls13Suite {
+        self.suite
+    }
+
+    // ---- keys ----
+
+    /// Takes the sealing keys of the next epoch. They become the current
+    /// write epoch; the epoch before stays for retransmissions, and older
+    /// ones are dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`Misuse::EpochOutOfOrder`] unless the epoch is one more than the
+    /// current write epoch (any epoch from 1 for the first keys);
+    /// [`RecordError::EpochExhausted`] past [`MAX_SEND_EPOCH`] (RFC 9147
+    /// §8). The keys are dropped then.
+    pub fn install_write(&mut self, keys: WriteKeys) -> Result<(), RecordError> {
+        let WriteKeys {
+            aead,
+            sn_mask,
+            epoch,
+            ..
+        } = keys;
+        if epoch > MAX_SEND_EPOCH {
+            return Err(RecordError::EpochExhausted);
+        }
+        if let Some(last) = self.write.last() {
+            let expected = last
+                .epoch
+                .checked_add(1)
+                .ok_or(RecordError::EpochExhausted)?;
+            if epoch != expected {
+                return Err(Misuse::EpochOutOfOrder {
+                    expected,
+                    got: epoch,
+                }
+                .into());
+            }
+        } else if epoch == 0 {
+            return Err(Misuse::EpochOutOfOrder {
+                expected: 1,
+                got: 0,
+            }
+            .into());
+        }
+        if self.write.len() >= MAX_WRITE_EPOCHS {
+            self.write.remove(0);
+        }
+        self.write.push(WriteEpoch {
+            epoch,
+            aead,
+            sn_mask,
+            next_seq: 0,
+        });
+        Ok(())
+    }
+
+    /// Takes the opening keys of the next epoch.
+    ///
+    /// # Errors
+    ///
+    /// [`Misuse::EpochOutOfOrder`] unless the epoch is one more than the
+    /// newest read epoch (any epoch from 1 for the first keys);
+    /// [`Misuse::TooManyEpochs`] when the peer has not used the newest
+    /// epoch yet and the layer already holds [`MAX_READ_EPOCHS`] epochs
+    /// from the one in use (a second KeyUpdate before the first was used,
+    /// which RFC 9147 §8 forbids).
+    pub fn install_read(&mut self, keys: ReadKeys) -> Result<(), RecordError> {
+        let ReadKeys {
+            aead,
+            sn_mask,
+            epoch,
+            ..
+        } = keys;
+        if let Some(last) = self.read.last() {
+            let expected = last
+                .epoch
+                .checked_add(1)
+                .ok_or(RecordError::EpochExhausted)?;
+            if epoch != expected {
+                return Err(Misuse::EpochOutOfOrder {
+                    expected,
+                    got: epoch,
+                }
+                .into());
+            }
+        } else if epoch == 0 {
+            return Err(Misuse::EpochOutOfOrder {
+                expected: 1,
+                got: 0,
+            }
+            .into());
+        }
+        // at most one epoch the peer has not used yet: the peer sends no
+        // second KeyUpdate before the first is acknowledged and in use
+        // (RFC 9147 §8)
+        let unused = self
+            .read
+            .iter()
+            .filter(|r| self.in_use.is_none_or(|u| r.epoch > u))
+            .count();
+        if unused >= 2 || self.read.len() >= MAX_READ_EPOCHS {
+            return Err(Misuse::TooManyEpochs.into());
+        }
+        let window = ReplayWindow::new(self.window_size)?;
+        self.read.push(ReadEpoch {
+            epoch,
+            aead,
+            sn_mask,
+            window,
+            failed: 0,
+        });
+        Ok(())
+    }
+
+    /// Drops the opening keys of `epoch`, which must be older than the one
+    /// in use: records of it are discarded from now on
+    /// ([`Discard::UnknownEpoch`]). For the end of the grace period after a
+    /// KeyUpdate or after the handshake (RFC 9147 §4.2.1, §8).
+    ///
+    /// # Errors
+    ///
+    /// [`Misuse::RetireInUse`] for the epoch in use, a newer one, or one
+    /// that is not held.
+    pub fn retire_read(&mut self, epoch: u64) -> Result<(), RecordError> {
+        let older = self.in_use.is_some_and(|u| epoch < u);
+        let at = self.read.iter().position(|r| r.epoch == epoch);
+        match at {
+            Some(at) if older => {
+                self.read.remove(at);
+                Ok(())
+            }
+            _ => Err(Misuse::RetireInUse.into()),
+        }
+    }
+
+    /// The epochs with read keys, oldest first.
+    pub fn read_epochs(&self) -> impl Iterator<Item = u64> + '_ {
+        self.read.iter().map(|r| r.epoch)
+    }
+
+    /// The epochs with write keys, oldest first; the last is the current.
+    pub fn write_epochs(&self) -> impl Iterator<Item = u64> + '_ {
+        self.write.iter().map(|w| w.epoch)
+    }
+
+    /// The newest epoch a record deprotected in.
+    pub fn read_epoch_in_use(&self) -> Option<u64> {
+        self.in_use
+    }
+
+    /// The current write epoch, if keys are installed.
+    pub fn current_write_epoch(&self) -> Option<u64> {
+        self.write.last().map(|w| w.epoch)
+    }
+
+    // ---- limits ----
+
+    /// Sets the peer's record_size_limit (RFC 8449 §4): the longest
+    /// DTLSInnerPlaintext this layer seals, content type and padding
+    /// included ("The value includes the content type and padding added in
+    /// TLS 1.3"). Values above 2^14 + 1 are lowered to it: "an endpoint
+    /// MUST NOT send records larger than the protocol-defined limit".
+    /// Unprotected records are not subject to it.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordError::InvalidRecordSizeLimit`] below 64 (illegal_parameter).
+    pub fn set_peer_record_size_limit(&mut self, limit: u16) -> Result<(), RecordError> {
+        self.send_limit = checked_limit(limit, MAX_INNER_PLAINTEXT_LEN)?;
+        Ok(())
+    }
+
+    /// Sets the record_size_limit this endpoint advertised: protected
+    /// records whose DTLSInnerPlaintext would be longer are discarded
+    /// (RFC 8449 §4: "a DTLS endpoint that receives a record larger than
+    /// its advertised limit MAY either generate a fatal "record_overflow"
+    /// alert or discard the record"). Lowered to 2^14 + 1 like the peer's.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordError::InvalidRecordSizeLimit`] below 64.
+    pub fn set_local_record_size_limit(&mut self, limit: u16) -> Result<(), RecordError> {
+        self.recv_limit = checked_limit(limit, MAX_INNER_PLAINTEXT_LEN)?;
+        Ok(())
+    }
+
+    /// The longest payload one protected record carries with `options`:
+    /// the peer's record_size_limit (2^14 + 1 without one) less the
+    /// content type byte and the padding.
+    pub fn max_payload(&self, options: &SealOptions) -> usize {
+        self.send_limit
+            .saturating_sub(1)
+            .saturating_sub(options.padding)
+    }
+
+    /// The bytes a protected record adds to its payload with `options`:
+    /// header, content type, padding and tag. RFC 9147 §4.4: "The DTLS
+    /// record layer SHOULD also allow the upper layer protocol to discover
+    /// the amount of record expansion".
+    pub fn overhead(&self, options: &SealOptions) -> usize {
+        options
+            .header_len()
+            .saturating_add(1)
+            .saturating_add(options.padding)
+            .saturating_add(TAG_LEN)
+    }
+
+    /// The longest payload of a protected record that fits in `space`
+    /// bytes (for example what is left of the path MTU) with `options`.
+    pub fn max_payload_within(&self, space: usize, options: &SealOptions) -> usize {
+        self.max_payload(options)
+            .min(space.saturating_sub(self.overhead(options)))
+    }
+
+    /// Whether the current sealing keys have sealed enough records that a
+    /// KeyUpdate should start now (RFC 9147 §4.5.3: "Implementations
+    /// SHOULD initiate a key update before reaching this limit";
+    /// [`RecordConfig::key_update_after_sealed`]).
+    pub fn needs_key_update(&self) -> bool {
+        self.write
+            .last()
+            .is_some_and(|w| w.next_seq >= self.limits.soft_sealed)
+    }
+
+    /// Whether enough records failed authentication with the read keys in
+    /// use that the peer should be asked to update its keys (RFC 9147
+    /// §4.5.3: "Implementations SHOULD initiate a key update with
+    /// update_requested before reaching this limit";
+    /// [`RecordConfig::key_update_after_failed`]).
+    pub fn should_request_key_update(&self) -> bool {
+        self.in_use
+            .and_then(|e| self.read.iter().find(|r| r.epoch == e))
+            .or(self.read.first())
+            .is_some_and(|r| r.failed >= self.limits.soft_failed)
+    }
+
+    /// The usage of the sealing keys of `epoch`.
+    pub fn write_usage(&self, epoch: u64) -> Option<Usage> {
+        self.write.iter().find(|w| w.epoch == epoch).map(|w| Usage {
+            epoch,
+            sealed: w.next_seq,
+            max_sealed: self.limits.max_sealed,
+            failed: 0,
+            max_failed: self.limits.max_failed,
+        })
+    }
+
+    /// The usage of the opening keys of `epoch`.
+    pub fn read_usage(&self, epoch: u64) -> Option<Usage> {
+        self.read.iter().find(|r| r.epoch == epoch).map(|r| Usage {
+            epoch,
+            sealed: 0,
+            max_sealed: 0,
+            failed: r.failed,
+            max_failed: self.limits.max_failed,
+        })
+    }
+
+    /// Moves the next sequence number of `epoch` (0 for unprotected
+    /// records) forward to `next`. Sequence numbers never go back, so no
+    /// nonce is reused. Skipped numbers count as sealed against the
+    /// confidentiality limit (the count is the next sequence number).
+    ///
+    /// # Errors
+    ///
+    /// [`RecordError::UnknownWriteEpoch`]; [`Misuse::SequenceBackwards`]
+    /// when `next` is lower than the next sequence number.
+    pub fn advance_write_seq(&mut self, epoch: u64, next: u64) -> Result<(), RecordError> {
+        let slot = if epoch == 0 {
+            &mut self.plain_next_seq
+        } else {
+            &mut self
+                .write
+                .iter_mut()
+                .find(|w| w.epoch == epoch)
+                .ok_or(RecordError::UnknownWriteEpoch { epoch })?
+                .next_seq
+        };
+        if next < *slot {
+            return Err(Misuse::SequenceBackwards.into());
+        }
+        *slot = next;
+        Ok(())
+    }
+
+    // ---- sealing ----
+
+    /// Seals one unprotected record (DTLSPlaintext, epoch 0) at the start
+    /// of `out`: ClientHello, ServerHello, HelloRetryRequest, and alerts or
+    /// ACKs before keys exist. Only alert, handshake and ack may be sent
+    /// this way (RFC 9147 §4.1).
+    ///
+    /// # Errors
+    ///
+    /// [`RecordError::IllegalContentType`]; [`RecordError::PayloadTooLong`]
+    /// past 2^14 bytes; [`RecordError::SequenceExhausted`] past `2^48 - 1`;
+    /// [`RecordError::BufferTooSmall`].
+    pub fn seal_plaintext(
+        &mut self,
+        content_type: ContentType,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<Sealed, RecordError> {
+        if !matches!(
+            content_type,
+            ContentType::ALERT | ContentType::HANDSHAKE | ContentType::ACK
+        ) {
+            return Err(RecordError::IllegalContentType(content_type));
+        }
+        seal_plaintext_record(
+            ProtocolVersion::DTLS1_2,
+            content_type,
+            0,
+            &mut self.plain_next_seq,
+            payload,
+            out,
+        )
+    }
+
+    /// Seals one protected record of `epoch` at the start of `out`
+    /// (RFC 9147 §4): the DTLSInnerPlaintext `payload || content_type ||
+    /// zeros(padding)`, the unified header with the low epoch bits and the
+    /// low 8 or 16 bits of the sequence number, the AEAD with the header
+    /// as additional data and the 64-bit sequence number as the nonce
+    /// input, then the record number mask over the sequence number field
+    /// (§4.2.3).
+    ///
+    /// `epoch` is the current write epoch for new data, or the previous one
+    /// for a retransmission of a message first sent in it.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordError::UnknownWriteEpoch`]; [`RecordError::KeyExhausted`]
+    /// at the confidentiality limit (install the next epoch's keys after a
+    /// KeyUpdate); [`RecordError::PayloadTooLong`] when content type,
+    /// payload and padding pass the peer's record_size_limit;
+    /// [`RecordError::IllegalContentType`] for 0;
+    /// [`RecordError::BufferTooSmall`]. Nothing is consumed then.
+    pub fn seal(
+        &mut self,
+        epoch: u64,
+        content_type: ContentType,
+        payload: &[u8],
+        options: &SealOptions,
+        out: &mut [u8],
+    ) -> Result<Sealed, RecordError> {
+        if content_type.0 == 0 {
+            return Err(RecordError::IllegalContentType(content_type));
+        }
+        let send_limit = self.send_limit;
+        let max_sealed = self.limits.max_sealed;
+        let w = self
+            .write
+            .iter_mut()
+            .find(|w| w.epoch == epoch)
+            .ok_or(RecordError::UnknownWriteEpoch { epoch })?;
+        let seq = w.next_seq;
+        if seq >= max_sealed {
+            return Err(RecordError::KeyExhausted { epoch });
+        }
+        let too_long = RecordError::PayloadTooLong {
+            len: usize::MAX,
+            max: send_limit,
+        };
+        let mut inner_len = payload
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(options.padding))
+            .ok_or(too_long)?;
+        if inner_len > send_limit {
+            return Err(RecordError::PayloadTooLong {
+                len: inner_len,
+                max: send_limit,
+            });
+        }
+        // RFC 9147 §4.2.3: "Senders MUST pad short plaintexts out ... in
+        // order to make a suitable-length ciphertext". With 16-byte tags
+        // the ciphertext is always long enough; this keeps the rule if the
+        // tag ever is not.
+        let padding = options
+            .padding
+            .saturating_add(SN_SAMPLE_LEN.saturating_sub(inner_len.saturating_add(TAG_LEN)));
+        inner_len = inner_len.max(SN_SAMPLE_LEN.saturating_sub(TAG_LEN));
+        let body_len = inner_len.checked_add(TAG_LEN).ok_or(too_long)?;
+        let header_len = options.header_len();
+        let total = header_len.checked_add(body_len).ok_or(too_long)?;
+        if out.len() < total {
+            return Err(RecordError::BufferTooSmall { needed: total });
+        }
+        let record = out
+            .get_mut(..total)
+            .ok_or(RecordError::BufferTooSmall { needed: total })?;
+        let (head, body) = record.split_at_mut(header_len);
+        let header = UnifiedHeader {
+            cid: None,
+            sequence: if options.sequence_16bit {
+                (seq & 0xffff) as u16
+            } else {
+                (seq & 0xff) as u16
+            },
+            sequence_16bit: options.sequence_16bit,
+            length_present: options.length_present,
+            epoch_low: (epoch & 3) as u8,
+        };
+        let mut w_head = Writer::new(head);
+        header
+            .encode(body_len, &mut w_head)
+            .map_err(|_| RecordError::BufferTooSmall { needed: total })?;
+        // the sequence number is used from here on, even if sealing fails:
+        // the AEAD key has claimed it (SealCounter)
+        w.next_seq = seq.saturating_add(1);
+        let n = seal_inner(
+            w.aead.as_ref(),
+            seq,
+            head,
+            content_type,
+            payload,
+            padding,
+            body,
+        )?;
+        if n != body_len {
+            // a provider that does not append a 16-byte tag
+            return Err(RecordError::Crypto(dtls13_crypto::CryptoError::Unspecified));
+        }
+        mask_sequence(w.sn_mask.as_ref(), head, body, options.sequence_16bit)?;
+        Ok(Sealed {
+            len: total,
+            epoch,
+            seq,
+        })
+    }
+
+    // ---- opening ----
+
+    /// Opens the next record of `datagram` at `cursor`, in place, and moves
+    /// the cursor past it. `None` when the datagram is done.
+    ///
+    /// `Err` for a record that is not delivered: most are
+    /// [`Disposition::Discard`](crate::Disposition::Discard) (drop it, go on
+    /// with the next record); a framing error also stops the datagram. A
+    /// [`Disposition::Fatal`](crate::Disposition::Fatal) error ends the
+    /// connection.
+    pub fn open_next(
+        &mut self,
+        datagram: &mut [u8],
+        cursor: &mut DatagramCursor,
+    ) -> Option<Result<Opened, RecordError>> {
+        let (frame, range) = match next_frame(datagram, cursor)? {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
+        };
+        let record = datagram.get_mut(range.clone())?;
+        Some(match frame {
+            Frame::Plaintext {
+                content_type,
+                epoch,
+                seq,
+                header_len,
+                ..
+            } => open_plaintext13(content_type, epoch, seq, header_len, range),
+            Frame::Unified { header, header_len } => {
+                self.open_protected(header, header_len, record, range)
+            }
+        })
+    }
+
+    /// Opens every record of `datagram`: an iterator over
+    /// [`RecordLayer13::open_next`]. To install keys between records, use
+    /// `open_next` with a [`DatagramCursor`] instead.
+    pub fn open_datagram<'a>(&'a mut self, datagram: &'a mut [u8]) -> OpenDatagram13<'a> {
+        OpenDatagram13 {
+            layer: self,
+            datagram,
+            cursor: DatagramCursor::new(),
+        }
+    }
+
+    fn open_protected(
+        &mut self,
+        mut header: UnifiedHeader<'static>,
+        header_len: usize,
+        record: &mut [u8],
+        range: Range<usize>,
+    ) -> Result<Opened, RecordError> {
+        let held: [u64; MAX_READ_EPOCHS] = {
+            let mut h = [u64::MAX; MAX_READ_EPOCHS];
+            for (slot, r) in h.iter_mut().zip(&self.read) {
+                *slot = r.epoch;
+            }
+            h
+        };
+        let held = held.get(..self.read.len()).unwrap_or(&[]);
+        let reference = self
+            .in_use
+            .or_else(|| self.read.first().map(|r| r.epoch))
+            .ok_or(Discard::UnknownEpoch)?;
+        let epoch =
+            reconstruct_epoch(held, reference, header.epoch_low).ok_or(Discard::UnknownEpoch)?;
+        let (_, body) = record.split_at_mut(header_len);
+        // RFC 9147 §4.2.3: at least 16 bytes of ciphertext for the mask
+        let sample: &[u8; SN_SAMPLE_LEN] = body
+            .get(..SN_SAMPLE_LEN)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(Discard::TooShort)?;
+        // RFC 8446 §5.2 and our record_size_limit (RFC 8449 §4), from the
+        // length alone
+        if body.len() > MAX_CIPHERTEXT_LEN_13
+            || body.len().saturating_sub(TAG_LEN) > self.recv_limit
+        {
+            return Err(Discard::TooLong.into());
+        }
+        let at = self
+            .read
+            .iter()
+            .position(|r| r.epoch == epoch)
+            .ok_or(Discard::UnknownEpoch)?;
+        let re = self.read.get_mut(at).ok_or(Discard::UnknownEpoch)?;
+        // a provider failure is handled as a record that fails deprotection
+        // (not counted: no forgery attempt reached the AEAD)
+        let mask = re.sn_mask.mask(sample).map_err(|_| Discard::AuthFailed)?;
+        header.sequence = if header.sequence_16bit {
+            header.sequence ^ u16::from_be_bytes(mask)
+        } else {
+            (header.sequence ^ u16::from(mask[0])) & 0xff
+        };
+        let seq = reconstruct_seq(
+            re.window.next_expected(),
+            header.sequence,
+            header.sequence_16bit,
+        );
+        let mut aad = [0u8; MAX_HEADER_LEN];
+        let aad = header
+            .aad(body.len(), &mut aad)
+            .map_err(|_| Discard::UnexpectedFormat)?;
+        let inner = match open_inner(&re.aead, seq, aad, body) {
+            Ok(inner) => inner,
+            Err(OpenFailure::Auth) => {
+                re.failed = re.failed.saturating_add(1);
+                if re.failed > self.limits.max_failed {
+                    return Err(self.integrity_limit(epoch));
+                }
+                return Err(Discard::AuthFailed.into());
+            }
+        };
+        // RFC 9147 §4.5.1: the replay check after deprotection
+        if re.window.accept(seq) != ReplayCheck::New {
+            return Err(Discard::Replay.into());
+        }
+        if self.in_use.is_none_or(|u| epoch > u) {
+            self.in_use = Some(epoch);
+            let keep_from = epoch.saturating_sub(1);
+            self.read.retain(|r| r.epoch >= keep_from);
+        }
+        let content_type = inner
+            .content_type
+            .ok_or(RecordError::MissingContentType { epoch, seq })?;
+        let start = range
+            .start
+            .checked_add(header_len)
+            .ok_or(Discard::TooLong)?;
+        let end = start
+            .checked_add(inner.content_len)
+            .ok_or(Discard::TooLong)?;
+        Ok(Opened {
+            epoch,
+            seq,
+            content_type,
+            plaintext: start..end,
+            padding: inner.padding,
+            record: range,
+        })
+    }
+
+    /// The integrity limit of `epoch` was passed. RFC 9147 §4.5.3: "Once a
+    /// key update has been initiated, the previous keys can be dropped when
+    /// the limit is reached rather than closing the connection": with newer
+    /// read keys installed, the old ones are dropped and the record
+    /// discarded; otherwise the connection must close.
+    fn integrity_limit(&mut self, epoch: u64) -> RecordError {
+        let newer = self.read.iter().any(|r| r.epoch > epoch);
+        self.read.retain(|r| r.epoch != epoch);
+        if newer {
+            Discard::AuthFailed.into()
+        } else {
+            RecordError::AuthFailureLimit { epoch }
+        }
+    }
+}
+
+fn checked_limit(limit: u16, max: usize) -> Result<usize, RecordError> {
+    if limit < MIN_RECORD_SIZE_LIMIT {
+        return Err(RecordError::InvalidRecordSizeLimit(limit));
+    }
+    Ok(usize::from(limit).min(max))
+}
+
+/// XORs the record number mask, from the first 16 bytes of the ciphertext,
+/// into the sequence number field of `head` (RFC 9147 §4.2.3). No
+/// connection ID, so the field starts at byte 1.
+fn mask_sequence(
+    sn_mask: &dyn SnMaskKey,
+    head: &mut [u8],
+    body: &[u8],
+    sixteen_bit: bool,
+) -> Result<(), RecordError> {
+    let sample: &[u8; SN_SAMPLE_LEN] = body
+        .get(..SN_SAMPLE_LEN)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(RecordError::BufferTooSmall {
+            needed: SN_SAMPLE_LEN,
+        })?;
+    let mask = sn_mask.mask(sample).map_err(RecordError::Crypto)?;
+    let n = if sixteen_bit { 2 } else { 1 };
+    let field = head
+        .get_mut(1..)
+        .ok_or(RecordError::BufferTooSmall { needed: 2 })?;
+    for (b, m) in field.iter_mut().zip(mask).take(n) {
+        *b ^= m;
+    }
+    Ok(())
+}
+
+/// Seals an unprotected DTLSPlaintext record (both versions).
+pub(crate) fn seal_plaintext_record(
+    version: ProtocolVersion,
+    content_type: ContentType,
+    epoch: u16,
+    next_seq: &mut u64,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<Sealed, RecordError> {
+    if payload.len() > MAX_PLAINTEXT_LEN {
+        return Err(RecordError::PayloadTooLong {
+            len: payload.len(),
+            max: MAX_PLAINTEXT_LEN,
+        });
+    }
+    let seq = *next_seq;
+    if seq > MAX_SEQ_48 {
+        return Err(RecordError::SequenceExhausted);
+    }
+    let total = payload.len().saturating_add(13);
+    if out.len() < total {
+        return Err(RecordError::BufferTooSmall { needed: total });
+    }
+    let mut w = Writer::new(out);
+    PlaintextRecord {
+        content_type,
+        version,
+        epoch,
+        sequence_number: seq,
+        fragment: payload,
+    }
+    .encode(&mut w)
+    .map_err(|_| RecordError::BufferTooSmall { needed: total })?;
+    *next_seq = seq.saturating_add(1);
+    Ok(Sealed {
+        len: w.written(),
+        epoch: u64::from(epoch),
+        seq,
+    })
+}
+
+fn open_plaintext13(
+    content_type: ContentType,
+    epoch: u16,
+    seq: u64,
+    header_len: usize,
+    range: Range<usize>,
+) -> Result<Opened, RecordError> {
+    // RFC 9147 §4.1: only alert, handshake and ack use DTLSPlaintext, and
+    // only in epoch 0
+    if epoch != 0
+        || !matches!(
+            content_type,
+            ContentType::ALERT | ContentType::HANDSHAKE | ContentType::ACK
+        )
+    {
+        return Err(Discard::UnexpectedFormat.into());
+    }
+    let start = range.start.saturating_add(header_len);
+    if range.end.saturating_sub(start) > MAX_PLAINTEXT_LEN {
+        return Err(Discard::TooLong.into());
+    }
+    Ok(Opened {
+        epoch: 0,
+        seq,
+        content_type,
+        plaintext: start..range.end,
+        padding: 0,
+        record: range,
+    })
+}
+
+/// The records of one datagram, opened in order by a [`RecordLayer13`]
+/// ([`RecordLayer13::open_datagram`]).
+pub struct OpenDatagram13<'a> {
+    layer: &'a mut RecordLayer13,
+    datagram: &'a mut [u8],
+    cursor: DatagramCursor,
+}
+
+impl OpenDatagram13<'_> {
+    /// The datagram, with the records opened so far deprotected in place.
+    pub fn datagram(&self) -> &[u8] {
+        self.datagram
+    }
+}
+
+impl Iterator for OpenDatagram13<'_> {
+    type Item = Result<Opened, RecordError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.layer.open_next(self.datagram, &mut self.cursor)
+    }
+}
+
+impl fmt::Debug for OpenDatagram13<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenDatagram13")
+            .field("cursor", &self.cursor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for RecordLayer13 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecordLayer13")
+            .field("suite", &self.suite.suite())
+            .field(
+                "write_epochs",
+                &DebugList(self.write.iter().map(|w| w.epoch)),
+            )
+            .field("read_epochs", &DebugList(self.read.iter().map(|r| r.epoch)))
+            .field("read_epoch_in_use", &self.in_use)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Prints epochs as a list without allocating.
+pub(crate) struct DebugList<I>(pub(crate) I);
+
+impl<I: Iterator<Item = u64> + Clone> fmt::Debug for DebugList<I> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.0.clone()).finish()
+    }
+}
