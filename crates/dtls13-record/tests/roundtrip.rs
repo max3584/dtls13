@@ -47,7 +47,7 @@ fn dtls13_wire_format_by_hand() {
             let first = rec[0];
             assert_eq!(first >> 5, 0b001);
             assert_eq!(first & 0x10, 0, "no CID");
-            assert_eq!(first & 0x08 != 0, opts.sequence_16bit);
+            assert_eq!(first & 0x08 != 0, (opts.seq_len == SeqLen::Sixteen));
             assert_eq!(first & 0x04 != 0, opts.length_present);
             assert_eq!(u64::from(first & 3), link.epoch() & 3);
             let hlen = opts.header_len();
@@ -62,7 +62,7 @@ fn dtls13_wire_format_by_hand() {
             let mask = reader.sn_mask.mask(sample).unwrap();
             let mut header = rec[..hlen].to_vec();
             header[1] ^= mask[0];
-            if opts.sequence_16bit {
+            if opts.seq_len == SeqLen::Sixteen {
                 header[2] ^= mask[1];
                 assert_eq!(u16::from_be_bytes([header[1], header[2]]), seq as u16);
             } else {
@@ -79,7 +79,7 @@ fn dtls13_wire_format_by_hand() {
             // happened to be zero on these bits
             let mut buf = body.to_vec();
             let masked_differs =
-                rec[1] != header[1] || (opts.sequence_16bit && rec[2] != header[2]);
+                rec[1] != header[1] || ((opts.seq_len == SeqLen::Sixteen) && rec[2] != header[2]);
             if masked_differs {
                 assert!(
                     reader
@@ -449,7 +449,7 @@ fn sizes_fit_the_mtu() {
         c.seal(ContentType::APPLICATION_DATA, &vec![0; n], &mut out),
         Err(RecordError::BufferTooSmall { needed: 1200 })
     );
-    assert_eq!(c.usage().unwrap().sealed, 1);
+    assert_eq!(c.write_usage().unwrap().sealed, 1);
     let mut out = vec![0u8; 1199];
     let e = link.tx.current_write_epoch().unwrap();
     let before = link.tx.write_usage(e).unwrap().sealed;
@@ -511,11 +511,6 @@ fn sequence_numbers_past_the_field_width() {
     for (opts, start, count) in [
         (SealOptions::default().with_short_sequence(), 0u64, 700u64),
         (SealOptions::default(), 65_400, 400),
-        (
-            SealOptions::default().with_short_sequence(),
-            (1 << 40) - 300,
-            600,
-        ),
     ] {
         // ChaCha20-Poly1305: skipped numbers count against the AES-GCM limit
         let mut link = Link13::new(0x1303);
@@ -523,21 +518,6 @@ fn sequence_numbers_past_the_field_width() {
         let recs: Vec<Vec<u8>> = (0..count)
             .map(|i| link.seal(ContentType::APPLICATION_DATA, &i.to_be_bytes(), &opts))
             .collect();
-        // the first record sets the reference point (closest to 0 is
-        // `start` only for the 16-bit case; for a far start the receiver
-        // must already be near it)
-        if start >= 1 << 16 {
-            link.rx = RecordLayer13::new(link.suite, RecordConfig::default()).unwrap();
-            let mut s = client_secret(link.suite, 7, true);
-            link.rx.install_read(s.read_keys().unwrap()).unwrap();
-            let _ = s.write_keys();
-            // nothing opens: 8 bits cannot bridge a gap of 2^40
-            assert_eq!(
-                discard(&open13_one(&mut link.rx, &recs[0])),
-                Some(Discard::AuthFailed)
-            );
-            continue;
-        }
         // in order, but with every pair of neighbours swapped
         for pair in (0..count as usize).collect::<Vec<_>>().chunks(2) {
             for &i in pair.iter().rev() {
@@ -545,6 +525,46 @@ fn sequence_numbers_past_the_field_width() {
                 assert_eq!(o.seq, start + i as u64);
                 assert_eq!(pt, (i as u64).to_be_bytes());
             }
+        }
+    }
+}
+
+/// Far from 0: the sender walks the sequence numbers up to past 2^24 in
+/// jumps the 16-bit field can bridge (less than half its range), then the
+/// receiver follows records with 8-bit fields across several wraps of the
+/// 8-bit field and of the 16-bit field (at 2^24 + 2^16 * k).
+#[test]
+fn sequence_numbers_far_from_zero() {
+    let mut link = Link13::new(0x1303);
+    let opts16 = SealOptions::default();
+    let target = (1u64 << 24) + 3 * (1 << 16) - 700;
+    let mut next = 0u64;
+    loop {
+        let r = link.seal(ContentType::APPLICATION_DATA, b"walk", &opts16);
+        assert_eq!(open13_one(&mut link.rx, &r).unwrap().0.seq, next);
+        if next == target {
+            break;
+        }
+        next = (next + 30_000).min(target);
+        link.tx.advance_write_seq(3, next).unwrap();
+    }
+    let opts8 = SealOptions::default().with_short_sequence();
+    let recs: Vec<(u64, Vec<u8>)> = (1..1400u64)
+        .map(|i| {
+            (
+                target + i,
+                link.seal(ContentType::APPLICATION_DATA, &i.to_be_bytes(), &opts8),
+            )
+        })
+        .collect();
+    // crosses 2^24 + 3 * 2^16, a wrap of both fields
+    assert!(recs.first().unwrap().0 < (1 << 24) + 3 * (1 << 16));
+    assert!(recs.last().unwrap().0 > (1 << 24) + 3 * (1 << 16));
+    // in order, with every group of five reversed (reordering within 8 bits)
+    for group in recs.chunks(5) {
+        for (seq, r) in group.iter().rev() {
+            let (o, _) = open13_one(&mut link.rx, r).unwrap();
+            assert_eq!(o.seq, *seq);
         }
     }
 }

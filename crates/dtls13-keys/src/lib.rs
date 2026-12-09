@@ -43,7 +43,7 @@
 //! // epoch 2: an AEAD key and an sn_key mask, given out once; keep them
 //! // for the whole epoch, retransmissions included
 //! let write_keys = write.write_keys()?;
-//! assert_eq!(write_keys.epoch, 2);
+//! assert_eq!(write_keys.epoch(), 2);
 //! let read_keys = read.read_keys()?; // open only, any number of times
 //!
 //! transcript.add(HandshakeType::ENCRYPTED_EXTENSIONS, encrypted_extensions)?;

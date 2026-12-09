@@ -149,7 +149,7 @@ proptest! {
     #[test]
     fn seq_reconstruction_matches_the_oracle(expected in expected_values(), wire in any::<u16>(), sixteen in any::<bool>()) {
         let wire = if sixteen { wire } else { wire & 0xff };
-        prop_assert_eq!(reconstruct_seq(expected, wire, sixteen), oracle_seq(expected, wire, sixteen));
+        prop_assert_eq!(reconstruct_seq(expected, wire, SeqLen::from_s_bit(sixteen)), oracle_seq(expected, wire, sixteen));
     }
 
     /// Any true sequence number less than half the wire range from the
@@ -160,7 +160,30 @@ proptest! {
         let delta = delta % half;
         let Some(truth) = expected.checked_add_signed(delta) else { return Ok(()) };
         let mask = if sixteen { 0xffff } else { 0xff };
-        prop_assert_eq!(reconstruct_seq(expected, (truth & mask) as u16, sixteen), truth);
+        prop_assert_eq!(reconstruct_seq(expected, (truth & mask) as u16, SeqLen::from_s_bit(sixteen)), truth);
+    }
+
+    /// Any set of held epochs, in any order, with gaps and repeated low
+    /// bits: the result is what RFC 9147 §4.2.2 says, computed here by
+    /// sorting candidates rather than by the crate's filters.
+    #[test]
+    fn epoch_reconstruction_any_set(
+        base in prop_oneof![0u64..20, any::<u64>().prop_map(|b| b.saturating_sub(64))],
+        offsets in prop::collection::vec(0u64..24, 0..8),
+        cur in 0u64..24,
+        bits in 0u8..4,
+        seed in any::<u64>(),
+    ) {
+        let mut held: Vec<u64> = offsets.iter().filter_map(|o| base.checked_add(*o)).collect();
+        // any order
+        let n = held.len();
+        if n > 1 {
+            held.rotate_left((seed % n as u64) as usize);
+            if seed & 1 == 1 { held.reverse(); }
+        }
+        let current = base.saturating_add(cur);
+        let want = oracle_epoch(&held, current, bits);
+        prop_assert_eq!(reconstruct_epoch(&held, current, bits), want);
     }
 
     /// With up to three consecutive epochs held (what the layer keeps), the
@@ -172,6 +195,27 @@ proptest! {
         let want = held.iter().copied().find(|e| e & 3 == u64::from(bits));
         prop_assert_eq!(reconstruct_epoch(&held, current, bits), want);
     }
+}
+
+/// RFC 9147 §4.2.2 as a ranking: the current epoch if held and matching;
+/// else the matching past epochs, newest first; else the matching newer
+/// ones, oldest first.
+fn oracle_epoch(held: &[u64], current: u64, bits: u8) -> Option<u64> {
+    let mut m: Vec<u64> = held
+        .iter()
+        .copied()
+        .filter(|e| e % 4 == u64::from(bits))
+        .collect();
+    m.sort_by_key(|&e| {
+        if e == current {
+            (0, 0)
+        } else if e < current {
+            (1, current - e)
+        } else {
+            (2, e - current)
+        }
+    });
+    m.first().copied()
 }
 
 // ---- the record layer ----

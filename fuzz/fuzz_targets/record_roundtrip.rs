@@ -33,7 +33,7 @@ fuzz_target!(|data: &[u8]| {
                 o = o.with_short_sequence();
             }
             // the epoch changes halfway when bit 3 of the first spec says so
-            let epoch = if spec.first().is_some_and(|b| b & 8 != 0) && i >= n / 2 {
+            let epoch = if spec.first().is_some_and(|b| b & 8 != 0) && i > 0 && i >= n / 2 {
                 4
             } else {
                 3
@@ -47,33 +47,45 @@ fuzz_target!(|data: &[u8]| {
     let mut r13 = fixture::reader13();
     let mut r12 = fixture::reader12();
     let mut opened = vec![false; n];
-    // every record once, in the fuzzer's order with duplicates, then the
-    // rest in order
-    let deliveries: Vec<usize> = order
-        .iter()
-        .map(|&b| usize::from(b) % n)
-        .chain(0..n)
-        .collect();
-    for i in deliveries {
-        let (rec, id, ct, payload) = &sealed[i];
-        let mut d = rec.clone();
-        let mut cursor = dtls13_record::DatagramCursor::new();
-        let r = if v13 {
-            r13.open_next(&mut d, &mut cursor)
-        } else {
-            r12.open_next(&mut d, &mut cursor)
-        };
-        match r.unwrap() {
-            Ok(o) => {
-                assert!(!opened[i], "record {i} accepted twice");
-                opened[i] = true;
-                assert_eq!(((o.epoch, o.seq), o.content_type), (*id, *ct));
-                assert_eq!(&d[o.plaintext], payload.as_slice());
+    // epoch 3 first (in the fuzzer's order with duplicates, then the rest
+    // in order); then the read keys of epoch 4, which the layer takes only
+    // once epoch 3 is in use (RFC 9147 §8), and epoch 4 the same way
+    for phase in [3u64, 4] {
+        if phase == 4 {
+            if !v13 || !sealed.iter().any(|s| s.1.0 == 4) {
+                break;
             }
-            Err(RecordError::Discarded(Discard::Replay)) => {
-                assert!(opened[i], "record {i} refused as a replay")
+            let keys = fixture::read_keys13().swap_remove(1);
+            r13.install_read(keys).unwrap();
+        }
+        let in_phase = |i: &usize| !v13 || sealed[*i].1.0 == phase;
+        let deliveries: Vec<usize> = order
+            .iter()
+            .map(|&b| usize::from(b) % n)
+            .chain(0..n)
+            .filter(in_phase)
+            .collect();
+        for i in deliveries {
+            let (rec, id, ct, payload) = &sealed[i];
+            let mut d = rec.clone();
+            let mut cursor = dtls13_record::DatagramCursor::new();
+            let r = if v13 {
+                r13.open_next(&mut d, &mut cursor)
+            } else {
+                r12.open_next(&mut d, &mut cursor)
+            };
+            match r.unwrap() {
+                Ok(o) => {
+                    assert!(!opened[i], "record {i} accepted twice");
+                    opened[i] = true;
+                    assert_eq!(((o.epoch, o.seq), o.content_type), (*id, *ct));
+                    assert_eq!(&d[o.plaintext], payload.as_slice());
+                }
+                Err(RecordError::Discarded(Discard::Replay)) => {
+                    assert!(opened[i], "record {i} refused as a replay")
+                }
+                Err(e) => panic!("record {i}: {e:?}"),
             }
-            Err(e) => panic!("record {i}: {e:?}"),
         }
     }
     assert!(opened.iter().all(|&o| o));

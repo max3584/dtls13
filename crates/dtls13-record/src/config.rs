@@ -3,6 +3,7 @@
 use dtls13_crypto::AeadLimits;
 
 use crate::error::{Misuse, RecordError};
+use crate::seq::SeqLen;
 use crate::window::{DEFAULT_REPLAY_WINDOW, MAX_REPLAY_WINDOW, MIN_REPLAY_WINDOW};
 
 /// The most content one record carries: 2^14 bytes (RFC 8446 §5.1, RFC 5246
@@ -50,6 +51,11 @@ pub const MAX_READ_EPOCHS: usize = 3;
 /// current one and the previous one, for retransmissions: implementations
 /// "MUST send retransmissions of lost messages using the same epoch and
 /// keying material as the original transmission" (RFC 9147 §4.2.1).
+///
+/// Two are enough only if a sender moves to a new epoch after the KeyUpdate
+/// and every earlier message are acknowledged (RFC 9147 erratum 8047), so
+/// that nothing of the epoch before the previous one is ever retransmitted.
+/// The handshake layer must keep that rule (docs/DESIGN.md §3.12).
 pub const MAX_WRITE_EPOCHS: usize = 2;
 
 /// The default number of sealed records after which
@@ -66,6 +72,17 @@ pub const DEFAULT_KEY_UPDATE_AFTER_SEALED: u64 = 1 << 23;
 ///
 /// [`RecordLayer13::should_request_key_update`]: crate::RecordLayer13::should_request_key_update
 pub const DEFAULT_KEY_UPDATE_AFTER_FAILED: u64 = 1 << 35;
+
+/// The default cap on records opened from one datagram: 32. RFC 9147
+/// §5.8.3 suggests at most 10 records per transmission; a datagram of 64
+/// KiB could otherwise hold about 3600 minimal DTLS 1.3 records, each an
+/// AEAD attempt.
+pub const DEFAULT_MAX_RECORDS_PER_DATAGRAM: usize = 32;
+
+/// The default cap on records of one datagram that fail deprotection: 4.
+/// A genuine datagram has none; after this many, the rest of the datagram
+/// is discarded without further AEAD work.
+pub const DEFAULT_MAX_FAILURES_PER_DATAGRAM: usize = 4;
 
 /// Configuration of a record layer.
 ///
@@ -90,6 +107,14 @@ pub struct RecordConfig {
     /// A lower integrity limit than the AEAD's, if any: the most records
     /// that may fail authentication per key.
     pub max_failed: Option<u64>,
+    /// Records opened from one datagram at most
+    /// ([`DEFAULT_MAX_RECORDS_PER_DATAGRAM`]); the rest of the datagram is
+    /// discarded ([`Discard::DatagramLimit`](crate::Discard::DatagramLimit)).
+    pub max_records_per_datagram: usize,
+    /// Records of one datagram that may fail deprotection
+    /// ([`DEFAULT_MAX_FAILURES_PER_DATAGRAM`]); after that many the rest of
+    /// the datagram is discarded without further AEAD work.
+    pub max_failures_per_datagram: usize,
 }
 
 impl Default for RecordConfig {
@@ -100,6 +125,8 @@ impl Default for RecordConfig {
             key_update_after_failed: DEFAULT_KEY_UPDATE_AFTER_FAILED,
             max_sealed: None,
             max_failed: None,
+            max_records_per_datagram: DEFAULT_MAX_RECORDS_PER_DATAGRAM,
+            max_failures_per_datagram: DEFAULT_MAX_FAILURES_PER_DATAGRAM,
         }
     }
 }
@@ -138,9 +165,24 @@ impl RecordConfig {
         self
     }
 
+    /// The cap on records opened from one datagram (at least 1).
+    pub fn with_max_records_per_datagram(mut self, records: usize) -> Self {
+        self.max_records_per_datagram = records;
+        self
+    }
+
+    /// The cap on failed deprotections per datagram.
+    pub fn with_max_failures_per_datagram(mut self, records: usize) -> Self {
+        self.max_failures_per_datagram = records;
+        self
+    }
+
     pub(crate) fn check(&self) -> Result<(), RecordError> {
         if !(MIN_REPLAY_WINDOW..=MAX_REPLAY_WINDOW).contains(&self.replay_window) {
             return Err(Misuse::ReplayWindowSize(self.replay_window).into());
+        }
+        if self.max_records_per_datagram == 0 {
+            return Err(Misuse::DatagramLimitZero.into());
         }
         Ok(())
     }
@@ -157,6 +199,8 @@ pub(crate) struct KeyLimits {
     /// Failures allowed per key; one more is over the limit.
     pub(crate) max_failed: u64,
     pub(crate) soft_failed: u64,
+    pub(crate) max_records: usize,
+    pub(crate) max_failures: usize,
 }
 
 impl KeyLimits {
@@ -173,6 +217,8 @@ impl KeyLimits {
             soft_sealed: config.key_update_after_sealed.min(max_sealed),
             max_failed,
             soft_failed: config.key_update_after_failed.min(max_failed),
+            max_records: config.max_records_per_datagram,
+            max_failures: config.max_failures_per_datagram,
         }
     }
 }
@@ -181,10 +227,10 @@ impl KeyLimits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SealOptions {
-    /// The S bit: a 16-bit sequence number field (the default) instead of
-    /// 8 bits. With 8 bits the receiver reconstructs the sequence number
-    /// only within ±128 of the records it has seen (RFC 9147 §4.2.2).
-    pub sequence_16bit: bool,
+    /// The width of the sequence number field: 16 bits by default. With 8
+    /// bits the receiver reconstructs the sequence number only within ±128
+    /// of the records it has seen (RFC 9147 §4.2.2).
+    pub seq_len: SeqLen,
     /// The L bit: a length field (the default). Without it the record runs
     /// to the end of the datagram, so it must be the last record in it
     /// (RFC 9147 §4: "Omitting the length field MUST only be used for the
@@ -197,7 +243,7 @@ pub struct SealOptions {
 impl Default for SealOptions {
     fn default() -> Self {
         Self {
-            sequence_16bit: true,
+            seq_len: SeqLen::Sixteen,
             length_present: true,
             padding: 0,
         }
@@ -207,7 +253,7 @@ impl Default for SealOptions {
 impl SealOptions {
     /// An 8-bit sequence number field.
     pub fn with_short_sequence(mut self) -> Self {
-        self.sequence_16bit = false;
+        self.seq_len = SeqLen::Eight;
         self
     }
 
@@ -225,29 +271,40 @@ impl SealOptions {
 
     /// The unified header's length with these options (no connection ID).
     pub fn header_len(&self) -> usize {
-        match (self.sequence_16bit, self.length_present) {
-            (true, true) => 5,
-            (false, true) => 4,
-            (true, false) => 3,
-            (false, false) => 2,
-        }
+        let length = if self.length_present { 2 } else { 0 };
+        self.seq_len
+            .bytes()
+            .saturating_add(1)
+            .saturating_add(length)
     }
 }
 
-/// How much a key has been used.
+/// How much the sealing keys of an epoch have been used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct Usage {
+pub struct WriteUsage {
     /// The epoch.
     pub epoch: u64,
-    /// Records sealed (sealing keys) or 0 (opening keys).
+    /// Records sealed (the next sequence number: skipped numbers count).
     pub sealed: u64,
-    /// The confidentiality limit for sealing keys, or 0 for opening keys.
+    /// The confidentiality limit: sealing is refused from here on.
     pub max_sealed: u64,
-    /// Records that failed authentication (opening keys) or 0.
+    /// From here on a KeyUpdate is advised.
+    pub key_update_after: u64,
+}
+
+/// How much the opening keys of an epoch have been used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReadUsage {
+    /// The epoch.
+    pub epoch: u64,
+    /// Records that failed deprotection with these keys.
     pub failed: u64,
     /// The integrity limit: one more failure than this ends the keys.
     pub max_failed: u64,
+    /// From here on an update_requested KeyUpdate is advised.
+    pub key_update_after: u64,
 }
 
 /// A record that was sealed.

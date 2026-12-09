@@ -266,29 +266,60 @@ fn check_dtls13(name: &str) {
                                 .unwrap();
                             for (d, mut secret) in [(Dir::C2s, app.client), (Dir::S2c, app.server)]
                             {
-                                rx.get_mut(&d)
-                                    .unwrap()
-                                    .install_read(secret.read_keys().unwrap())
-                                    .unwrap();
                                 tx.get_mut(&d)
                                     .unwrap()
                                     .install_write(secret.write_keys().unwrap())
                                     .unwrap();
                                 app_secret.insert(d, secret);
                             }
+                            // the client reads the server's epoch 3 now
+                            // (epoch 2 is in use); the server reads the
+                            // client's epoch 3 only once the client's
+                            // epoch 2 is in use, that is at its Finished
+                            let r = rx.get_mut(&Dir::S2c).unwrap();
+                            r.install_read(app_secret[&Dir::S2c].read_keys().unwrap())
+                                .unwrap();
+                            let early = rx.get_mut(&Dir::C2s).unwrap();
+                            let e = early.install_read(app_secret[&Dir::C2s].read_keys().unwrap());
+                            assert_eq!(
+                                e,
+                                Err(RecordError::Misuse(dtls13_record::Misuse::TooManyEpochs))
+                            );
+                        } else {
+                            rx.get_mut(&Dir::C2s)
+                                .unwrap()
+                                .install_read(app_secret[&Dir::C2s].read_keys().unwrap())
+                                .unwrap();
                         }
                     }
                     HandshakeType::KEY_UPDATE => {
                         // the sender's next records are in the next epoch
-                        // (RFC 9147 §8). A second KeyUpdate before the
-                        // first was used (dimpl does that, see the vectors'
-                        // README) is ignored: the layer refuses two unused
-                        // epochs
+                        // (RFC 9147 §8)
                         let r = rx.get_mut(&dir).unwrap();
-                        if r.read_epochs().last() > r.read_epoch_in_use() {
+                        let current = app_secret.remove(&dir).unwrap();
+                        if current.epoch() > o.epoch {
+                            // a second KeyUpdate in the same epoch, before
+                            // the first was used (dimpl does that, see the
+                            // vectors' README): the layer refuses a second
+                            // waiting epoch
+                            assert!(r.has_waiting_read_epoch());
+                            let copy = TrafficSecret::dangerous_from_secret(
+                                current.suite(),
+                                current.prefix(),
+                                current.dangerous_secret().clone(),
+                                current.epoch(),
+                            )
+                            .unwrap();
+                            let beyond = copy.into_next().unwrap().read_keys().unwrap();
+                            assert_eq!(
+                                r.install_read(beyond),
+                                Err(RecordError::Misuse(dtls13_record::Misuse::TooManyEpochs)),
+                                "{name}"
+                            );
+                            app_secret.insert(dir, current);
                             continue;
                         }
-                        let mut next = app_secret.remove(&dir).unwrap().into_next().unwrap();
+                        let mut next = current.into_next().unwrap();
                         r.install_read(next.read_keys().unwrap()).unwrap();
                         tx.get_mut(&dir)
                             .unwrap()

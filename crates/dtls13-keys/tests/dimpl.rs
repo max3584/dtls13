@@ -152,7 +152,7 @@ impl Epochs {
         let sample: &[u8; SN_SAMPLE_LEN] = rec.body[..SN_SAMPLE_LEN].try_into().unwrap();
         // newest first; with two bits, epochs 2 and 6 look the same
         for keys in self.keys.iter().rev() {
-            if keys.epoch & 3 != epoch_low {
+            if keys.epoch() & 3 != epoch_low {
                 continue;
             }
             let mask = keys.sn_mask.mask(sample).unwrap();
@@ -169,7 +169,12 @@ impl Epochs {
             let mut buf = rec.body.to_vec();
             if let Ok(pt) = keys.aead.open_in_place(seq, aad, &mut buf) {
                 let inner = InnerPlaintext::decode(pt).unwrap();
-                return Some((keys.epoch, seq, inner.content_type, inner.content.to_vec()));
+                return Some((
+                    keys.epoch(),
+                    seq,
+                    inner.content_type,
+                    inner.content.to_vec(),
+                ));
             }
         }
         None

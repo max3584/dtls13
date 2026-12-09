@@ -9,7 +9,8 @@ use dtls13_crypto::{AeadKey, TAG_LEN, Tls12Suite};
 use dtls13_keys::{OpenKey, Tls12Keys};
 
 use crate::config::{
-    KeyLimits, MAX_CIPHERTEXT_LEN_12, MAX_PLAINTEXT_LEN, MAX_SEQ_48, RecordConfig, Sealed, Usage,
+    KeyLimits, MAX_CIPHERTEXT_LEN_12, MAX_PLAINTEXT_LEN, MAX_SEQ_48, MIN_RECORD_SIZE_LIMIT,
+    ReadUsage, RecordConfig, Sealed, WriteUsage,
 };
 use crate::dtls13::seal_plaintext_record;
 use crate::error::{Discard, Misuse, RecordError};
@@ -30,8 +31,6 @@ struct Protected {
     write_next_seq: u64,
     window: ReplayWindow,
     failed: u64,
-    /// The read key reached its integrity limit and was dropped.
-    read_dead: bool,
 }
 
 /// The DTLS 1.2 record layer of one connection, for the AEAD cipher suites
@@ -57,6 +56,11 @@ struct Protected {
 /// its confidentiality limit or the 48-bit sequence space ends, sealing
 /// fails with [`RecordError::KeyExhausted`] and the connection must close
 /// (docs/DESIGN.md §5.8).
+///
+/// **Epoch-0 records are not authenticated**: they are passed through until
+/// [`RecordLayer12::refuse_unprotected`]. After a fatal error the layer is
+/// spent and returns that error from every call (an alert can still be
+/// sealed), as [`RecordLayer13`](crate::RecordLayer13) does.
 pub struct RecordLayer12 {
     suite: &'static Tls12Suite,
     limits: KeyLimits,
@@ -65,6 +69,8 @@ pub struct RecordLayer12 {
     recv_limit: usize,
     plain_next_seq: u64,
     keys: Option<Protected>,
+    unprotected_ok: bool,
+    fatal: Option<RecordError>,
 }
 
 impl RecordLayer12 {
@@ -86,12 +92,55 @@ impl RecordLayer12 {
             recv_limit: MAX_PLAINTEXT_LEN,
             plain_next_seq: 0,
             keys: None,
+            unprotected_ok: true,
+            fatal: None,
         })
     }
 
     /// The cipher suite.
     pub fn suite(&self) -> &'static Tls12Suite {
         self.suite
+    }
+
+    /// The fatal error that ended this layer, if any.
+    pub fn fatal_error(&self) -> Option<RecordError> {
+        self.fatal
+    }
+
+    fn check_alive(&self) -> Result<(), RecordError> {
+        match self.fatal {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn fail(&mut self, e: RecordError) -> RecordError {
+        if e.is_fatal() && self.fatal.is_none() {
+            self.fatal = Some(e);
+        }
+        e
+    }
+
+    /// Stops passing unprotected (epoch 0) records through: from now on
+    /// they are discarded ([`Discard::Unprotected`]). It cannot be undone.
+    ///
+    /// When to call it (RFC 6347 §4.2.4): "for at least twice the default
+    /// MSL ..., when in the FINISHED state, the node that transmits the
+    /// last flight (the server in an ordinary handshake ...) MUST respond
+    /// to a retransmit of the peer's last flight with a retransmit of the
+    /// last flight". The client's last flight is ClientKeyExchange and
+    /// ChangeCipherSpec in epoch 0 and Finished in epoch 1, so a server
+    /// calls this when that period ends; a client, which receives the
+    /// server's last flight (ChangeCipherSpec in epoch 0), calls it once
+    /// the server's Finished has verified and its own last flight needs no
+    /// answer any more, that is after the same period.
+    pub fn refuse_unprotected(&mut self) {
+        self.unprotected_ok = false;
+    }
+
+    /// Whether unprotected records are still passed through.
+    pub fn accepts_unprotected(&self) -> bool {
+        self.unprotected_ok
     }
 
     /// Takes the session's keys from the key block (RFC 5246 §6.3), given
@@ -101,6 +150,7 @@ impl RecordLayer12 {
     ///
     /// [`Misuse::KeysAlreadyInstalled`] the second time.
     pub fn install_keys(&mut self, keys: Tls12Keys) -> Result<(), RecordError> {
+        self.check_alive()?;
         if self.keys.is_some() {
             return Err(Misuse::KeysAlreadyInstalled.into());
         }
@@ -111,7 +161,6 @@ impl RecordLayer12 {
             write_next_seq: 0,
             window: ReplayWindow::new(self.window_size)?,
             failed: 0,
-            read_dead: false,
         });
         Ok(())
     }
@@ -128,9 +177,14 @@ impl RecordLayer12 {
     ///
     /// # Errors
     ///
-    /// [`RecordError::InvalidRecordSizeLimit`] below 64.
+    /// [`RecordError::InvalidRecordSizeLimit`] below 64: the peer sent an
+    /// invalid value (fatal, illegal_parameter).
     pub fn set_peer_record_size_limit(&mut self, limit: u16) -> Result<(), RecordError> {
-        self.send_limit = checked_limit(limit)?;
+        self.check_alive()?;
+        if limit < MIN_RECORD_SIZE_LIMIT {
+            return Err(self.fail(RecordError::InvalidRecordSizeLimit(limit)));
+        }
+        self.send_limit = usize::from(limit).min(MAX_PLAINTEXT_LEN);
         Ok(())
     }
 
@@ -139,9 +193,14 @@ impl RecordLayer12 {
     ///
     /// # Errors
     ///
-    /// [`RecordError::InvalidRecordSizeLimit`] below 64.
+    /// [`Misuse::RecordSizeLimitTooSmall`] below 64 (a configuration
+    /// mistake; nothing changes).
     pub fn set_local_record_size_limit(&mut self, limit: u16) -> Result<(), RecordError> {
-        self.recv_limit = checked_limit(limit)?;
+        self.check_alive()?;
+        if limit < MIN_RECORD_SIZE_LIMIT {
+            return Err(Misuse::RecordSizeLimitTooSmall(limit).into());
+        }
+        self.recv_limit = usize::from(limit).min(MAX_PLAINTEXT_LEN);
         Ok(())
     }
 
@@ -165,14 +224,23 @@ impl RecordLayer12 {
             .min(space.saturating_sub(self.overhead()))
     }
 
-    /// How much the keys of epoch 1 have been used.
-    pub fn usage(&self) -> Option<Usage> {
-        self.keys.as_ref().map(|k| Usage {
+    /// How much the sealing key of epoch 1 has been used.
+    pub fn write_usage(&self) -> Option<WriteUsage> {
+        self.keys.as_ref().map(|k| WriteUsage {
             epoch: u64::from(EPOCH),
             sealed: k.write_next_seq,
             max_sealed: self.limits.max_sealed,
+            key_update_after: self.limits.soft_sealed,
+        })
+    }
+
+    /// How much the opening key of epoch 1 has been used.
+    pub fn read_usage(&self) -> Option<ReadUsage> {
+        self.keys.as_ref().map(|k| ReadUsage {
+            epoch: u64::from(EPOCH),
             failed: k.failed,
             max_failed: self.limits.max_failed,
+            key_update_after: self.limits.soft_failed,
         })
     }
 
@@ -193,6 +261,7 @@ impl RecordLayer12 {
     ///
     /// [`RecordError::UnknownWriteEpoch`]; [`Misuse::SequenceBackwards`].
     pub fn advance_write_seq(&mut self, epoch: u64, next: u64) -> Result<(), RecordError> {
+        self.check_alive()?;
         let slot = match (epoch, self.keys.as_mut()) {
             (0, _) => &mut self.plain_next_seq,
             (1, Some(k)) => &mut k.write_next_seq,
@@ -219,6 +288,9 @@ impl RecordLayer12 {
         payload: &[u8],
         out: &mut [u8],
     ) -> Result<Sealed, RecordError> {
+        if content_type != ContentType::ALERT {
+            self.check_alive()?;
+        }
         if !is_plaintext_type(content_type) {
             return Err(RecordError::IllegalContentType(content_type));
         }
@@ -243,6 +315,19 @@ impl RecordLayer12 {
     /// [`RecordError::IllegalContentType`] for 0;
     /// [`RecordError::BufferTooSmall`].
     pub fn seal(
+        &mut self,
+        content_type: ContentType,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Result<Sealed, RecordError> {
+        if content_type != ContentType::ALERT {
+            self.check_alive()?;
+        }
+        let r = self.seal_record(content_type, payload, out);
+        r.map_err(|e| self.fail(e))
+    }
+
+    fn seal_record(
         &mut self,
         content_type: ContentType,
         payload: &[u8],
@@ -330,7 +415,13 @@ impl RecordLayer12 {
         datagram: &mut [u8],
         cursor: &mut DatagramCursor,
     ) -> Option<Result<Opened, RecordError>> {
-        let (frame, range) = match next_frame(datagram, cursor)? {
+        if let Some(e) = self.fatal {
+            if cursor.done {
+                return None;
+            }
+            return Some(Err(cursor.stop(e)));
+        }
+        let (frame, range) = match next_frame(datagram, cursor, self.limits.max_records)? {
             Ok(f) => f,
             Err(e) => return Some(Err(e)),
         };
@@ -347,7 +438,8 @@ impl RecordLayer12 {
             return Some(Err(Discard::UnexpectedFormat.into()));
         };
         let start = range.start.saturating_add(header_len);
-        Some(match epoch {
+        let r = match epoch {
+            0 if !self.unprotected_ok => Err(Discard::Unprotected.into()),
             0 => {
                 if !is_plaintext_type(content_type) {
                     Err(Discard::UnexpectedFormat.into())
@@ -364,9 +456,21 @@ impl RecordLayer12 {
                     })
                 }
             }
-            EPOCH => self.open_protected(content_type, version, seq, header_len, record, range),
+            EPOCH => {
+                let head = Head {
+                    content_type,
+                    version,
+                    seq,
+                    header_len,
+                };
+                self.open_protected(head, record, range, cursor)
+            }
             _ => Err(Discard::UnknownEpoch.into()),
-        })
+        };
+        Some(r.map_err(|e| {
+            let e = self.fail(e);
+            if e.is_fatal() { cursor.stop(e) } else { e }
+        }))
     }
 
     /// Opens every record of `datagram`; see [`RecordLayer12::open_next`].
@@ -380,18 +484,19 @@ impl RecordLayer12 {
 
     fn open_protected(
         &mut self,
-        content_type: ContentType,
-        version: ProtocolVersion,
-        seq: u64,
-        header_len: usize,
+        head: Head,
         record: &mut [u8],
         range: Range<usize>,
+        cursor: &mut DatagramCursor,
     ) -> Result<Opened, RecordError> {
+        let Head {
+            content_type,
+            version,
+            seq,
+            header_len,
+        } = head;
         let explicit_len = self.suite.explicit_nonce_len();
         let k = self.keys.as_mut().ok_or(Discard::UnknownEpoch)?;
-        if k.read_dead {
-            return Err(Discard::UnknownEpoch.into());
-        }
         let (_, body) = record.split_at_mut(header_len);
         let min = explicit_len.saturating_add(TAG_LEN);
         if body.len() < min {
@@ -406,6 +511,10 @@ impl RecordLayer12 {
         if k.window.check(seq) != ReplayCheck::New {
             return Err(Discard::Replay.into());
         }
+        // the per-datagram cap on deprotection work
+        if cursor.failures >= self.limits.max_failures {
+            return Err(cursor.stop(Discard::DatagramLimit.into()));
+        }
         let (explicit, sealed) = body.split_at_mut(explicit_len);
         let nonce_seq = match <[u8; 8]>::try_from(&*explicit) {
             // AES-GCM: the explicit nonce as received (RFC 5288 §3)
@@ -417,10 +526,11 @@ impl RecordLayer12 {
         let aad = additional_data(EPOCH, seq, content_type, version, plaintext_len)?;
         if k.read.open_in_place(nonce_seq, &aad, sealed).is_err() {
             sealed.fill(0);
+            cursor.failures = cursor.failures.saturating_add(1);
             k.failed = k.failed.saturating_add(1);
             if k.failed > self.limits.max_failed {
-                // no newer keys to fall back to in DTLS 1.2
-                k.read_dead = true;
+                // no newer keys to fall back to in DTLS 1.2: fatal, and
+                // the layer is spent
                 return Err(RecordError::AuthFailureLimit {
                     epoch: u64::from(EPOCH),
                 });
@@ -445,18 +555,19 @@ impl RecordLayer12 {
     }
 }
 
+/// The header fields of a protected DTLS 1.2 record.
+struct Head {
+    content_type: ContentType,
+    version: ProtocolVersion,
+    seq: u64,
+    header_len: usize,
+}
+
 fn is_plaintext_type(t: ContentType) -> bool {
     matches!(
         t,
         ContentType::CHANGE_CIPHER_SPEC | ContentType::ALERT | ContentType::HANDSHAKE
     )
-}
-
-fn checked_limit(limit: u16) -> Result<usize, RecordError> {
-    if limit < crate::config::MIN_RECORD_SIZE_LIMIT {
-        return Err(RecordError::InvalidRecordSizeLimit(limit));
-    }
-    Ok(usize::from(limit).min(MAX_PLAINTEXT_LEN))
 }
 
 /// `epoch || sequence_number` as one 64-bit value (RFC 6347 §4.1.2.1).
@@ -520,6 +631,7 @@ impl fmt::Debug for RecordLayer12 {
         f.debug_struct("RecordLayer12")
             .field("suite", &self.suite.suite())
             .field("has_keys", &self.keys.is_some())
+            .field("fatal", &self.fatal)
             .finish_non_exhaustive()
     }
 }

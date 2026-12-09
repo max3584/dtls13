@@ -17,8 +17,12 @@ use crate::error::{Discard, RecordError};
 /// Finished in one datagram).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DatagramCursor {
-    at: usize,
-    done: bool,
+    pub(crate) at: usize,
+    pub(crate) done: bool,
+    /// Records framed so far.
+    pub(crate) records: usize,
+    /// Records that failed deprotection so far.
+    pub(crate) failures: usize,
 }
 
 impl DatagramCursor {
@@ -32,14 +36,29 @@ impl DatagramCursor {
         self.at
     }
 
-    /// Whether the rest of the datagram was dropped because it could not
-    /// be framed.
+    /// Whether the rest of the datagram was dropped: it could not be
+    /// framed, a per-datagram cap was reached, or the layer failed.
     pub fn is_stopped(&self) -> bool {
         self.done
     }
+
+    /// Stops the datagram here and returns `e`.
+    pub(crate) fn stop(&mut self, e: RecordError) -> RecordError {
+        self.done = true;
+        e
+    }
 }
 
-/// A record that was opened: authentic, new, and with a content type.
+/// A record that was opened.
+///
+/// **An epoch-0 record is not authenticated.** Protected records
+/// ([`Opened::is_protected`]) deprotected correctly, are new in their
+/// epoch's replay window, and have a content type. Unprotected records
+/// (DTLSPlaintext, epoch 0: ClientHello, ServerHello, HelloRetryRequest,
+/// and alerts or ACKs before keys exist) are passed through as they came:
+/// anyone on the path can send one, so never let one change the state of
+/// an established connection. Call `refuse_unprotected` on the layer once
+/// the handshake no longer needs them.
 ///
 /// The plaintext is deprotected in place: it is
 /// `datagram[plaintext.clone()]` of the datagram passed to `open_next`.
@@ -60,6 +79,14 @@ pub struct Opened {
     pub padding: usize,
     /// Where the whole record is in the datagram.
     pub record: Range<usize>,
+}
+
+impl Opened {
+    /// Whether the record was protected, and so is authentic: any epoch
+    /// but 0. An unprotected record is not authenticated at all.
+    pub fn is_protected(&self) -> bool {
+        self.epoch != 0
+    }
 }
 
 /// The parts of a framed record the layers need, copied out so that the
@@ -85,6 +112,7 @@ pub(crate) enum Frame {
 pub(crate) fn next_frame(
     datagram: &[u8],
     cursor: &mut DatagramCursor,
+    max_records: usize,
 ) -> Option<Result<(Frame, Range<usize>), RecordError>> {
     if cursor.done {
         return None;
@@ -93,6 +121,10 @@ pub(crate) fn next_frame(
     if rest.is_empty() {
         return None;
     }
+    if cursor.records >= max_records {
+        return Some(Err(cursor.stop(Discard::DatagramLimit.into())));
+    }
+    cursor.records = cursor.records.saturating_add(1);
     let mut r = Reader::new(rest);
     let raw = match RawRecord::decode(&mut r, 0) {
         Ok(raw) => raw,

@@ -19,7 +19,7 @@ fn raw_record13(keys: &WriteKeys, seq: u64, inner: &[u8]) -> Vec<u8> {
         sequence: seq as u16,
         sequence_16bit: true,
         length_present: true,
-        epoch_low: (keys.epoch & 3) as u8,
+        epoch_low: (keys.epoch() & 3) as u8,
     };
     let mut head = [0u8; 5];
     header.aad(body_len, &mut head).unwrap();
@@ -141,30 +141,33 @@ fn integrity_limit() {
         // advised from 2 failures on
         assert_eq!(link.rx.should_request_key_update(), i >= 2);
     }
-    // the fifth exceeds the limit: fatal, no alert, keys dropped
+    // the fifth exceeds the limit: fatal, no alert
     let e = open13_one(&mut link.rx, &forged).unwrap_err();
     assert_eq!(e, RecordError::AuthFailureLimit { epoch: 3 });
     assert!(e.is_fatal());
     assert_eq!(e.alert(), None);
-    assert_eq!(link.rx.read_epochs().count(), 0);
-    assert_eq!(
-        discard(&open13_one(&mut link.rx, &good)),
-        Some(Discard::UnknownEpoch)
-    );
+    assert_spent13(&mut link, e, &good);
 
-    // with the next epoch's read keys installed (the peer's KeyUpdate
-    // arrived), the old keys are dropped instead and the connection goes on
+    // epoch 3 in use and epoch 4 waiting (the peer's KeyUpdate arrived,
+    // our ACK may be lost): the keys in use are still needed, so the limit
+    // is fatal
     let mut link = Link13::with_secret(
         suite,
         client_secret(suite, 5, true),
         RecordConfig::default(),
-        config,
+        config.clone(),
     );
     let old = link.seal(
         ContentType::APPLICATION_DATA,
         b"old",
         &SealOptions::default(),
     );
+    let old2 = link.seal(
+        ContentType::APPLICATION_DATA,
+        b"old 2",
+        &SealOptions::default(),
+    );
+    assert!(open13_one(&mut link.rx, &old).is_ok());
     let mut forged = old.clone();
     forged[10] ^= 1;
     link.next_write();
@@ -175,21 +178,121 @@ fn integrity_limit() {
             Some(Discard::AuthFailed)
         );
     }
-    assert_eq!(
-        discard(&open13_one(&mut link.rx, &forged)),
-        Some(Discard::AuthFailed)
+    assert!(link.rx.should_request_key_update());
+    let e = open13_one(&mut link.rx, &forged).unwrap_err();
+    assert_eq!(e, RecordError::AuthFailureLimit { epoch: 3 });
+    assert_spent13(&mut link, e, &old2);
+
+    // epoch 4 in use (the peer has moved on): the old keys of epoch 3 are
+    // dropped instead and the connection goes on (RFC 9147 §4.5.3: "the
+    // previous keys can be dropped when the limit is reached rather than
+    // closing the connection")
+    let mut link = Link13::with_secret(
+        suite,
+        client_secret(suite, 5, true),
+        RecordConfig::default(),
+        config.clone(),
     );
-    assert_eq!(link.rx.read_epochs().collect::<Vec<_>>(), [4]);
-    assert_eq!(
-        discard(&open13_one(&mut link.rx, &old)),
-        Some(Discard::UnknownEpoch)
+    let old = link.seal(
+        ContentType::APPLICATION_DATA,
+        b"old",
+        &SealOptions::default(),
     );
+    let old2 = link.seal(
+        ContentType::APPLICATION_DATA,
+        b"old 2",
+        &SealOptions::default(),
+    );
+    assert!(open13_one(&mut link.rx, &old).is_ok());
+    let mut forged = old.clone();
+    forged[10] ^= 1;
+    link.next_write();
+    link.install_rx().unwrap();
     let new = link.seal(
         ContentType::APPLICATION_DATA,
         b"new",
         &SealOptions::default(),
     );
     assert_eq!(open13_one(&mut link.rx, &new).unwrap().1, b"new");
+    assert_eq!(link.rx.read_epoch_in_use(), Some(4));
+    for _ in 0..5 {
+        assert_eq!(
+            discard(&open13_one(&mut link.rx, &forged)),
+            Some(Discard::AuthFailed)
+        );
+    }
+    assert_eq!(link.rx.read_epochs().collect::<Vec<_>>(), [4]);
+    assert_eq!(link.rx.fatal_error(), None);
+    // the failures of the old keys do not ask for another update
+    assert!(!link.rx.should_request_key_update());
+    assert_eq!(
+        discard(&open13_one(&mut link.rx, &old2)),
+        Some(Discard::UnknownEpoch)
+    );
+    let new2 = link.seal(
+        ContentType::APPLICATION_DATA,
+        b"new 2",
+        &SealOptions::default(),
+    );
+    assert_eq!(open13_one(&mut link.rx, &new2).unwrap().1, b"new 2");
+
+    // forgeries against the waiting epoch count against its keys
+    let mut link = Link13::with_secret(
+        suite,
+        client_secret(suite, 5, true),
+        RecordConfig::default(),
+        config,
+    );
+    let first = link.seal(ContentType::APPLICATION_DATA, b"3", &SealOptions::default());
+    assert!(open13_one(&mut link.rx, &first).is_ok());
+    link.next_write();
+    link.install_rx().unwrap();
+    let mut forged4 = link.seal(ContentType::APPLICATION_DATA, b"4", &SealOptions::default());
+    forged4[10] ^= 1;
+    for _ in 0..4 {
+        assert_eq!(
+            discard(&open13_one(&mut link.rx, &forged4)),
+            Some(Discard::AuthFailed)
+        );
+    }
+    assert_eq!(link.rx.read_usage(4).unwrap().failed, 4);
+    assert_eq!(
+        open13_one(&mut link.rx, &forged4).unwrap_err(),
+        RecordError::AuthFailureLimit { epoch: 4 }
+    );
+}
+
+/// After a fatal error the layer is spent: every call returns the same
+/// error, records are not opened (not even genuine ones, and no epoch can
+/// be installed again with a fresh window), and only an alert can still
+/// be sealed.
+fn assert_spent13(link: &mut Link13, e: RecordError, genuine: &[u8]) {
+    assert_eq!(link.rx.fatal_error(), Some(e));
+    let v = open13(&mut link.rx, genuine);
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].as_ref().unwrap_err(), &e);
+    let mut two = genuine.to_vec();
+    two.extend_from_slice(genuine);
+    assert_eq!(open13(&mut link.rx, &two).len(), 1, "once per datagram");
+    let keys = link.secret.as_ref().unwrap().read_keys().unwrap();
+    assert_eq!(link.rx.install_read(keys), Err(e));
+    assert_eq!(link.rx.retire_read(3), Err(e));
+    assert_eq!(link.rx.set_local_record_size_limit(100), Err(e));
+    let mut out = [0u8; 64];
+    let mut rx_out = RecordLayer13::new(link.suite, RecordConfig::default()).unwrap();
+    assert_eq!(
+        link.rx
+            .seal_plaintext(ContentType::HANDSHAKE, b"x", &mut out),
+        Err(e)
+    );
+    // the alert to close with can still go out (no write keys here, so
+    // unprotected)
+    assert!(
+        link.rx
+            .seal_plaintext(ContentType::ALERT, &[2, 10], &mut out)
+            .is_ok()
+    );
+    let _ = &mut rx_out;
 }
 
 #[test]
@@ -207,15 +310,26 @@ fn integrity_limit_dtls12() {
             discard(&open12_one(&mut s, &forged)),
             Some(Discard::AuthFailed)
         );
-        assert_eq!(s.usage().unwrap().failed, i);
+        assert_eq!(s.read_usage().unwrap().failed, i);
     }
     let e = open12_one(&mut s, &forged).unwrap_err();
     assert_eq!(e, RecordError::AuthFailureLimit { epoch: 1 });
     assert!(e.is_fatal());
+    // spent: the genuine record is not opened, the error comes once per
+    // datagram, only an alert can be sealed
+    assert_eq!(s.fatal_error(), Some(e));
+    let mut two = good.clone();
+    two.extend_from_slice(&good);
+    let v = open12(&mut s, &two);
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].as_ref().unwrap_err(), &e);
+    let mut out = [0u8; 64];
     assert_eq!(
-        discard(&open12_one(&mut s, &good)),
-        Some(Discard::UnknownEpoch)
+        s.seal(ContentType::APPLICATION_DATA, b"x", &mut out),
+        Err(e)
     );
+    assert!(s.seal(ContentType::ALERT, &[2, 10], &mut out).is_ok());
+    assert_eq!(s.advance_write_seq(1, 9), Err(e));
 }
 
 /// RFC 8446 §5.5 and RFC 9147 §4.5.3: "Implementations SHOULD NOT protect
@@ -317,24 +431,24 @@ fn confidentiality_limit_near_and_at() {
 fn default_limits_follow_the_suite() {
     let link = Link13::new(0x1301);
     let u = link.tx.write_usage(3).unwrap();
-    assert_eq!((u.max_sealed, u.max_failed), (23_726_566, 1 << 36));
+    assert_eq!(u.max_sealed, 23_726_566);
+    assert_eq!(link.rx.read_usage(3).unwrap().max_failed, 1 << 36);
     let link = Link13::new(0x1303);
     let u = link.tx.write_usage(3).unwrap();
-    assert_eq!((u.max_sealed, u.max_failed), (u64::MAX, 1 << 36));
+    assert_eq!(u.max_sealed, u64::MAX);
+    assert_eq!(link.rx.read_usage(3).unwrap().max_failed, 1 << 36);
     let suite = suite13(0x1302);
     let link = Link13::with_secret(
         suite,
         client_secret(suite, 1, true),
-        RecordConfig::default()
-            .with_max_sealed(u64::MAX)
-            .with_max_failed(u64::MAX),
-        RecordConfig::default(),
+        RecordConfig::default().with_max_sealed(u64::MAX),
+        RecordConfig::default().with_max_failed(u64::MAX),
     );
-    let u = link.tx.write_usage(3).unwrap();
-    assert_eq!((u.max_sealed, u.max_failed), (23_726_566, 1 << 36));
-    let (c, _) = pair12(0xcca9, RecordConfig::default(), RecordConfig::default());
-    let u = c.usage().unwrap();
-    assert_eq!((u.max_sealed, u.max_failed), (1 << 48, 1 << 36));
+    assert_eq!(link.tx.write_usage(3).unwrap().max_sealed, 23_726_566);
+    assert_eq!(link.rx.read_usage(3).unwrap().max_failed, 1 << 36);
+    let (c, s) = pair12(0xcca9, RecordConfig::default(), RecordConfig::default());
+    assert_eq!(c.write_usage().unwrap().max_sealed, 1 << 48);
+    assert_eq!(s.read_usage().unwrap().max_failed, 1 << 36);
 }
 
 /// RFC 9147 §4.2.1: "MUST either abandon an association or rekey prior to
@@ -500,7 +614,7 @@ fn oversize_plaintext_and_ciphertext() {
     rec.extend(((MAX_PLAINTEXT_LEN + 1 + 24) as u16).to_be_bytes());
     rec.extend(vec![0; MAX_PLAINTEXT_LEN + 1 + 24]);
     assert_eq!(discard(&open12_one(&mut s, &rec)), Some(Discard::TooLong));
-    assert_eq!(s.usage().unwrap().failed, 0);
+    assert_eq!(s.read_usage().unwrap().failed, 0);
 }
 
 /// RFC 8449 §4 for DTLS 1.3: "The value includes the content type and
@@ -509,15 +623,30 @@ fn oversize_plaintext_and_ciphertext() {
 /// "MAY ... discard the record" larger than its own limit.
 #[test]
 fn record_size_limit() {
-    let mut link = Link13::new(0x1302);
-    let opts = SealOptions::default();
-    let mut out = vec![0u8; 20000];
-    let e = link.tx.set_peer_record_size_limit(63).unwrap_err();
+    // the peer's value below 64 is fatal (illegal_parameter), ours is a
+    // configuration mistake, refused
+    let mut bad = Link13::new(0x1302);
+    let e = bad.tx.set_peer_record_size_limit(63).unwrap_err();
     assert_eq!(e, RecordError::InvalidRecordSizeLimit(63));
     assert_eq!(
         (e.is_fatal(), e.alert()),
         (true, Some(AlertDescription::ILLEGAL_PARAMETER))
     );
+    assert_eq!(bad.tx.fatal_error(), Some(e));
+    let mine = bad.rx.set_local_record_size_limit(63).unwrap_err();
+    assert_eq!(
+        mine,
+        RecordError::Misuse(Misuse::RecordSizeLimitTooSmall(63))
+    );
+    assert_eq!(
+        (mine.disposition(), mine.alert()),
+        (Disposition::Refused, None)
+    );
+    assert_eq!(bad.rx.fatal_error(), None);
+
+    let mut link = Link13::new(0x1302);
+    let opts = SealOptions::default();
+    let mut out = vec![0u8; 20000];
     link.tx.set_peer_record_size_limit(64).unwrap();
     assert_eq!(link.tx.max_payload(&opts), 63);
     assert_eq!(link.tx.max_payload(&opts.with_padding(10)), 53);
@@ -570,7 +699,7 @@ fn record_size_limit() {
     );
     assert_eq!(
         link.rx.set_local_record_size_limit(0),
-        Err(RecordError::InvalidRecordSizeLimit(0))
+        Err(RecordError::Misuse(Misuse::RecordSizeLimitTooSmall(0)))
     );
 
     // DTLS 1.2: the limit counts the plaintext only (RFC 8449 §4)
@@ -587,9 +716,14 @@ fn record_size_limit() {
     );
     c.set_peer_record_size_limit(u16::MAX).unwrap();
     assert_eq!(c.max_payload(), MAX_PLAINTEXT_LEN);
+    let (mut c_bad, mut s_bad) = pair12(0xcca9, RecordConfig::default(), RecordConfig::default());
     assert_eq!(
-        c.set_peer_record_size_limit(1),
+        c_bad.set_peer_record_size_limit(1),
         Err(RecordError::InvalidRecordSizeLimit(1))
+    );
+    assert_eq!(
+        s_bad.set_local_record_size_limit(1),
+        Err(RecordError::Misuse(Misuse::RecordSizeLimitTooSmall(1)))
     );
     s.set_local_record_size_limit(64).unwrap();
     let a = seal12(&mut c, ContentType::APPLICATION_DATA, &[0; 64]);
@@ -661,6 +795,8 @@ fn unknown_epoch() {
 #[test]
 fn old_epoch_after_the_grace_period() {
     let mut link = Link13::new(0x1301);
+    let first3 = link.seal(ContentType::APPLICATION_DATA, b"3", &SealOptions::default());
+    assert!(open13_one(&mut link.rx, &first3).is_ok());
     let late3 = link.seal(
         ContentType::APPLICATION_DATA,
         b"late 3",
@@ -674,7 +810,7 @@ fn old_epoch_after_the_grace_period() {
     link.next_write();
     link.install_rx().unwrap();
     let first4 = link.seal(ContentType::APPLICATION_DATA, b"4", &SealOptions::default());
-    assert_eq!(link.rx.read_epoch_in_use(), None);
+    assert_eq!(link.rx.read_epoch_in_use(), Some(3));
     assert!(open13_one(&mut link.rx, &first4).is_ok());
     assert_eq!(link.rx.read_epoch_in_use(), Some(4));
     // a reordered record of epoch 3 still opens in the grace period
@@ -695,6 +831,8 @@ fn old_epoch_after_the_grace_period() {
 
     // without retire_read, epoch 3 goes when epoch 5 comes into use
     let mut link = Link13::new(0x1301);
+    let first3 = link.seal(ContentType::APPLICATION_DATA, b"3", &SealOptions::default());
+    assert!(open13_one(&mut link.rx, &first3).is_ok());
     let late3 = link.seal(
         ContentType::APPLICATION_DATA,
         b"late 3",
@@ -811,7 +949,7 @@ fn dtls12_wrong_explicit_nonce_length() {
             "{len}"
         );
     }
-    assert_eq!(gs.usage().unwrap().failed, 0);
+    assert_eq!(gs.read_usage().unwrap().failed, 0);
     // a ChaCha20-Poly1305 record (no explicit nonce) to an AES-GCM reader
     let (mut cc, mut cs) = pair12(0xcca9, RecordConfig::default(), RecordConfig::default());
     let chacha = seal12(&mut cc, ContentType::APPLICATION_DATA, &[5; 40]);
@@ -962,10 +1100,25 @@ fn installing_keys() {
             got: 3
         }))
     );
-    // two epochs ahead of the one in use (none in use yet: 3 and 4 unused)
+    // RFC 9147 §8: one waiting epoch at most. Nothing used yet: epoch 3
+    // waits, so epoch 4 cannot come in
+    assert_eq!(
+        layer.install_read(secret_at(suite, 4).read_keys().unwrap()),
+        Err(RecordError::Misuse(Misuse::TooManyEpochs))
+    );
+    // a record of epoch 3 (sealed by this same layer) puts it in use
+    let r3 = seal13(
+        &mut layer,
+        3,
+        ContentType::APPLICATION_DATA,
+        b"3",
+        &SealOptions::default(),
+    );
+    assert!(open13_one(&mut layer, &r3).is_ok());
     layer
         .install_read(secret_at(suite, 4).read_keys().unwrap())
         .unwrap();
+    assert!(layer.has_waiting_read_epoch());
     assert_eq!(
         layer.install_read(s5.read_keys().unwrap()),
         Err(RecordError::Misuse(Misuse::TooManyEpochs))

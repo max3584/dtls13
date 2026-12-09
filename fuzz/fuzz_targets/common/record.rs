@@ -11,7 +11,7 @@ use dtls13_crypto::aws_lc_rs::{
     TLS12_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS13_AES_128_GCM_SHA256,
 };
 use dtls13_crypto::{HashOutput, SharedSecret};
-use dtls13_keys::{KeySchedule, LabelPrefix, MasterSecret12, Side, TrafficSecret};
+use dtls13_keys::{KeySchedule, LabelPrefix, MasterSecret12, ReadKeys, Side, TrafficSecret};
 use dtls13_record::{RecordConfig, RecordLayer12, RecordLayer13, SealOptions};
 
 /// What the sealer made: (epoch, seq) -> (content type, payload).
@@ -38,14 +38,56 @@ pub fn secret3() -> TrafficSecret {
     app.into_write_read(Side::Client).0
 }
 
-/// A DTLS 1.3 reader with the keys of epochs 3 and 4.
+/// The epochs the DTLS 1.3 sealer uses: 3 to 6.
+pub const EPOCHS13: [u64; 4] = [3, 4, 5, 6];
+
+/// The read keys of epochs 3 to 6, in order.
+pub fn read_keys13() -> Vec<ReadKeys> {
+    let mut out = Vec::new();
+    let mut s = secret3();
+    for i in 0..EPOCHS13.len() {
+        out.push(s.read_keys().unwrap());
+        if i + 1 < EPOCHS13.len() {
+            s = s.into_next().unwrap();
+        }
+    }
+    out
+}
+
+/// A DTLS 1.3 reader with the keys of epoch 3 (one waiting epoch at most:
+/// the next can come in once a record of epoch 3 has opened).
 pub fn reader13() -> RecordLayer13 {
-    let mut l = RecordLayer13::new(&TLS13_AES_128_GCM_SHA256, RecordConfig::default()).unwrap();
-    let s3 = secret3();
-    l.install_read(s3.read_keys().unwrap()).unwrap();
-    let s4 = s3.into_next().unwrap();
-    l.install_read(s4.read_keys().unwrap()).unwrap();
+    reader13_with(RecordConfig::default())
+}
+
+pub fn reader13_with(config: RecordConfig) -> RecordLayer13 {
+    let mut l = RecordLayer13::new(&TLS13_AES_128_GCM_SHA256, config).unwrap();
+    l.install_read(secret3().read_keys().unwrap()).unwrap();
     l
+}
+
+/// The DTLS 1.3 sealer's records: 8 per epoch, epochs 3 to 6, with the
+/// keys installed one epoch after the other (two write epochs kept).
+fn seal13_all() -> (Vec<Vec<u8>>, Known) {
+    let mut l = RecordLayer13::new(&TLS13_AES_128_GCM_SHA256, RecordConfig::default()).unwrap();
+    let mut s = secret3();
+    let (mut sealed, mut known) = (Vec::new(), Known::new());
+    for (k, &epoch) in EPOCHS13.iter().enumerate() {
+        if k > 0 {
+            s = s.into_next().unwrap();
+        }
+        l.install_write(s.write_keys().unwrap()).unwrap();
+        for j in 0..8usize {
+            let i = k * 8 + j;
+            let payload = format!("record {i} ").repeat(i % 4 + 1).into_bytes();
+            let ct = TYPES[i % 4];
+            let mut out = vec![0u8; payload.len() + 64];
+            let r = l.seal(epoch, ct, &payload, &options(i), &mut out).unwrap();
+            sealed.push(out[..r.len].to_vec());
+            known.insert((r.epoch, r.seq), (ct, payload));
+        }
+    }
+    (sealed, known)
 }
 
 /// A DTLS 1.3 writer with the keys of epochs 3 and 4.
@@ -103,17 +145,7 @@ pub fn options(i: usize) -> SealOptions {
 pub fn fixture() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
-        let (mut sealed13, mut known13) = (Vec::new(), Known::new());
-        let mut w = writer13();
-        for i in 0..24usize {
-            let epoch = if i < 16 { 3 } else { 4 };
-            let payload = format!("record {i} ").repeat(i % 4 + 1).into_bytes();
-            let ct = TYPES[i % 4];
-            let mut out = vec![0u8; payload.len() + 64];
-            let s = w.seal(epoch, ct, &payload, &options(i), &mut out).unwrap();
-            sealed13.push(out[..s.len].to_vec());
-            known13.insert((s.epoch, s.seq), (ct, payload));
-        }
+        let (sealed13, known13) = seal13_all();
         let (mut sealed12, mut known12) = (Vec::new(), Known::new());
         let mut w = writer12();
         for i in 0..16usize {

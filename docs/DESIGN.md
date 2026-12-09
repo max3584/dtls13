@@ -617,7 +617,14 @@ rules were checked against the RFC texts (RFC 9147, 8446, 8449, 6347,
   implementations MUST NOT allow the epoch to exceed 2^48-1"; receivers
   do not enforce it: "receiving implementations MUST NOT enforce this
   rule"). Unprotected records have their own counter, up to `2^48 - 1`
-  (§4).
+  (§4). Two write epochs are enough only if the handshake layer keeps
+  erratum 8047 (below): move to a new epoch only once the KeyUpdate and
+  every earlier message are acknowledged (TODO for M8, §3.12).
+- **Epoch 1 (0-RTT) is refused** (`Misuse::EarlyDataEpoch`): early data
+  is not supported (§2). Every protected epoch therefore comes from the
+  one handshake, which is what RFC 8449 §4 asks of the record_size_limit
+  ("Records are subject to the limits that were set in the handshake that
+  produces the keys"), so our limit applies to every protected epoch.
 - **Read epochs: up to three consecutive** (`MAX_READ_EPOCHS`), not two
   as §5.4's table said: the one in use (the newest a record deprotected
   in), the one before it, and the one after it, installed when the peer's
@@ -627,19 +634,28 @@ rules were checked against the RFC texts (RFC 9147, 8446, 8449, 6347,
   keys "for up to the default MSL". The layer has no clock: when a record
   deprotects in a newer epoch, epochs older than the one before it are
   dropped, and the caller ends the grace period of the one before with
-  `retire_read`. At most one epoch may be unused (a second KeyUpdate
-  before the first is used is refused, `Misuse::TooManyEpochs`; RFC 9147
-  §8 forbids it), so three consecutive epochs differ in their two epoch
-  bits and the header always names one.
-- **Epoch reconstruction** (`reconstruct_epoch`, RFC 9147 §4.2.2): the
-  epoch in use if its bits match ("If the epoch bits match those of the
-  current epoch"), else the newer held epoch, else "the most recent past
-  epoch which has matching bits". With three consecutive epochs at most
-  one matches. A record four epochs old is taken as a newer epoch with the
+  `retire_read`. At most one installed epoch may be unused: read keys
+  for another epoch are refused (`Misuse::TooManyEpochs`) while one waits
+  (RFC 9147 §8: "implementations MUST NOT send records with the new keys
+  or send a new KeyUpdate until the previous KeyUpdate has been
+  acknowledged"), and before any record has deprotected only the first
+  keys go in. So a server installs the client's epoch-3 keys once the
+  client's epoch-2 records are in use (at the client's Finished), not
+  when it derives them. The next installable epoch only moves forward, so
+  an epoch is never installed twice (read keys can be derived again,
+  §3.10), and three consecutive epochs differ in their two epoch bits, so
+  the header always names one.
+- **Epoch reconstruction** (`reconstruct_epoch`, RFC 9147 §4.2.2), in
+  the RFC's order: the epoch in use if its bits match ("If the epoch bits
+  match those of the current epoch"), else "the most recent past epoch
+  which has matching bits", else the newer (waiting) epoch, which the RFC
+  algorithm does not cover because it assumes no newer records arrive.
+  With three consecutive epochs at most one matches, so the order only
+  matters to other callers; a property test checks it on arbitrary sets. A record four epochs old is taken as a newer epoch with the
   same bits and fails deprotection (counted against that key), which is
   what the two bits allow.
 - **Sequence number reconstruction** (`reconstruct_seq(next_expected,
-  wire, sixteen_bit)`): "the full sequence number which is numerically
+  wire, SeqLen)`, with `SeqLen::Eight` or `SeqLen::Sixteen`): "the full sequence number which is numerically
   closest to one plus the sequence number of the highest successfully
   deprotected record in the current epoch" (§4.2.2), within `0..2^64`;
   on a tie (exactly half the wire range) the larger, as QUIC does (RFC
@@ -657,14 +673,37 @@ rules were checked against the RFC texts (RFC 9147, 8446, 8449, 6347,
   verification succeeds"). Unprotected records have no window: they
   cannot be authenticated, and the handshake layer deduplicates them by
   `message_seq`.
+- **Unprotected records are marked and can be shut off.**
+  `Opened::is_protected()` is false for epoch 0, whose records are not
+  authenticated. `refuse_unprotected()` (one way) makes the layer discard
+  them (`Discard::Unprotected`) once the handshake no longer needs them.
+  RFC 9147 §6.1 lists the "three unencrypted messages in DTLS, namely
+  ClientHello, ServerHello, and HelloRetryRequest", and after the
+  handshake ACKs are protected (§7: "After the handshake, implementations
+  MUST use the highest available sending epoch"). So a DTLS 1.3 server
+  calls it when the client's Finished verifies (the client's final flight
+  and its retransmissions are in epoch 2; a new ClientHello is a new
+  association, §5.11, for the acceptor); a client calls it when its final
+  flight is acknowledged, because until then the server may retransmit
+  its flight, ServerHello included (§5.8.1). DTLS 1.2 keeps them for the
+  period of RFC 6347 §4.2.4 ("for at least twice the default MSL ... MUST
+  respond to a retransmit of the peer's last flight"), since the client's
+  last flight has ClientKeyExchange and ChangeCipherSpec in epoch 0.
 - **Errors carry a `Disposition`** (`Discard`, `Fatal`, `Refused`) instead
   of the caller knowing which kinds to drop. Every invalid received record
   is `RecordError::Discarded(Discard::...)` (framing, unexpected layout,
-  unknown epoch, too short, too long, failed deprotection, replay) with no
-  alert. Two received-record errors are fatal: `MissingContentType`
-  (unexpected_message, RFC 8446 §5.4; the record is authentic, so it is
-  the peer's error) and `AuthFailureLimit` (no alert; RFC 9147 §4.5.3
-  names none).
+  unknown epoch, too short, too long, failed deprotection, replay,
+  unprotected after the handshake, per-datagram cap) with no alert. Fatal:
+  `MissingContentType` (unexpected_message, RFC 8446 §5.4; the record is
+  authentic, so it is the peer's error), `AuthFailureLimit` (no alert; RFC
+  9147 §4.5.3 names none), `EpochExhausted`, the peer's
+  `InvalidRecordSizeLimit` (illegal_parameter) and
+  `Crypto(SequenceReused)` (the layer's own invariant broke). **After a
+  fatal error the layer is spent**: every call returns that error (once
+  per datagram from `open_next`), except that an alert can still be
+  sealed to send the fatal alert (§5.7). `RecordError` carries
+  `DecodeErrorKind` and `CryptoError` of the sibling crates; with lockstep
+  versions (§8) that coupling costs no extra semver break.
 - **No `RecordOverflow` alert.** Every length limit is visible before
   deprotection (the DTLS 1.3 inner plaintext is the ciphertext less the
   16-byte tag), so an over-long record is not known to be the peer's and
@@ -678,12 +717,22 @@ rules were checked against the RFC texts (RFC 9147, 8446, 8449, 6347,
   zeroed in the caller's buffer.
 - **The integrity limit** (RFC 9147 §4.5.3: 2^36 failures for AES-GCM and
   ChaCha20-Poly1305, from `AeadLimits`): failures are counted per read
-  key. Past the limit, if newer read keys are installed the old keys are
-  dropped and the connection goes on ("Once a key update has been
-  initiated, the previous keys can be dropped when the limit is reached
-  rather than closing the connection"); otherwise `AuthFailureLimit`
-  ("SHOULD immediately close the connection"). `should_request_key_update`
-  advises an update_requested KeyUpdate from 2^35 failures (half).
+  key. Past the limit, keys older than the epoch in use are dropped and
+  the connection goes on ("Once a key update has been initiated, the
+  previous keys can be dropped when the limit is reached rather than
+  closing the connection"); keys in use or waiting end the connection
+  (`AuthFailureLimit`, "SHOULD immediately close the connection"). "Once a
+  key update has been initiated" refers to our own update_requested,
+  which the record layer cannot see; dropping keys the peer may still use
+  (its retransmitted KeyUpdate in the old epoch, if our ACK was lost)
+  could stall the connection, so the layer drops only keys the peer has
+  already left. `should_request_key_update` advises an update_requested
+  KeyUpdate from 2^35 failures (half) on the keys in use or waiting.
+- **Work per datagram is capped**: at most 32 records
+  (`max_records_per_datagram`) and 4 failed deprotections
+  (`max_failures_per_datagram`) per datagram by default; the rest is
+  discarded unread (`Discard::DatagramLimit`). Without the cap a 64 KiB
+  datagram could hold about 3600 minimal records, each an AEAD attempt.
 - **The confidentiality limit** (RFC 8446 §5.5: 2^24.5 records for
   AES-GCM, none below the sequence space for ChaCha20-Poly1305): the count
   is the next sequence number, so numbers skipped with
@@ -695,8 +744,9 @@ rules were checked against the RFC texts (RFC 9147, 8446, 8449, 6347,
 - **record_size_limit** (RFC 8449 §4): for DTLS 1.3 the limit is the
   DTLSInnerPlaintext ("The value includes the content type and padding
   added in TLS 1.3", up to 2^14 + 1); for DTLS 1.2 the plaintext (up to
-  2^14). Values below 64 are `InvalidRecordSizeLimit` (illegal_parameter);
-  larger values than the protocol's maximum are lowered to it ("an
+  2^14). A peer's value below 64 is `InvalidRecordSizeLimit`
+  (illegal_parameter, fatal); our own value below 64 is a configuration
+  mistake (`Misuse::RecordSizeLimitTooSmall`, refused); larger values than the protocol's maximum are lowered to it ("an
   endpoint MUST NOT send records larger than the protocol-defined limit").
   Unprotected records are not subject to it. The peer's limit bounds what
   is sealed; ours bounds what is accepted.
@@ -710,14 +760,24 @@ rules were checked against the RFC texts (RFC 9147, 8446, 8449, 6347,
   6347 §4.1.2.1); the AES-GCM explicit nonce is `epoch ||
   sequence_number` when sealing and whatever the record carries when
   opening (dimpl draws it at random, which RFC 5288 §3 allows).
-- **RFC 9147 errata** (checked 2026-12-09): 8100 (verified, editorial,
-  §4.1) changes nothing here. Reported, not verified: 8066 (§4: the AEAD
-  uses the 64-bit sequence number, not the 128-bit record number), which
-  is what this crate does; 8048 (§8: let receivers enforce an epoch limit
-  of 2^16 - 1), not adopted, since the published text forbids receivers to
-  enforce the sender's limit; 8047 (§8: KeyUpdate and ACK ordering) is the
-  handshake layer's (M8). RFC 9853 updates RFC 9147 for connection IDs
-  only.
+- **API shapes**: `SealOptions::seq_len` and `reconstruct_seq` take a
+  `SeqLen` enum rather than a bool; usage is reported as `WriteUsage` and
+  `ReadUsage` (no zeroed fields); `WriteKeys::epoch()` and
+  `ReadKeys::epoch()` are read-only accessors in dtls13-keys.
+- **RFC 9147 errata** (checked 2026-12-09 against
+  https://www.rfc-editor.org/errata/rfc9147, ID by ID): 8100 (verified,
+  editorial, §4.1: "ack(26)") changes nothing here. Reported, not
+  verified: 8141 (§4, Nick Harper, 2024-10-15: the AEAD uses the 64-bit
+  sequence number, not the 128-bit record number), which is what this
+  crate does; 8050 (§8: let receivers enforce an epoch limit of
+  2^16 - 1), not adopted, since the published text forbids receivers to
+  enforce the sender's limit; 8047 (§8: send with new keys only once the
+  KeyUpdate and all preceding messages are acknowledged) is the handshake
+  layer's (M8), and `MAX_WRITE_EPOCHS` relies on it; 8048 (§5.2,
+  message_seq must not wrap) is the handshake layer's; 8051 (§6.1,
+  "initial handshake" wording), 8066 (§5, legacy_session_id), 8067
+  (§5.3), 8107 and 8108 (§7, §7.2, ACKs) do not concern the record
+  layer. RFC 9853 updates RFC 9147 for connection IDs only.
 
 ### 3.8 `dtls13-fragment`
 
@@ -1088,6 +1148,16 @@ output is polled. No clock, no sockets, no threads, no async.
 §4.1, §4.2, §4.3, §4.4, §4.6.3, §6, §9.2 (mandatory extensions), §9.3; RFC
 6347 §4.2; RFC 5246 §7.4; RFC 8422 §5; RFC 7627 §5.2; RFC 6066 §3; RFC 7301
 §3.2; RFC 8449 §4; RFC 10024 §4. Details in §4 and §5 of this document.
+
+Left to this crate by the record layer (TODO for M8, see §3.7 "As
+implemented (M5)"): move to new sending keys only once the KeyUpdate and
+every earlier message are acknowledged (RFC 9147 erratum 8047; the record
+layer keeps only two write epochs); install the peer's next read keys
+when its KeyUpdate arrives and only one at a time (the epoch-3 keys of a
+client once its epoch-2 records are in use); call `refuse_unprotected`
+when the handshake no longer needs epoch 0; end the grace period of old
+read keys with `retire_read`; close the connection on a fatal record
+error, sending its alert if any.
 
 Checks left to this crate by the codec (TODO when the state machines are
 written): `pre_shared_key` must be the last extension of a ClientHello, and
@@ -1731,7 +1801,9 @@ The owner allows thick test coverage. The plan below is deliberately broad.
   fires; reaching the failure limit closes.
 - Epoch and sequence exhaustion: set counters near 2^48 / 2^64 and check the
   refusal.
-- As done in M5: RFC 8448 §3 (every protected TLS 1.3 record sealed and
+- As done in M5 (and after its review: the reviewer's probes are
+  `tests/regressions.rs`, among them 71,990,528 sequence reconstruction
+  cases against a second independent oracle): RFC 8448 §3 (every protected TLS 1.3 record sealed and
   opened through the crate's inner-plaintext code, with the TLS header as
   additional data); the recorded dimpl 0.9.0 handshakes of `dtls13-keys`
   (all six suites) opened record by record through the layers with keys
@@ -1884,7 +1956,7 @@ captures:
 | `codec_client_hello` | A ClientHello body (with extension walking) |
 | `codec_handshake` | Any handshake message body by type byte |
 | `codec_roundtrip` | Decode, re-encode, compare (canonical form) |
-| `record_open` | Datagrams into a `RecordLayer` with fixed keys; anything accepted must be in the table of what the sealer made (M5) |
+| `record_open` | Datagrams into a `RecordLayer` with fixed keys, and (M5 review) sessions of datagrams and key events (installs, retirements, integrity-limit drops, the end of the layer) with the epoch invariants checked after each step; anything accepted must be in the table of what the sealer made (M5) |
 | `record_roundtrip` | Sealed records delivered in any order with duplicates: each opens once, to what was sealed (M5) |
 | `replay_window` | A sequence of u64 operations, checked against the model |
 | `fragment_reassembly` | A sequence of fragments into a `Reassembler` with small limits; checks the memory bound |

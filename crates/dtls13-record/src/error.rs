@@ -39,6 +39,16 @@ pub enum Discard {
     /// The record number was seen before in its epoch, or is left of the
     /// replay window (RFC 9147 §4.5.1, RFC 6347 §4.1.2.6).
     Replay,
+    /// An unprotected (epoch 0) record after
+    /// `refuse_unprotected` was called: once the handshake is over,
+    /// nothing may arrive unauthenticated.
+    Unprotected,
+    /// The datagram reached the configured cap on records, or on records
+    /// that fail deprotection
+    /// ([`RecordConfig::max_records_per_datagram`](crate::RecordConfig::max_records_per_datagram),
+    /// [`RecordConfig::max_failures_per_datagram`](crate::RecordConfig::max_failures_per_datagram)):
+    /// the rest of it is dropped unread.
+    DatagramLimit,
 }
 
 impl fmt::Display for Discard {
@@ -51,6 +61,8 @@ impl fmt::Display for Discard {
             Self::TooLong => write!(f, "record too long"),
             Self::AuthFailed => write!(f, "deprotection failed"),
             Self::Replay => write!(f, "replayed record"),
+            Self::Unprotected => write!(f, "unprotected record after the handshake"),
+            Self::DatagramLimit => write!(f, "per-datagram limit reached"),
         }
     }
 }
@@ -68,12 +80,20 @@ pub enum Misuse {
         /// The epoch of the keys.
         got: u64,
     },
-    /// Read keys for one more epoch would make more than
-    /// [`MAX_READ_EPOCHS`](crate::MAX_READ_EPOCHS) epochs at or after the
-    /// one in use: the peer has not used the previous new epoch yet (RFC
-    /// 9147 §8 forbids a second KeyUpdate before the first is
-    /// acknowledged).
+    /// Read keys for one more epoch while the peer has not used the newest
+    /// one yet (or, before any record deprotected, while any keys are
+    /// installed): at most one epoch may be waiting. RFC 9147 §8:
+    /// "implementations MUST NOT send records with the new keys or send a
+    /// new KeyUpdate until the previous KeyUpdate has been acknowledged".
     TooManyEpochs,
+    /// Keys for epoch 1, the 0-RTT epoch (RFC 9147 §6.1). Early data is not
+    /// supported (docs/DESIGN.md §2), so neither are its keys.
+    EarlyDataEpoch,
+    /// A record_size_limit below 64 given for this endpoint
+    /// (`set_local_record_size_limit`): a configuration mistake, refused.
+    RecordSizeLimitTooSmall(u16),
+    /// A per-datagram record cap of 0.
+    DatagramLimitZero,
     /// The DTLS 1.2 keys were already installed (DTLS 1.2 has one protected
     /// epoch; renegotiation is not supported).
     KeysAlreadyInstalled,
@@ -95,7 +115,10 @@ impl fmt::Display for Misuse {
             Self::EpochOutOfOrder { expected, got } => {
                 write!(f, "keys for epoch {got}, expected epoch {expected}")
             }
-            Self::TooManyEpochs => write!(f, "too many read epochs ahead of the one in use"),
+            Self::TooManyEpochs => write!(f, "a read epoch is already waiting to be used"),
+            Self::EarlyDataEpoch => write!(f, "epoch 1 (early data) is not supported"),
+            Self::RecordSizeLimitTooSmall(v) => write!(f, "record_size_limit {v} below 64"),
+            Self::DatagramLimitZero => write!(f, "per-datagram record cap of 0"),
             Self::KeysAlreadyInstalled => write!(f, "keys already installed"),
             Self::RetireInUse => write!(f, "cannot retire an epoch in use or not held"),
             Self::SequenceBackwards => write!(f, "sequence numbers only move forward"),
@@ -127,6 +150,16 @@ pub enum Disposition {
 /// records are [`Disposition::Discard`], because invalid records are
 /// silently discarded in DTLS (RFC 9147 §4.5.2). No error carries secret
 /// material or says why an AEAD open failed beyond "it failed".
+///
+/// After a [`Disposition::Fatal`] error the layer is spent: every later
+/// call returns the same error (only an alert may still be sealed, to
+/// send the fatal alert).
+///
+/// Two variants carry types of other crates of this project
+/// ([`DecodeErrorKind`] of `dtls13-codec`, [`CryptoError`] of
+/// `dtls13-crypto`). That is intended: the crates are released in
+/// lockstep with one version number (docs/DESIGN.md §8), so the coupling
+/// costs no extra semver breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RecordError {
@@ -194,13 +227,15 @@ pub enum RecordError {
     /// 1.3, RFC 9147 §4.1) or change_cipher_spec, alert and handshake
     /// (DTLS 1.2).
     IllegalContentType(ContentType),
-    /// A record_size_limit below 64 (RFC 8449 §4: "An endpoint MUST treat
-    /// receipt of a smaller value as a fatal error and generate an
-    /// "illegal_parameter" alert").
+    /// The peer's record_size_limit is below 64 (RFC 8449 §4: "An endpoint
+    /// MUST treat receipt of a smaller value as a fatal error and generate
+    /// an "illegal_parameter" alert"). A value for this endpoint below 64
+    /// is [`Misuse::RecordSizeLimitTooSmall`] instead.
     InvalidRecordSizeLimit(u16),
     /// Wrong use of the API.
     Misuse(Misuse),
-    /// The provider failed while sealing.
+    /// The provider failed while sealing. [`CryptoError::SequenceReused`]
+    /// is fatal: the layer's own sequence numbers broke an invariant.
     Crypto(CryptoError),
 }
 
@@ -212,7 +247,8 @@ impl RecordError {
             Self::AuthFailureLimit { .. }
             | Self::MissingContentType { .. }
             | Self::EpochExhausted
-            | Self::InvalidRecordSizeLimit(_) => Disposition::Fatal,
+            | Self::InvalidRecordSizeLimit(_)
+            | Self::Crypto(CryptoError::SequenceReused) => Disposition::Fatal,
             Self::KeyExhausted { .. }
             | Self::SequenceExhausted
             | Self::UnknownWriteEpoch { .. }

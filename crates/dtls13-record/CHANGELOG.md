@@ -48,4 +48,13 @@ the rules in docs/DESIGN.md ("Library hygiene").
   with `open_datagram`, in place.
 - `RecordError` with a `Disposition`: invalid records are discarded
   silently (RFC 9147 §4.5.2) with the reason in `Discard`; fatal errors say
-  their alert; local refusals change nothing.
+  their alert; local refusals change nothing. After a fatal error the
+  layer is spent and returns it from every call (an alert can still be
+  sealed).
+- `Opened::is_protected`, and `refuse_unprotected` to discard epoch-0
+  records once the handshake no longer needs them (RFC 9147 §5.8.1, §6.1,
+  §7; RFC 6347 §4.2.4).
+- Caps on the records opened, and on failed deprotections, per datagram
+  (`RecordConfig::max_records_per_datagram`,
+  `max_failures_per_datagram`).
+- `SeqLen`, `WriteUsage` and `ReadUsage`.

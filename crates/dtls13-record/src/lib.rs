@@ -34,9 +34,19 @@
 //!   received records: [`RecordError::MissingContentType`] (an authentic
 //!   all-zero DTLSInnerPlaintext, unexpected_message, RFC 8446 §5.4) and
 //!   [`RecordError::AuthFailureLimit`] (the integrity limit, RFC 9147
-//!   §4.5.3).
+//!   §4.5.3). After a fatal error the layer is spent: every call returns
+//!   it, and only an alert can still be sealed.
 //! - [`Disposition::Refused`]: a local call was refused (a full buffer, a
 //!   payload too long, keys used up) and nothing the peer sees changed.
+//!
+//! # Unprotected records are not authenticated
+//!
+//! Epoch-0 records (ClientHello, ServerHello, HelloRetryRequest, and
+//! alerts or ACKs before keys exist) are passed through as they came, and
+//! anyone can forge one: check [`Opened::is_protected`] before letting a
+//! record change an established connection, and call
+//! `refuse_unprotected` on the layer once the handshake no longer needs
+//! them ([`RecordLayer13::refuse_unprotected`] says when).
 //!
 //! # Example
 //!
@@ -93,6 +103,8 @@
 //! | Read epochs kept (1.3) | 3 consecutive ([`MAX_READ_EPOCHS`]) | RFC 9147 §4.2.2, §8 |
 //! | Write epochs kept (1.3) | 2 ([`MAX_WRITE_EPOCHS`]) | RFC 9147 §4.2.1 |
 //! | Replay window | 32 to 1024 records, 128 by default | RFC 6347 §4.1.2.6, RFC 9147 §4.5.1 |
+//! | Records per datagram | 32 opened, 4 failing deprotection, by default ([`DEFAULT_MAX_RECORDS_PER_DATAGRAM`], [`DEFAULT_MAX_FAILURES_PER_DATAGRAM`]); the rest is discarded | Bounded work per datagram |
+//! | Epochs | 2 and up (no epoch 1: 0-RTT is not supported); each installed once, in order; one read epoch waiting at most | RFC 9147 §6.1, §8 |
 //!
 //! Connection IDs (RFC 9146, RFC 9147 §9) are not supported yet: a record
 //! with one does not frame and the rest of its datagram is dropped.
@@ -132,16 +144,17 @@ mod seq;
 mod window;
 
 pub use config::{
-    DEFAULT_KEY_UPDATE_AFTER_FAILED, DEFAULT_KEY_UPDATE_AFTER_SEALED, MAX_CIPHERTEXT_LEN_12,
+    DEFAULT_KEY_UPDATE_AFTER_FAILED, DEFAULT_KEY_UPDATE_AFTER_SEALED,
+    DEFAULT_MAX_FAILURES_PER_DATAGRAM, DEFAULT_MAX_RECORDS_PER_DATAGRAM, MAX_CIPHERTEXT_LEN_12,
     MAX_CIPHERTEXT_LEN_13, MAX_INNER_PLAINTEXT_LEN, MAX_PLAINTEXT_LEN, MAX_READ_EPOCHS,
-    MAX_SEND_EPOCH, MAX_SEQ_48, MAX_WRITE_EPOCHS, MIN_RECORD_SIZE_LIMIT, RecordConfig, SealOptions,
-    Sealed, Usage,
+    MAX_SEND_EPOCH, MAX_SEQ_48, MAX_WRITE_EPOCHS, MIN_RECORD_SIZE_LIMIT, ReadUsage, RecordConfig,
+    SealOptions, Sealed, WriteUsage,
 };
 pub use dtls12::{OpenDatagram12, RecordLayer12};
 pub use dtls13::{OpenDatagram13, RecordLayer13};
 pub use error::{Discard, Disposition, Misuse, RecordError};
 pub use open::{DatagramCursor, Opened};
-pub use seq::{reconstruct_epoch, reconstruct_seq};
+pub use seq::{SeqLen, reconstruct_epoch, reconstruct_seq};
 pub use window::{
     DEFAULT_REPLAY_WINDOW, MAX_REPLAY_WINDOW, MIN_REPLAY_WINDOW, ReplayCheck, ReplayWindow,
 };

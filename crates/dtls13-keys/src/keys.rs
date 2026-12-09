@@ -59,8 +59,15 @@ pub struct WriteKeys {
     pub aead: Box<dyn AeadKey>,
     /// The record number mask key from `sn_key` (RFC 9147 §4.2.3).
     pub sn_mask: Box<dyn SnMaskKey>,
-    /// The epoch these keys protect.
-    pub epoch: u64,
+    pub(crate) epoch: u64,
+}
+
+impl WriteKeys {
+    /// The epoch these keys protect. Read-only: the epoch comes from the
+    /// traffic secret, so the record layer cannot be told another one.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
 }
 
 /// The keys this endpoint opens one DTLS 1.3 epoch of the peer's records
@@ -72,6 +79,13 @@ pub struct ReadKeys {
     pub aead: OpenKey,
     /// The record number mask key from `sn_key` (RFC 9147 §4.2.3).
     pub sn_mask: Box<dyn SnMaskKey>,
-    /// The epoch these keys protect.
-    pub epoch: u64,
+    pub(crate) epoch: u64,
+}
+
+impl ReadKeys {
+    /// The epoch these keys protect (read-only, as for
+    /// [`WriteKeys::epoch`]).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
 }
