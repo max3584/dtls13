@@ -69,6 +69,7 @@ use crate::provider::CryptoProvider;
 use crate::secret::{HashOutput, MAX_HASH_LEN, Secret, SharedSecret, Tag};
 use crate::sign::{
     PrivateKeyDer, SUPPORTED_SCHEMES, SignatureVerifier, SigningKey, check_signature_public_key,
+    ecdsa_scheme_of_key,
 };
 use crate::suite::{Tls12Suite, Tls13Suite};
 
@@ -752,6 +753,40 @@ impl SignatureVerifier for AwsVerifier {
         // Uncompressed ECDSA points only; no small-order or non-canonical
         // Ed25519 keys (AWS-LC accepts both).
         check_signature_public_key(scheme, public_key)?;
+        signature::UnparsedPublicKey::new(alg, public_key)
+            .verify(message, signature)
+            .map_err(|_| CryptoError::BadSignature)
+    }
+
+    fn verify_dtls12(
+        &self,
+        scheme: SignatureScheme,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), CryptoError> {
+        // DTLS 1.2: the ECDSA code point names the hash; the key names the
+        // curve (RFC 8446 §4.2.3, RFC 5246 §7.4.1.4.1).
+        let alg: &'static dyn signature::VerificationAlgorithm =
+            match (scheme, ecdsa_scheme_of_key(public_key)) {
+                (
+                    SignatureScheme::ECDSA_SECP256R1_SHA256,
+                    Some(SignatureScheme::ECDSA_SECP256R1_SHA256),
+                ) => &signature::ECDSA_P256_SHA256_ASN1,
+                (SignatureScheme::ECDSA_SECP256R1_SHA256, Some(_)) => {
+                    &signature::ECDSA_P384_SHA256_ASN1
+                }
+                (
+                    SignatureScheme::ECDSA_SECP384R1_SHA384,
+                    Some(SignatureScheme::ECDSA_SECP256R1_SHA256),
+                ) => &signature::ECDSA_P256_SHA384_ASN1,
+                (SignatureScheme::ECDSA_SECP384R1_SHA384, Some(_)) => {
+                    &signature::ECDSA_P384_SHA384_ASN1
+                }
+                _ => return self.verify(scheme, public_key, message, signature),
+            };
+        let curve = ecdsa_scheme_of_key(public_key).ok_or(CryptoError::BadSignature)?;
+        check_signature_public_key(curve, public_key)?;
         signature::UnparsedPublicKey::new(alg, public_key)
             .verify(message, signature)
             .map_err(|_| CryptoError::BadSignature)

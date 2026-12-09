@@ -275,6 +275,20 @@ fn chain_signatures_and_signature_algorithms_cert() {
     assert_eq!(k.suitability(&h), Some(full));
 }
 
+/// A P-256 leaf signed by a P-384 issuer with SHA-256 has no TLS 1.3 scheme
+/// (ecdsa_secp256r1_sha256 names P-256), but in DTLS 1.2 the value is
+/// {sha256, ecdsa} and covers it (RFC 8446 §4.2.3: "the old semantics did
+/// not constrain the signing curve").
+#[test]
+fn issuer_curve_matters_only_in_dtls13() {
+    let k = certified("server-p256-p384sha256", &["inter-p384"]);
+    let both = [P256, P384];
+    let s13 = k.suitability(&ClientHelloInfo::new(V13, &both)).unwrap();
+    assert!(!s13.chain_advertised);
+    let s12 = k.suitability(&ClientHelloInfo::new(V12, &both)).unwrap();
+    assert!(s12.chain_advertised);
+}
+
 /// RFC 8446 §4.4.2.2: the fallback chain "SHOULD NOT use the deprecated
 /// SHA-1 hash algorithm in general, but MAY do so if the client's
 /// advertisement permits it, and MUST NOT do so otherwise."
@@ -299,6 +313,9 @@ fn sha1_chain_only_when_advertised() {
     // and in signature_algorithms_cert
     let h = ClientHelloInfo::new(V13, &[P256]).with_signature_schemes_cert(&[ECDSA_SHA1]);
     assert!(k.suitability(&h).is_some());
+    // the RSA SHA-1 scheme does not permit an ECDSA SHA-1 signature
+    let h = ClientHelloInfo::new(V13, &[P256, dtls13_cert::RSA_PKCS1_SHA1]);
+    assert_eq!(k.suitability(&h), None);
 }
 
 /// RFC 8446 §4.2.4: certificate_authorities "SHOULD be used by the

@@ -44,8 +44,10 @@ impl fmt::Debug for DistinguishedNameBuf {
     }
 }
 
-/// Proof that [`ClientCertVerifier::verify_client_cert`] accepted a
-/// chain. Only a verifier can make one.
+/// What [`ClientCertVerifier::verify_client_cert`] returns when it accepts
+/// a chain. It is a marker, not a proof: any code can make one with
+/// [`ClientCertVerified::assertion`], so it says only what the verifier
+/// that returned it claims.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ClientCertVerified;
@@ -70,7 +72,11 @@ impl ClientCertVerified {
 /// with [`verify_signature`](Self::verify_signature). An empty Certificate
 /// from the client ends the handshake with certificate_required when
 /// [`client_auth_mandatory`](Self::client_auth_mandatory) is true (RFC 8446
-/// §4.4.2.4); [`CertError::CertificateRequired`] carries that alert.
+/// §4.4.2.4); [`CertError::CertificateRequired`] carries that alert. When
+/// client authentication is not mandatory, a chain that
+/// `verify_client_cert` refuses may leave the client unauthenticated
+/// instead of ending the handshake (RFC 8446 §4.4.2.4); an error of
+/// `verify_signature` always ends it (RFC 8446 §4.4.3).
 pub trait ClientCertVerifier: Send + Sync + fmt::Debug {
     /// Whether to send a CertificateRequest at all.
     fn offer_client_auth(&self) -> bool {

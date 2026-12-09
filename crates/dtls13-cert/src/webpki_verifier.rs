@@ -174,8 +174,12 @@ impl fmt::Debug for WebPkiClientVerifierBuilder {
 }
 
 impl WebPkiClientVerifierBuilder {
-    /// Lets clients without a certificate in (as unauthenticated clients).
-    /// A certificate that is sent is still verified.
+    /// Lets clients without a certificate in (as unauthenticated clients):
+    /// [`client_auth_mandatory`](ClientCertVerifier::client_auth_mandatory)
+    /// becomes false. A certificate that is sent is still verified; whether
+    /// the handshake goes on unauthenticated when the chain is refused is
+    /// the handshake layer's choice (RFC 8446 §4.4.2.4). A CertificateVerify
+    /// that fails always ends the handshake (RFC 8446 §4.4.3).
     pub fn allow_unauthenticated(mut self) -> Self {
         self.mandatory = false;
         self
@@ -370,6 +374,13 @@ impl ClientCertVerifier for WebPkiClientVerifier {
         if !self.schemes.contains(&scheme) {
             return Err(CertError::UnsupportedCertificate);
         }
+        // rustls-webpki checks the end entity's extended key usage but not
+        // its key usage: a key that may not sign cannot make a
+        // CertificateVerify (RFC 5280 §4.2.1.3: digitalSignature "when the
+        // subject public key is used for verifying digital signatures")
+        if !info.allows_digital_signature() {
+            return Err(CertError::InvalidPurpose);
+        }
         let ee = EndEntityCert::try_from(end_entity).map_err(map_webpki_error)?;
         let mut algs: Vec<&dyn SignatureVerificationAlgorithm> = Vec::with_capacity(
             self.algorithms
@@ -386,12 +397,17 @@ impl ClientCertVerifier for WebPkiClientVerifier {
         let revocation = if crl_refs.is_empty() {
             None
         } else {
-            RevocationOptionsBuilder::new(&crl_refs).ok().map(|b| {
-                b.with_depth(self.revocation_depth)
+            // fails closed: the builder refuses only an empty list, which
+            // is excluded above
+            let builder = RevocationOptionsBuilder::new(&crl_refs)
+                .map_err(|_| CertError::UnknownRevocationStatus)?;
+            Some(
+                builder
+                    .with_depth(self.revocation_depth)
                     .with_status_policy(self.unknown_status)
                     .with_expiration_policy(self.expiration)
-                    .build()
-            })
+                    .build(),
+            )
         };
         ee.verify_for_usage(
             &algs,

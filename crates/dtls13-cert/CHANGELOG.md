@@ -26,14 +26,16 @@ the rules in docs/DESIGN.md ("Library hygiene").
   string of the server or the client, 0x00, the transcript hash; RFC 8446
   §4.4.3), `dtls12_server_key_exchange_content` (RFC 8422 §5.4),
   `CertifiedKey::sign` and `sign_certificate_verify`, `verify_signature`
-  (scheme offered, usable in the version and fitting the certificate's key;
-  then the signature), `usable_for_handshake` (no SHA-1, MD5, SHA-224 or
+  (scheme offered, usable in the version and fitting the certificate's key,
+  key usage allowing digitalSignature; then the signature; in DTLS 1.2 the
+  ECDSA values name only the hash and fit any P-256 or P-384 key), `usable_for_handshake` (no SHA-1, MD5, SHA-224 or
   DSA; no RSASSA-PKCS1-v1_5 in DTLS 1.3) and `select_scheme`.
 - `ClientCertVerifier` (whether to request a client certificate, whether it
   is mandatory, CA hints, chain and CertificateVerify verification) and,
   behind the default feature `webpki`, `WebPkiClientVerifier` on
   rustls-webpki 0.103: path building to the trust anchors, validity at a
-  time the caller passes in, id-kp-clientAuth, name and basic constraints,
+  time the caller passes in, id-kp-clientAuth, digitalSignature in the
+  client's key usage, name and basic constraints,
   optional CRLs (depth, unknown status and expiry policies), chain
   signatures checked by the crypto provider (ECDSA P-256 / SHA-256, ECDSA
   P-384 / SHA-384, Ed25519) plus optional extra algorithms for CAs.

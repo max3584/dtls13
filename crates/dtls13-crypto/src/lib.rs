@@ -130,7 +130,7 @@ pub use provider::CryptoProvider;
 pub use secret::{HashOutput, MAX_HASH_LEN, MAX_SHARED_SECRET_LEN, Secret, SharedSecret, Tag};
 pub use sign::{
     PrivateKeyDer, SUPPORTED_SCHEMES, SignatureVerifier, SigningKey, check_ed25519_public_key,
-    check_signature_public_key,
+    check_signature_public_key, ecdsa_scheme_of_key,
 };
 pub use suite::{Tls12Suite, Tls13Suite, tls12_suite_params, tls13_suite_params};
 

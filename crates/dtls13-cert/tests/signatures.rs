@@ -274,9 +274,15 @@ fn scheme_must_be_offered_and_fit_the_key() {
         verify_signature(v, V13, ALL, &c, ED, &content, &sig),
         Err(CertError::UnsupportedSignatureScheme)
     );
-    // the same in DTLS 1.2, where the providers cannot verify P-384 with SHA-256
+    // in DTLS 1.2 ecdsa_secp256r1_sha256 is {sha256, ecdsa} and fits a
+    // P-384 key, but this signature was made with SHA-384
     assert_eq!(
         verify_signature(v, V12, ALL, &c, P256, &content, &sig),
+        Err(CertError::BadSignature)
+    );
+    // Ed25519 still does not fit an ECDSA key in DTLS 1.2
+    assert_eq!(
+        verify_signature(v, V12, ALL, &c, ED, &content, &sig),
         Err(CertError::UnsupportedSignatureScheme)
     );
     // RSA and SHA-1 schemes are never accepted, even when "offered"
@@ -466,4 +472,78 @@ fn dimpl_dtls12_server_key_exchange() {
         dtls13_cert::CertInfo::parse(&ee).unwrap().key_type(),
         dtls13_cert::KeyType::EcdsaP256
     );
+}
+
+/// RFC 8446 §4.2.3: "ECDSA signature schemes align with TLS 1.2's ECDSA
+/// hash/signature pairs. However, the old semantics did not constrain the
+/// signing curve. If TLS 1.2 is negotiated, implementations MUST be
+/// prepared to accept a signature that uses any curve that they advertised
+/// in the "supported_groups" extension." OpenSSL signed with a P-384 key
+/// and SHA-256, and with a P-256 key and SHA-384 (tests/fixtures/generate.sh).
+#[test]
+fn dtls12_ecdsa_does_not_bind_the_curve() {
+    let p = provider();
+    let v = p.signature_verifier();
+    let msgs = fixture("dtls12-messages.bin");
+    let p384_sha256 = fixture("dtls12-p384-sha256.sig");
+    let p256_sha384 = fixture("dtls12-p256-sha384.sig");
+    let c384 = cert("client-p384");
+    let c256 = cert("client-p256");
+    verify_signature(v, V12, ALL, &c384, P256, &msgs, &p384_sha256).unwrap();
+    verify_signature(v, V12, ALL, &c256, P384, &msgs, &p256_sha384).unwrap();
+    // the hash is the scheme's
+    assert_eq!(
+        verify_signature(v, V12, ALL, &c384, P384, &msgs, &p384_sha256),
+        Err(CertError::BadSignature)
+    );
+    // only when offered
+    assert_eq!(
+        verify_signature(v, V12, &[P384, ED], &c384, P256, &msgs, &p384_sha256),
+        Err(CertError::UnsupportedSignatureScheme)
+    );
+    // DTLS 1.3 keeps the curve bound
+    assert_eq!(
+        verify_signature(v, V13, ALL, &c384, P256, &msgs, &p384_sha256),
+        Err(CertError::UnsupportedSignatureScheme)
+    );
+    assert_eq!(
+        verify_signature(v, V13, ALL, &c256, P384, &msgs, &p256_sha384),
+        Err(CertError::UnsupportedSignatureScheme)
+    );
+    // through the verifier as well
+    #[cfg(feature = "webpki")]
+    {
+        use dtls13_cert::{ClientCertVerifier, WebPkiClientVerifier};
+        let w = WebPkiClientVerifier::builder(vec![cert("root-p256")], p.clone())
+            .build()
+            .unwrap();
+        w.verify_signature(V12, &msgs, &c384, P256, &p384_sha256)
+            .unwrap();
+        w.verify_signature(V12, &msgs, &c256, P384, &p256_sha384)
+            .unwrap();
+        assert_eq!(
+            w.verify_signature(V13, &msgs, &c384, P256, &p384_sha256),
+            Err(CertError::UnsupportedSignatureScheme)
+        );
+    }
+}
+
+/// A key whose key usage does not allow digitalSignature cannot make a
+/// CertificateVerify (RFC 5280 §4.2.1.3).
+#[test]
+fn key_usage_must_allow_signing() {
+    let p = provider();
+    let v = p.signature_verifier();
+    for name in ["client-keyagreement", "client-certsign"] {
+        let k = signing_key(name);
+        let content = tls13_signed_content(Side::Client, &[4; 32]);
+        let sig = k.sign(&content).unwrap();
+        for version in [V13, V12] {
+            assert_eq!(
+                verify_signature(v, version, ALL, &cert(name), P256, &content, &sig),
+                Err(CertError::InvalidPurpose),
+                "{name}"
+            );
+        }
+    }
 }

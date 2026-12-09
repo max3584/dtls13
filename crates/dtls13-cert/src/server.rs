@@ -14,7 +14,7 @@ use rustls_pki_types::CertificateDer;
 
 use crate::error::{CertError, ConfigError};
 use crate::signature::{Side, tls13_signed_content, usable_for_handshake};
-use crate::x509::{CertInfo, CertSignatureAlgorithm, ECDSA_SHA1, KeyType, RSA_PKCS1_SHA1};
+use crate::x509::{CertInfo, CertSignatureAlgorithm, KeyType};
 
 /// What the server knows from a ClientHello when it chooses a certificate
 /// (RFC 8446 §4.4.2.2).
@@ -130,9 +130,11 @@ pub struct CertifiedKey {
     chain: Vec<CertificateDer<'static>>,
     key: Arc<dyn SigningKey>,
     key_type: KeyType,
-    /// The signature of every certificate that is validated (all but a
-    /// self-issued last one), with the issuer's key type when the chain
-    /// holds the issuer.
+    /// The signature of every certificate that is validated, with the
+    /// issuer's key type when the chain holds the issuer. A self-issued last
+    /// certificate is taken for a trust anchor and left out without checking
+    /// that it is self-signed (a self-issued key-rollover certificate at the
+    /// end of a chain would be left out too); this only affects ranking.
     signatures: Vec<(CertSignatureAlgorithm, Option<KeyType>)>,
     /// The issuer and subject names of every certificate.
     names: Vec<Vec<u8>>,
@@ -290,7 +292,11 @@ impl CertifiedKey {
     ///   authentication algorithm from the client's "signature_algorithms"
     ///   extension"; RFC 8446 §4.4.3: the CertificateVerify scheme "MUST be
     ///   one offered in the client's "signature_algorithms" extension"),
-    ///   or the scheme may not sign handshake messages in the version;
+    ///   or the scheme may not sign handshake messages in the version. This
+    ///   holds in DTLS 1.2 too, although its ECDSA values name only the hash:
+    ///   the key signs with its own scheme ([`SigningKey`] has one), so a
+    ///   P-384 key needs ecdsa_secp384r1_sha384 offered (aws-lc-rs signs
+    ///   P-384 only with SHA-384 and P-256 only with SHA-256);
     /// - for DTLS 1.2, the key is ECDSA and its curve is not in the
     ///   client's supported_groups (RFC 8422 §5.3: "If the client has used
     ///   a Supported Elliptic Curves Extension, the public key in the
@@ -314,15 +320,18 @@ impl CertifiedKey {
             return None;
         }
         let cert_schemes = hello.cert_schemes();
+        // In DTLS 1.2 the ECDSA values name only the hash (RFC 8446 §4.2.3:
+        // "the old semantics did not constrain the signing curve"), so the
+        // issuer's curve does not matter there.
+        let dtls12 = hello.version == DtlsVersion::Dtls12;
         let chain_advertised = self.signatures.iter().all(|(alg, issuer)| {
-            alg.scheme(*issuer)
+            alg.scheme(if dtls12 { None } else { *issuer })
                 .is_some_and(|s| cert_schemes.contains(&s))
         });
         if !chain_advertised {
+            // each SHA-1 signature needs its own legacy scheme advertised
             let sha1_unadvertised = self.signatures.iter().any(|(alg, _)| {
-                alg.is_sha1()
-                    && !(cert_schemes.contains(&ECDSA_SHA1)
-                        || cert_schemes.contains(&RSA_PKCS1_SHA1))
+                alg.is_sha1() && !alg.scheme(None).is_some_and(|s| cert_schemes.contains(&s))
             });
             if sha1_unadvertised {
                 return None;
@@ -456,6 +465,9 @@ impl SniCertResolver {
     ///
     /// With the `webpki` feature, every end-entity certificate must be
     /// valid for `name` (its subjectAltName covers it, wildcards included).
+    /// Without it the names are not checked against the certificates at
+    /// all: any certificate is accepted for any name, and keeping them
+    /// consistent is the caller's job.
     ///
     /// # Errors
     ///

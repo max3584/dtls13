@@ -5,7 +5,7 @@ use dtls13_codec::{DtlsVersion, SignatureScheme};
 use dtls13_crypto::{CryptoError, SUPPORTED_SCHEMES, SignatureVerifier};
 
 use crate::error::CertError;
-use crate::x509::CertInfo;
+use crate::x509::{CertInfo, KeyType};
 
 /// Which endpoint signs a CertificateVerify. The two use different
 /// context strings (RFC 8446 §4.4.3).
@@ -149,19 +149,30 @@ pub fn select_scheme(
 ///    ([`usable_for_handshake`]). RFC 8446 §4.4.3: "the signature algorithm
 ///    used in the signature MUST be one of those present in the
 ///    supported_signature_algorithms field"; RFC 5246 §7.4.8 likewise.
-/// 2. The scheme fits the certificate's key: "the signature algorithm MUST
-///    be compatible with the key in the sender's end-entity certificate".
-///    The ECDSA schemes name the curve, as in TLS 1.3. (DTLS 1.2 did not
-///    bind the curve to the hash, RFC 8446 §4.2.3; the providers here verify
-///    only the TLS 1.3 pairs, so a DTLS 1.2 peer with a P-384 key that signs
-///    with SHA-256 is refused. docs/DESIGN.md §3.11, "As implemented".)
-/// 3. The signature verifies.
+/// 2. The certificate's key may sign: no key usage extension, or one with
+///    digitalSignature (RFC 5280 §4.2.1.3; RFC 8446 §4.4.2.2 for the server's
+///    certificate, the same rule applied to the client's).
+/// 3. The scheme fits the certificate's key: "the signature algorithm MUST
+///    be compatible with the key in the sender's end-entity certificate"
+///    (RFC 8446 §4.4.3). In DTLS 1.3 the ECDSA schemes name the curve. In
+///    DTLS 1.2 they name only the hash (RFC 8446 §4.2.3: "the old semantics
+///    did not constrain the signing curve"), so `ecdsa_secp256r1_sha256` and
+///    `ecdsa_secp384r1_sha384` fit any P-256 or P-384 key and are checked
+///    with [`SignatureVerifier::verify_dtls12`].
+/// 4. The signature verifies.
+///
+/// Every error here ends the handshake: RFC 8446 §4.4.3, "If the
+/// verification fails, the receiver MUST terminate the handshake with a
+/// "decrypt_error" alert". (The leeway of §4.4.2.4 to go on with an
+/// unauthenticated client covers only an empty Certificate or an
+/// unacceptable chain, never a CertificateVerify that fails.)
 ///
 /// # Errors
 ///
 /// [`CertError::UnsupportedSignatureScheme`] (illegal_parameter) for 1 and
-/// 2; [`CertError::BadEncoding`] if `end_entity` cannot be read;
-/// [`CertError::BadSignature`] (decrypt_error) for 3.
+/// 3; [`CertError::BadEncoding`] if `end_entity` cannot be read;
+/// [`CertError::InvalidPurpose`] for 2; [`CertError::BadSignature`]
+/// (decrypt_error) for 4.
 pub fn verify_signature(
     verifier: &dyn SignatureVerifier,
     version: DtlsVersion,
@@ -175,15 +186,31 @@ pub fn verify_signature(
         return Err(CertError::UnsupportedSignatureScheme);
     }
     let info = CertInfo::parse(end_entity)?;
-    if info.key_type().signature_scheme() != Some(scheme) || !SUPPORTED_SCHEMES.contains(&scheme) {
+    if !info.allows_digital_signature() {
+        return Err(CertError::InvalidPurpose);
+    }
+    let dtls12_ecdsa = version == DtlsVersion::Dtls12
+        && matches!(
+            scheme,
+            SignatureScheme::ECDSA_SECP256R1_SHA256 | SignatureScheme::ECDSA_SECP384R1_SHA384
+        );
+    let fits = if dtls12_ecdsa {
+        matches!(info.key_type(), KeyType::EcdsaP256 | KeyType::EcdsaP384)
+    } else {
+        info.key_type().signature_scheme() == Some(scheme)
+    };
+    if !fits || !SUPPORTED_SCHEMES.contains(&scheme) {
         return Err(CertError::UnsupportedSignatureScheme);
     }
-    verifier
-        .verify(scheme, info.public_key(), message, signature)
-        .map_err(|e| match e {
-            CryptoError::UnsupportedAlgorithm => CertError::UnsupportedSignatureScheme,
-            _ => CertError::BadSignature,
-        })
+    let result = if version == DtlsVersion::Dtls12 {
+        verifier.verify_dtls12(scheme, info.public_key(), message, signature)
+    } else {
+        verifier.verify(scheme, info.public_key(), message, signature)
+    };
+    result.map_err(|e| match e {
+        CryptoError::UnsupportedAlgorithm => CertError::UnsupportedSignatureScheme,
+        _ => CertError::BadSignature,
+    })
 }
 
 #[cfg(test)]

@@ -4,7 +4,8 @@
 # tool's default key type. Validity is 2026-01-01 to 2126-01-01, so the
 # fixtures do not expire: the tests pass their own "now" to the verifier.
 #
-# Run from this directory: sh generate.sh
+# Needs OpenSSL 3.4 or later (`req` and `x509` with -not_before/-not_after;
+# made with 3.5.7). Run from this directory: sh generate.sh
 # Keys are random, so a new run changes every file; the tests read the files
 # and depend on no particular bytes, except the signature cross-checks,
 # which are regenerated with them.
@@ -14,7 +15,7 @@ cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-rm -f ./*.der ./*.sig ./*.content
+rm -f ./*.der ./*.sig ./*.content ./*.bin
 
 NB=20260101000000Z
 NA=21260101000000Z
@@ -67,6 +68,18 @@ subjectAltName = DNS:client.test
 [client_noeku]
 basicConstraints = critical, CA:false
 keyUsage = critical, digitalSignature
+subjectAltName = DNS:client.test
+
+[client_keyagreement]
+basicConstraints = critical, CA:false
+keyUsage = critical, keyAgreement
+extendedKeyUsage = clientAuth
+subjectAltName = DNS:client.test
+
+[client_certsign]
+basicConstraints = critical, CA:false
+keyUsage = critical, keyCertSign
+extendedKeyUsage = clientAuth
 subjectAltName = DNS:client.test
 
 [client_nc_ok]
@@ -130,6 +143,7 @@ leaf server-ed25519 ed25519 root-ed25519 none server "server Ed25519" 0x2003
 leaf server-p256-sha1 p256 root-p256 sha1 server "server P-256 SHA-1" 0x2004
 leaf server-p256-rsaca p256 root-rsa sha256 server "server P-256 by RSA" 0x2005
 leaf server-nods p256 root-p256 sha256 server_nods "server keyAgreement" 0x2006
+leaf server-p256-p384sha256 p256 inter-p384 sha256 server "server P-256 by P-384 with SHA-256" 0x2007
 openssl ec -in "$work/server-p256.pem" -outform DER -out server-p256.sec1.der
 
 leaf client-p256 p256 root-p256 sha256 client "client P-256" 0x3001
@@ -143,6 +157,8 @@ leaf client-nc-bad p256 inter-nc sha256 client_nc_bad "client outside" 0x3008
 leaf client-untrusted p256 root-untrusted sha256 client "client untrusted" 0x3009
 leaf client-rsa rsa2048 root-p256 sha256 client "client RSA" 0x300a
 leaf client-by-rsa p256 root-rsa sha256 client "client by RSA root" 0x300b
+leaf client-keyagreement p256 root-p256 sha256 client_keyagreement "client keyAgreement" 0x300c
+leaf client-certsign p256 root-p256 sha256 client_certsign "client keyCertSign" 0x300d
 
 # CRLs of root-p256: one revoking client-revoked, valid until 2126; one
 # revoking nothing whose nextUpdate is 2026-06-01.
@@ -187,6 +203,14 @@ openssl pkeyutl -sign -rawin -inkey "$work/server-ed25519.pem" -in "$work/server
 openssl dgst -sha256 -sign "$work/client-p256.pem" -out cv-p256-client.sig "$work/client32.bin"
 openssl dgst -sha384 -sign "$work/client-p384.pem" -out cv-p384-client.sig "$work/client48.bin"
 openssl pkeyutl -sign -rawin -inkey "$work/client-ed25519.pem" -in "$work/client32.bin" -out cv-ed25519-client.sig
+
+# DTLS 1.2 signatures whose hash is not the TLS 1.3 one of the key's curve
+# (RFC 8446 §4.2.3: in TLS 1.2 the ECDSA code points do not bind the
+# curve): a P-384 key with SHA-256 and a P-256 key with SHA-384, over
+# stand-in handshake messages.
+printf 'DTLS 1.2 handshake_messages for a CertificateVerify' >dtls12-messages.bin
+openssl dgst -sha256 -sign "$work/client-p384.pem" -out dtls12-p384-sha256.sig dtls12-messages.bin
+openssl dgst -sha384 -sign "$work/client-p256.pem" -out dtls12-p256-sha384.sig dtls12-messages.bin
 
 # private keys of the roots and intermediates are not kept
 rm -f root-*.key.der inter-*.key.der

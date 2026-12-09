@@ -4,8 +4,13 @@
 //! Validation (signatures, validity, path building, name constraints) is
 //! rustls-webpki's job. This reader only answers: which key does the
 //! certificate hold, which algorithm signed it, who issued it, and does its
-//! key usage allow signing. It is strict DER: definite, minimal lengths,
-//! single-byte tags, nothing left over.
+//! key usage allow signing. It is strict about the DER framing (definite,
+//! minimal lengths, single-byte tags, nothing left over, zero unused bits in
+//! the key usage) but not about every value: the serial number INTEGER is
+//! only required to be non-empty (not minimal, not positive), the validity
+//! is not read, a key usage with trailing zero bits (which DER removes,
+//! X.690 §11.2.2) is read, and extensions other than key usage are only
+//! framed. rustls-webpki checks those when it verifies a chain.
 
 use dtls13_codec::{NamedGroup, SignatureScheme};
 
@@ -414,6 +419,12 @@ fn key_usage(ext_value: &[u8]) -> Option<u16> {
     if unused > 7 || (bytes.is_empty() && unused != 0) {
         return None;
     }
+    // DER: the unused bits are zero (X.690 §11.2.1)
+    if let Some(&last) = bytes.last()
+        && last & ((1u8 << unused).wrapping_sub(1)) != 0
+    {
+        return None;
+    }
     let hi = bytes.first().copied().unwrap_or(0);
     let lo = bytes.get(1).copied().unwrap_or(0);
     Some(u16::from_be_bytes([hi, lo]))
@@ -565,6 +576,10 @@ mod tests {
         // decipherOnly (bit 8) needs a second byte: 03 03 07 80 80
         assert_eq!(key_usage(&[0x03, 0x03, 0x07, 0x80, 0x80]), Some(0x8080));
         assert_eq!(key_usage(&[0x03, 0x02, 0x08, 0x80]), None);
+        // unused bits that are set (X.690 §11.2.1)
+        assert_eq!(key_usage(&[0x03, 0x02, 0x07, 0x81]), None);
+        assert_eq!(key_usage(&[0x03, 0x02, 0x01, 0x07]), None);
+        assert_eq!(key_usage(&[0x03, 0x02, 0x00, 0x81]), Some(0x8100));
         assert_eq!(key_usage(&[0x03, 0x01, 0x01]), None);
         assert_eq!(key_usage(&[0x03, 0x00]), None);
     }

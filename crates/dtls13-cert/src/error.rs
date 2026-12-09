@@ -11,11 +11,21 @@ use dtls13_crypto::CryptoError;
 #[non_exhaustive]
 pub enum Disposition {
     /// The peer's certificate or signature is not acceptable: end the
-    /// handshake with [`CertError::alert`] (RFC 8446 §6.2), or, for a
-    /// client certificate the server does not require, go on with the
-    /// client unauthenticated (RFC 8446 §4.4.2.4: "the server MAY at its
-    /// discretion either continue the handshake (considering the client
-    /// unauthenticated) or abort the handshake").
+    /// handshake with [`CertError::alert`] (RFC 8446 §6.2).
+    ///
+    /// One exception, for the server only: when
+    /// [`ClientCertVerifier::verify_client_cert`](crate::ClientCertVerifier::verify_client_cert)
+    /// refuses a client's chain and client authentication is not mandatory,
+    /// the server may instead go on with the client unauthenticated (RFC 8446
+    /// §4.4.2.4: "if some aspect of the certificate chain was unacceptable
+    /// ... the server MAY at its discretion either continue the handshake
+    /// (considering the client unauthenticated) or abort the handshake").
+    /// An error of a signature check
+    /// ([`verify_signature`](crate::verify_signature),
+    /// [`ClientCertVerifier::verify_signature`](crate::ClientCertVerifier::verify_signature))
+    /// always ends the handshake: RFC 8446 §4.4.3, "If the verification
+    /// fails, the receiver MUST terminate the handshake with a
+    /// "decrypt_error" alert".
     Fatal,
     /// A local call was refused: a configuration mistake (a key that does
     /// not match its certificate, no trust anchors) or a local failure.
@@ -162,7 +172,8 @@ pub enum CertError {
     /// unsupported_certificate: "A certificate was of an unsupported type".
     UnsupportedCertificate,
     /// The certificate's extended key usage does not allow the purpose
-    /// (id-kp-clientAuth for a client). unsupported_certificate.
+    /// (id-kp-clientAuth for a client), or its key usage does not allow
+    /// digitalSignature (RFC 5280 §4.2.1.3). unsupported_certificate.
     InvalidPurpose,
     /// The certificate's names are outside the name constraints of an
     /// issuer (RFC 5280 §4.2.1.10). bad_certificate.

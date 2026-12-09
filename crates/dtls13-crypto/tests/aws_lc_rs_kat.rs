@@ -312,3 +312,89 @@ fn probe_aws_lc_rs_accepts_what_this_crate_refuses() {
         Err(dtls13_crypto::CryptoError::BadSignature)
     );
 }
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+        .collect()
+}
+
+/// DTLS 1.2 ECDSA code points name the hash, not the curve (RFC 8446
+/// §4.2.3: "If TLS 1.2 is negotiated, implementations MUST be prepared to
+/// accept a signature that uses any curve that they advertised"). OpenSSL
+/// 3.5.7 signed "DTLS 1.2 handshake_messages" with a P-384 key and SHA-256
+/// (`dgst -sha256`) and with a P-256 key and SHA-384 (`dgst -sha384`).
+/// `verify_dtls12` accepts both; `verify` (TLS 1.3 semantics) refuses both.
+#[test]
+fn dtls12_ecdsa_hash_is_not_bound_to_the_curve() {
+    use dtls13_codec::SignatureScheme as S;
+    let m = b"DTLS 1.2 handshake_messages";
+    let p256 = unhex(
+        "04a9d9a0626b89d0973be8a8d9c50cf1f4009b7a1feb0c168c84cf0af5f877ee1a93d558d407a01641d06aefe3adf7dfc31e86038d3ee52b8afd8b1503b9c2f014",
+    );
+    let p384 = unhex(
+        "04bb13a34da7bc2641394bcea4d41515d9f81b3209ed6964e13e7fd77bd42a3a1a33ae29e358f4600b38e40b5cd5ff42459521f2766c8796d58f97082ff621b4d78709f4c1dc3392e2bc3167bc5137d375b4fcc29fdf466392354af11232554e21",
+    );
+    let p384_sha256 = unhex(
+        "3064023035cdca7c96fd93de2e6b7c2be1bf71730e5cb6d654f67c18b91a7ad825a66f2ecd931fbfc54418c24969999d706a7d53023004a51013494ff73042a86d69ad3f9a581b5724f2b78f640121e8aad50e33fd982e7226c20c151731f637f23a3b6e2f8c",
+    );
+    let p256_sha384 = unhex(
+        "3046022100e4cdde647c9ff4dc1ece6280acc3f60f6231caafe931bf18336903fef56bfff7022100b34ffc7c6777b5f33a04096653782de310574e15a3c9c09d9760d3e438514b2d",
+    );
+    let v = dtls13_crypto::aws_lc_rs::PROVIDER.signature_verifier();
+    let bad = Err(dtls13_crypto::CryptoError::BadSignature);
+    v.verify_dtls12(S::ECDSA_SECP256R1_SHA256, &p384, m, &p384_sha256)
+        .unwrap();
+    v.verify_dtls12(S::ECDSA_SECP384R1_SHA384, &p256, m, &p256_sha384)
+        .unwrap();
+    // the hash is the scheme's: the other one fails
+    assert_eq!(
+        v.verify_dtls12(S::ECDSA_SECP384R1_SHA384, &p384, m, &p384_sha256),
+        bad
+    );
+    assert_eq!(
+        v.verify_dtls12(S::ECDSA_SECP256R1_SHA256, &p256, m, &p256_sha384),
+        bad
+    );
+    // another message fails
+    assert_eq!(
+        v.verify_dtls12(S::ECDSA_SECP256R1_SHA256, &p384, b"x", &p384_sha256),
+        bad
+    );
+    // TLS 1.3 semantics refuse the pairs
+    assert_eq!(
+        v.verify(S::ECDSA_SECP256R1_SHA256, &p384, m, &p384_sha256),
+        bad
+    );
+    assert_eq!(
+        v.verify(S::ECDSA_SECP384R1_SHA384, &p256, m, &p256_sha384),
+        bad
+    );
+    // compressed or odd-length keys are still refused
+    let mut compressed = vec![2 | (p384[96] & 1)];
+    compressed.extend_from_slice(&p384[1..49]);
+    assert_eq!(
+        v.verify_dtls12(S::ECDSA_SECP256R1_SHA256, &compressed, m, &p384_sha256),
+        bad
+    );
+    let mut p384_02 = p384.clone();
+    p384_02[0] = 2;
+    assert_eq!(
+        v.verify_dtls12(S::ECDSA_SECP256R1_SHA256, &p384_02, m, &p384_sha256),
+        bad
+    );
+    // other schemes are as in `verify`
+    assert_eq!(
+        v.verify_dtls12(S::RSA_PKCS1_SHA256, &p384, m, &p384_sha256),
+        Err(dtls13_crypto::CryptoError::UnsupportedAlgorithm)
+    );
+    assert_eq!(
+        dtls13_crypto::ecdsa_scheme_of_key(&p256),
+        Some(S::ECDSA_SECP256R1_SHA256)
+    );
+    assert_eq!(
+        dtls13_crypto::ecdsa_scheme_of_key(&p384),
+        Some(S::ECDSA_SECP384R1_SHA384)
+    );
+    assert_eq!(dtls13_crypto::ecdsa_scheme_of_key(&[4; 33]), None);
+}

@@ -140,6 +140,34 @@ fn wrong_extended_key_usage() {
 
 /// RFC 5280 §4.2.1.10: names in the leaf must be within the permitted
 /// subtrees of an issuer's name constraints.
+/// rustls-webpki does not check the end entity's key usage; the verifier
+/// does: a client key must be allowed to sign (RFC 5280 §4.2.1.3), whatever
+/// its extended key usage says.
+#[test]
+fn key_usage_without_digital_signature() {
+    let v = all_roots();
+    for name in ["client-keyagreement", "client-certsign"] {
+        assert_eq!(
+            check(&v, name, &[], NOW),
+            Err(CertError::InvalidPurpose),
+            "{name}"
+        );
+        let key = signing_key(name);
+        let content = tls13_signed_content(Side::Client, &[5; 32]);
+        let sig = key.sign(&content).unwrap();
+        assert_eq!(
+            v.verify_signature(
+                DtlsVersion::Dtls13,
+                &content,
+                &cert(name),
+                key.scheme(),
+                &sig
+            ),
+            Err(CertError::InvalidPurpose)
+        );
+    }
+}
+
 #[test]
 fn name_constraints() {
     let v = all_roots();
@@ -329,11 +357,12 @@ fn malformed_and_misused_certificates() {
         CertError::BadChainSignature.alert(),
         Some(AlertDescription::BAD_CERTIFICATE)
     );
-    // a CA certificate as the client's
-    assert!(matches!(
+    // a CA certificate as the client's: its key usage (keyCertSign,
+    // cRLSign) is refused before rustls-webpki sees it is a CA
+    assert_eq!(
         check(&v, "inter-p384", &[], NOW),
-        Err(CertError::InvalidCertificate(_))
-    ));
+        Err(CertError::InvalidPurpose)
+    );
     // garbage intermediates are skipped, not fatal
     let junk = CertificateDer::from(vec![0x30, 0x01, 0x00]);
     v.verify_client_cert(&cert("client-p256"), &[junk], at(NOW))
