@@ -1,0 +1,52 @@
+[package]
+name = "dtls13-crypto"
+description = "Crypto provider traits for DTLS 1.3 and DTLS 1.2 (AEAD, record number masks, HKDF, HMAC, ECDHE, ML-KEM, signatures), with an aws-lc-rs provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["dtls", "tls", "crypto", "post-quantum", "ml-kem"]
+categories = ["cryptography", "network-programming"]
+# Nothing is published before the first release (docs/DESIGN.md, "Library hygiene").
+publish = false
+
+[dependencies]
+dtls13-codec = { version = "0.0.0", path = "../dtls13-codec" }
+# Apache-2.0 OR MIT. Key material is wiped when it is dropped.
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+# The default provider (docs/DESIGN.md §3.6). Only the non-FIPS build of
+# AWS-LC; the default features of aws-lc-rs (ring compatibility shims) are
+# not used.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"], optional = true }
+
+[features]
+default = ["aws-lc-rs"]
+# The provider backed by aws-lc-rs: `dtls13_crypto::aws_lc_rs`.
+aws-lc-rs = ["dep:aws-lc-rs"]
+# The provider conformance suite with its test vectors:
+# `dtls13_crypto::conformance`. Off by default: it is for provider authors and
+# for tests, and it embeds the vector files.
+conformance = []
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+# For the known-answer tests that need aws-lc-rs directly (static ECDH keys,
+# ML-KEM decapsulation keys from the vectors), which the traits cannot express.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+
+[[test]]
+name = "conformance"
+required-features = ["conformance", "aws-lc-rs"]
+
+[[test]]
+name = "aws_lc_rs_kat"
+required-features = ["conformance", "aws-lc-rs"]
+
+[[test]]
+name = "properties"
+required-features = ["aws-lc-rs"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

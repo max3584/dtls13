@@ -17,6 +17,7 @@ libfuzzer-sys = "0.4"
 # arena for the rebuilt item slices in codec_rebuild
 bumpalo = "3"
 dtls13-codec = { path = "../crates/dtls13-codec" }
+dtls13-crypto = { path = "../crates/dtls13-crypto" }
 
 [workspace]
 members = ["."]
@@ -52,6 +53,13 @@ bench = false
 [[bin]]
 name = "codec_rebuild"
 path = "fuzz_targets/codec_rebuild.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "crypto_public_keys"
+path = "fuzz_targets/crypto_public_keys.rs"
 test = false
 doc = false
 bench = false

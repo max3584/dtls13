@@ -14,12 +14,31 @@ ignore = []
 
 [licenses]
 # Permissive licenses compatible with MIT. Add a license only when a dependency
-# needs it, with the dependency named in a comment.
-# Expected later: aws-lc-sys declares "ISC AND (Apache-2.0 OR ISC) AND OpenSSL"
-# (to verify when aws-lc-rs is added); "OpenSSL" would then be added here.
+# needs it, with the dependency named in a comment. Licences that a crate
+# offers only as one alternative of an OR (MIT-0 and CC0-1.0 in aws-lc-sys
+# and dunce, LGPL-2.1-or-later in r-efi) are not needed and not listed.
+#
+# aws-lc-rs 1.19 declares "ISC AND (Apache-2.0 OR ISC)" and aws-lc-sys 0.47
+# declares "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND
+# BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR
+# MIT-0)". Its LICENSE file (checked 2026-12-09) explains each part: AWS-LC's
+# own code is Apache-2.0 OR ISC; BoringSSL-derived code is ISC or
+# Apache-2.0; OpenSSL-derived code is Apache-2.0 (OpenSSL relicensed to
+# Apache-2.0, so the old "OpenSSL" licence is no longer declared and is not
+# needed here); fiat-crypto is MIT; mlkem-native is Apache-2.0 OR ISC OR MIT;
+# s2n-bignum is Apache-2.0 OR ISC OR MIT-0; the jitterentropy RNG is offered
+# as BSD-3-Clause or GPL-2.0 and Amazon distributes it under BSD-3-Clause
+# only; small Keccak/AES reference parts are CC0 (public domain). Test-only
+# parts (GoogleTest, Go code, Wycheproof) are not compiled into the library.
 allow = [
+    # Patent grant and NOTICE rules, no copyleft; compatible with
+    # distributing the combination under MIT. aws-lc-rs, aws-lc-sys,
+    # zeroize (Apache-2.0 OR MIT), the build tools of aws-lc-sys.
     "Apache-2.0",
+    # Attribution and no-endorsement only. aws-lc-sys (jitterentropy).
     "BSD-3-Clause",
+    # Functionally the same terms as MIT (keep the notice). aws-lc-rs and
+    # aws-lc-sys (BoringSSL-derived code).
     "ISC",
     "MIT",
     "Unicode-3.0",

@@ -439,12 +439,13 @@ The shape follows rustls's `CryptoProvider` (Apache-2.0/MIT/ISC), adapted to
 DTLS: the record number mask, the AEAD limits, and the hybrid groups. rustls's
 own traits are not reused directly; see open question Q4.
 
-aws-lc-rs coverage, to verify when the crate is written: AEAD (AES-GCM,
-ChaCha20-Poly1305), HKDF/HMAC, X25519, P-256 and P-384 ECDH, ECDSA and Ed25519
-signing and verification, ML-KEM-768 through `aws_lc_rs::kem`, and the record
-number mask through `aws_lc_rs::aead::quic::HeaderProtectionKey` (the same
-AES-ECB / ChaCha20 construction; its 5-byte mask covers the 1 or 2 sequence
-number bytes DTLS needs).
+aws-lc-rs coverage (verified in M3 with aws-lc-rs 1.19.0 / aws-lc-sys
+0.47.0): AEAD (AES-GCM, ChaCha20-Poly1305), HKDF/HMAC, X25519, P-256 and P-384
+ECDH, ECDSA and Ed25519 signing and verification, ML-KEM-768 through
+`aws_lc_rs::kem`, and the record number mask through
+`aws_lc_rs::aead::quic::HeaderProtectionKey` (the same AES-ECB / ChaCha20
+construction; its 5-byte mask covers the 1 or 2 sequence number bytes DTLS
+needs). MSRV of aws-lc-rs and aws-lc-sys: 1.71, below ours.
 
 **Error model.** `CryptoError` (opaque: `Unspecified`, `UnsupportedAlgorithm`,
 `BadKey`) and `KxError` (`BadShareLength`, `InvalidPublicKey` mapping to
@@ -455,6 +456,40 @@ illegal_parameter, `DecapsulationFailed` mapping to internal_error per RFC
 classical groups only. A RustCrypto provider (the `ml-kem`, `x25519-dalek`,
 `p256`, `p384`, `ed25519-dalek`, `aes-gcm` crates) is possible. Both are out
 of scope for this project at first, but the traits must not assume aws-lc-rs.
+
+**As implemented (M3).** Differences from the sketch above, and why:
+
+- `Tls13Suite` and `Tls12Suite` are structs built with a `const fn new` from
+  the primitives, not traits: a suite is data. `validate()` checks the parts
+  against the code point (RFC 8446 Appendix B.4, RFC 5289, RFC 7905).
+- `SigningKey` has one `scheme()` and signs with it: each supported key type
+  has exactly one TLS 1.3 scheme. It also returns its `public_key()`.
+- `SignatureVerifier::verify` takes the raw public key (the content of the
+  certificate's subjectPublicKey), as rustls-webpki passes it, not the SPKI.
+- `PrivateKeyDer` is a small enum of this crate (PKCS #8 or SEC 1), so the
+  crate does not depend on `rustls-pki-types`.
+- ML-KEM is its own trait (`Kem`), and the hybrid group `X25519MlKem768`
+  lives in this crate, built from any provider's ML-KEM-768 and X25519. The
+  share layout, the order of the shared secret and the FIPS 203 §7.2 check
+  are therefore the same for every provider, and a deterministic fake checks
+  the order.
+- `CryptoError` also has `OpenFailed` (every AEAD open failure),
+  `BadSignature`, `InvalidLength`, `BufferTooSmall`, `OutputTooLong` and
+  `RandomFailed`; `KxError` has `Crypto` for local failures.
+- The record number mask returns the two bytes DTLS uses.
+- The provider also returns HKDF per hash (`hkdf(alg)`) and the ML-KEM on its
+  own (`kem(alg)`, optional).
+- What aws-lc-rs checks: `kem::EncapsulationKey::new` checks only the length;
+  AWS-LC runs the FIPS 203 §7.2 modulus check inside encapsulation. The
+  provider runs `check_encapsulation_key` first anyway. AWS-LC's ECDH
+  accepts compressed points, which RFC 8446 §4.2.8.2 forbids, so the
+  provider checks the length and the `04` form itself. AWS-LC refuses an
+  all-zero X25519 result; the provider checks it again. AWS-LC does not
+  check an imported ML-KEM decapsulation key (FIPS 203 §7.3), which does
+  not matter here: decapsulation keys are only generated, never imported.
+- The conformance suite is the module `conformance` behind the feature of
+  the same name, with the vector files in `crates/dtls13-crypto/vectors/`
+  (each set with its source and licence).
 
 ### 3.7 `dtls13-record`
 
@@ -1678,11 +1713,11 @@ draft).
   HRR in DTLS 1.3 (§5.1 above).
 - RFC 9846 §9.3's exact new requirements for TLS 1.2 and whether they make
   extended master secret mandatory.
-- aws-lc-rs API details: the stable `kem` module for ML-KEM-768 (and
-  ML-KEM-1024), the QUIC header protection API for the record number mask, and
-  whether its ML-KEM performs the FIPS 203 §7.2 encapsulation key check on
-  import.
-- The licences aws-lc-sys declares (expected to need "OpenSSL" in deny.toml).
+- ~~aws-lc-rs API details~~: verified in M3 (§3.6, "As implemented"). The
+  `kem` module also has ML-KEM-1024, for SecP384r1MLKEM1024 later.
+- ~~The licences aws-lc-sys declares~~: verified in M3. aws-lc-sys 0.47
+  declares ISC, Apache-2.0, MIT and BSD-3-Clause (with MIT-0 only as an
+  alternative); "OpenSSL" is not needed (deny.toml has the reasoning).
 - Whether OpenSSL 4.1 offers X25519MLKEM768 in DTLS 1.3 by default.
 - wolfSSL build flags for DTLS 1.3 and its example programs (from its
   documentation only).

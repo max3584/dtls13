@@ -1,0 +1,50 @@
+# Record number mask vectors (RFC 9147 §4.2.3). The DTLS 1.3 mask is the same
+# construction as QUIC header protection (RFC 9001 §5.4.3 and §5.4.4): AES-ECB
+# of the 16-byte sample, or the ChaCha20 block function with the first four
+# sample bytes as the little-endian block counter and the other twelve as the
+# nonce. DTLS uses the first one or two mask bytes; `mask` is the published
+# prefix (five bytes for RFC 9001, sixteen for the block-cipher vectors).
+# Transcribed by hand from:
+#   RFC 9001 Appendix A.2 (client Initial, AES-128), A.3 (server Initial,
+#   AES-128) and A.5 (ChaCha20 short header packet);
+#   FIPS 197 Appendix C.1 (AES-128) and C.3 (AES-256): a sample is one AES
+#   block, so the AES-ECB mask is the cipher output;
+#   RFC 8439 §2.3.2 (ChaCha20 block function, counter 1): the sample is the
+#   counter (01000000, little-endian) followed by the nonce.
+# Fields: tc, cipher (aes128 | aes256 | chacha20, text), key, sample, mask.
+
+tc = rfc9001-A.2
+cipher = aes128
+key = 9f50449e04a0e810283a1e9933adedd2
+sample = d1b1c98dd7689fb8ec11d242b123dc9b
+mask = 437b9aec36
+
+tc = rfc9001-A.3
+cipher = aes128
+key = c206b8d9b9f0f37644430b490eeaa314
+sample = 2cd0991cd25b0aac406a5816b6394100
+mask = 2ec0d8356a
+
+tc = rfc9001-A.5
+cipher = chacha20
+key = 25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4
+sample = 5e5cd55c41f69080575d7999c25a5bfb
+mask = aefefe7d03
+
+tc = fips197-C.1
+cipher = aes128
+key = 000102030405060708090a0b0c0d0e0f
+sample = 00112233445566778899aabbccddeeff
+mask = 69c4e0d86a7b0430d8cdb78070b4c55a
+
+tc = fips197-C.3
+cipher = aes256
+key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+sample = 00112233445566778899aabbccddeeff
+mask = 8ea2b7ca516745bfeafc49904b496089
+
+tc = rfc8439-2.3.2
+cipher = chacha20
+key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+sample = 01000000000000090000004a00000000
+mask = 10f1e7e4d13b5915500fdd1fa32071c4
