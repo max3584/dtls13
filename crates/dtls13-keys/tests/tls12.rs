@@ -72,13 +72,25 @@ fn vectors() -> Vec<Record> {
     v
 }
 
-const MESSAGES: [(&str, HandshakeType); 6] = [
-    ("client_hello", HandshakeType::CLIENT_HELLO),
-    ("server_hello", HandshakeType::SERVER_HELLO),
-    ("certificate", HandshakeType::CERTIFICATE),
-    ("server_key_exchange", HandshakeType::SERVER_KEY_EXCHANGE),
-    ("server_hello_done", HandshakeType::SERVER_HELLO_DONE),
-    ("client_key_exchange", HandshakeType::CLIENT_KEY_EXCHANGE),
+const MESSAGES: [(&str, Side, HandshakeType); 6] = [
+    ("client_hello", Side::Client, HandshakeType::CLIENT_HELLO),
+    ("server_hello", Side::Server, HandshakeType::SERVER_HELLO),
+    ("certificate", Side::Server, HandshakeType::CERTIFICATE),
+    (
+        "server_key_exchange",
+        Side::Server,
+        HandshakeType::SERVER_KEY_EXCHANGE,
+    ),
+    (
+        "server_hello_done",
+        Side::Server,
+        HandshakeType::SERVER_HELLO_DONE,
+    ),
+    (
+        "client_key_exchange",
+        Side::Client,
+        HandshakeType::CLIENT_KEY_EXCHANGE,
+    ),
 ];
 
 fn randoms(v: &Record) -> ([u8; 32], [u8; 32]) {
@@ -98,30 +110,30 @@ fn check_key_block(suite: &'static Tls12Suite, keys: Tls12Keys, block: &[u8]) {
     let (ck, rest) = block.split_at(key_len);
     let (sk, rest) = rest.split_at(key_len);
     let (civ, siv) = rest.split_at(iv_len);
-    let reference = [
-        suite
-            .aead()
-            .new_key(ck, suite.nonce_mode(civ).unwrap())
-            .unwrap(),
-        suite
-            .aead()
-            .new_key(sk, suite.nonce_mode(siv).unwrap())
-            .unwrap(),
-    ];
-    let (write, read) = keys.into_write_read(Side::Client);
-    for (ours, theirs) in [write, read].iter().zip(&reference) {
-        // DTLS 1.2 passes epoch || seq (RFC 5288 §3, RFC 7905 §2)
-        for seq in [1u64 << 48, (1 << 48) | 1, (3 << 48) | 0xffff_ffff] {
-            let aad = [0x17u8; 13];
-            assert_eq!(
-                seal(ours.as_ref(), seq, &aad, b"DTLS 1.2 record"),
-                seal(theirs.as_ref(), seq, &aad, b"DTLS 1.2 record")
-            );
-        }
+    let client = suite
+        .aead()
+        .new_key(ck, suite.nonce_mode(civ).unwrap())
+        .unwrap();
+    let server = suite
+        .aead()
+        .new_key(sk, suite.nonce_mode(siv).unwrap())
+        .unwrap();
+    // DTLS 1.2 passes epoch || seq (RFC 5288 §3, RFC 7905 §2)
+    for seq in [1u64 << 48, (1 << 48) | 1, (3 << 48) | 0xffff_ffff] {
+        let aad = [0x17u8; 13];
+        let pt = b"DTLS 1.2 record";
+        // the client's write key seals like client_write_key/IV
+        assert_eq!(
+            seal(keys.write.as_ref(), seq, &aad, pt),
+            seal(client.as_ref(), seq, &aad, pt)
+        );
+        // the read key opens what server_write_key/IV sealed
+        let mut buf = seal(server.as_ref(), seq, &aad, pt);
+        assert_eq!(keys.read.open_in_place(seq, &aad, &mut buf).unwrap(), pt);
     }
     // the two directions differ
-    let a = seal(reference[0].as_ref(), 4 << 48, b"", b"x");
-    let b = seal(reference[1].as_ref(), 4 << 48, b"", b"x");
+    let a = seal(client.as_ref(), 4 << 48, b"", b"x");
+    let b = seal(server.as_ref(), 4 << 48, b"", b"x");
     assert_ne!(a, b);
 }
 
@@ -131,18 +143,22 @@ fn extended_master_secret_key_block_finished_exporters() {
     for v in vectors() {
         let name = v.str("name").to_string();
         let suite = suite12(code(v.str("suite")));
-        let mut t = Transcript12::new(suite.hash());
-        for (field, msg_type) in MESSAGES {
+        let mut t = Transcript12::new(suite);
+        for (field, sender, msg_type) in MESSAGES {
             let m = v.hex(field);
             let seq = u16::from_be_bytes([m[0], m[1]]);
-            t.add(msg_type, seq, &m[2..]).unwrap();
+            t.add(sender, msg_type, seq, &m[2..]).unwrap();
         }
         let session_hash = t.current();
         assert_eq!(session_hash.as_bytes(), v.hex("session_hash"), "{name}");
 
         let pre_master = SharedSecret::new(&v.hex("pre_master")).unwrap();
-        let ms = MasterSecret12::extended(suite, &pre_master, &session_hash).unwrap();
-        assert_eq!(ms.secret().secret_bytes(), v.hex("master_secret"), "{name}");
+        let mut ms = MasterSecret12::extended(suite, &pre_master, &session_hash).unwrap();
+        assert_eq!(
+            ms.dangerous_secret().secret_bytes(),
+            v.hex("master_secret"),
+            "{name}"
+        );
 
         let (cr, sr) = randoms(&v);
         // the raw key block through the public PRF, then the keys
@@ -150,14 +166,19 @@ fn extended_master_secret_key_block_finished_exporters() {
         let mut block = vec![0u8; want.len()];
         prf_tls12(
             suite.hmac(),
-            ms.secret().secret_bytes(),
+            ms.dangerous_secret().secret_bytes(),
             b"key expansion",
             &[&sr, &cr],
             &mut block,
         )
         .unwrap();
         assert_eq!(block, want, "{name}");
-        check_key_block(suite, ms.key_block(&cr, &sr).unwrap(), &want);
+        check_key_block(suite, ms.key_block(Side::Client, &cr, &sr).unwrap(), &want);
+        // the keys come out once
+        assert_eq!(
+            ms.key_block(Side::Server, &cr, &sr).unwrap_err(),
+            KeyError::WrongState(Misuse::WriteKeysTaken)
+        );
 
         let cf = ms
             .finished_verify_data(Side::Client, &session_hash)
@@ -166,7 +187,8 @@ fn extended_master_secret_key_block_finished_exporters() {
         assert_eq!(cf.len(), VERIFY_DATA_LEN);
         ms.verify_finished(provider, Side::Client, &session_hash, cf.as_bytes())
             .unwrap();
-        t.add(HandshakeType::FINISHED, 3, cf.as_bytes()).unwrap();
+        t.add(Side::Client, HandshakeType::FINISHED, 3, cf.as_bytes())
+            .unwrap();
         let server_hash = t.current();
         assert_eq!(
             server_hash.as_bytes(),
@@ -197,9 +219,11 @@ fn extended_master_secret_key_block_finished_exporters() {
         assert_ne!(outputs[1], outputs[2]);
 
         // from_secret is the same master secret
-        let again =
-            MasterSecret12::from_secret(suite, Secret::new(&v.hex("master_secret")).unwrap())
-                .unwrap();
+        let again = MasterSecret12::dangerous_from_secret(
+            suite,
+            Secret::new(&v.hex("master_secret")).unwrap(),
+        )
+        .unwrap();
         let cf2 = again
             .finished_verify_data(Side::Client, &session_hash)
             .unwrap();
@@ -214,16 +238,18 @@ fn extended_master_secret_key_block_finished_exporters() {
 fn dtls12_transcript_includes_the_dtls_fields() {
     let suite = suite12(0xc02b);
     let body = b"hello";
-    let mut a = Transcript12::new(suite.hash());
-    a.add(HandshakeType::CLIENT_HELLO, 1, body).unwrap();
-    let mut b = Transcript12::new(suite.hash());
-    b.add(HandshakeType::CLIENT_HELLO, 2, body).unwrap();
+    let mut a = Transcript12::new(suite);
+    a.add(Side::Client, HandshakeType::CLIENT_HELLO, 1, body)
+        .unwrap();
+    let mut b = Transcript12::new(suite);
+    b.add(Side::Client, HandshakeType::CLIENT_HELLO, 2, body)
+        .unwrap();
     assert_ne!(a.current(), b.current());
     // the exact bytes: type, length, message_seq, offset 0, fragment length
     let mut expected = vec![1, 0, 0, 5, 0, 1, 0, 0, 0, 0, 0, 5];
     expected.extend_from_slice(body);
     assert_eq!(a.current(), suite.hash().hash(&expected));
-    let mut t13 = Transcript::new(suite.hash());
+    let mut t13 = Transcript::new(suite13(0x1301));
     t13.add(HandshakeType::CLIENT_HELLO, body).unwrap();
     assert_ne!(t13.current(), a.current());
     assert_eq!(a.finish(), suite.hash().hash(&expected));

@@ -5,10 +5,11 @@
 mod common;
 
 use common::*;
-use dtls13_codec::HandshakeType;
+use dtls13_codec::{HELLO_RETRY_REQUEST_RANDOM, HandshakeType};
 use dtls13_crypto::aws_lc_rs::{
-    HKDF_SHA256, HKDF_SHA384, HMAC_SHA256, HMAC_SHA384, SHA256, SHA384, TLS13_AES_128_GCM_SHA256,
-    TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
+    HKDF_SHA256, HKDF_SHA384, HMAC_SHA256, HMAC_SHA384, SHA256,
+    TLS12_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384,
+    TLS13_CHACHA20_POLY1305_SHA256,
 };
 use dtls13_crypto::{Hash, Hkdf, Hmac, Secret, Tls13Suite};
 use dtls13_keys::*;
@@ -134,11 +135,11 @@ proptest! {
         let len = suite.hash().algorithm().output_len();
         let start = Secret::new(&start[..len]).unwrap();
         let chain = |s: &Secret| {
-            let mut t = TrafficSecret::from_secret(suite, P, s.clone(), 3).unwrap();
-            let mut out = vec![(t.epoch(), t.secret().secret_bytes().to_vec())];
+            let mut t = TrafficSecret::dangerous_from_secret(suite, P, s.clone(), 3).unwrap();
+            let mut out = vec![(t.epoch(), t.dangerous_secret().secret_bytes().to_vec())];
             for _ in 0..steps {
                 t = t.into_next().unwrap();
-                out.push((t.epoch(), t.secret().secret_bytes().to_vec()));
+                out.push((t.epoch(), t.dangerous_secret().secret_bytes().to_vec()));
             }
             out
         };
@@ -153,8 +154,10 @@ proptest! {
         }
         let mut sealed = std::collections::HashSet::new();
         for (epoch, s) in &a {
-            let t = TrafficSecret::from_secret(suite, P, Secret::new(s).unwrap(), *epoch).unwrap();
-            let k = t.keys().unwrap();
+            let mut t =
+                TrafficSecret::dangerous_from_secret(suite, P, Secret::new(s).unwrap(), *epoch)
+                    .unwrap();
+            let k = t.write_keys().unwrap();
             prop_assert_eq!(k.epoch, *epoch);
             prop_assert!(sealed.insert(seal(k.aead.as_ref(), 0, b"", b"same plaintext")));
         }
@@ -182,16 +185,22 @@ proptest! {
     }
 
     /// The DTLS 1.3 transcript is the hash of `type || uint24 len || body`
-    /// for each message (RFC 9147 §5.2), and the HelloRetryRequest
-    /// replacement equals the stateless restart and the hand-built
-    /// `message_hash` (RFC 8446 §4.4.1).
+    /// for each message (RFC 9147 §5.2), and the HelloRetryRequest step
+    /// equals the stateless restart and the hand-built `message_hash`
+    /// (RFC 8446 §4.4.1).
     #[test]
     fn transcript_against_a_model(
         sha384: bool,
         retry: bool,
+        filler in prop::collection::vec(any::<u8>(), 0..60),
         bodies in prop::collection::vec(prop::collection::vec(any::<u8>(), 0..300), 1..8),
     ) {
-        let hash: &'static dyn Hash = if sha384 { &SHA384 } else { &SHA256 };
+        let suite: &'static Tls13Suite = if sha384 {
+            &TLS13_AES_256_GCM_SHA384
+        } else {
+            &TLS13_AES_128_GCM_SHA256
+        };
+        let hash = suite.hash();
         let encode = |t: u8, b: &[u8]| {
             let mut m = vec![t];
             m.extend_from_slice(&(b.len() as u32).to_be_bytes()[1..]);
@@ -199,22 +208,28 @@ proptest! {
             m
         };
         let types = |i: usize| HandshakeType([1u8, 2, 8, 11, 15, 20, 24][i % 7]);
-        let mut t = Transcript::new(hash);
+        let mut hrr = vec![0xfe, 0xfd];
+        hrr.extend_from_slice(&HELLO_RETRY_REQUEST_RANDOM);
+        hrr.extend_from_slice(&filler);
+        let mut t = Transcript::new(suite);
         t.add(HandshakeType::CLIENT_HELLO, &bodies[0]).unwrap();
         let mut model = encode(1, &bodies[0]);
         if retry {
             let ch1 = t.client_hello1_hash().unwrap();
-            prop_assert_eq!(&ch1, &hash.hash(&model));
-            t.replace_with_message_hash().unwrap();
+            let want = hash.hash(&model);
+            prop_assert_eq!(ch1.as_bytes(), want.as_bytes());
+            t.add_hello_retry_request(&hrr).unwrap();
             model = encode(254, ch1.as_bytes());
-            let mut stateless = Transcript::from_client_hello1_hash(hash, ch1.as_bytes()).unwrap();
+            model.extend_from_slice(&encode(2, &hrr));
+            prop_assert_eq!(t.current(), hash.hash(&model));
+            let mut stateless = Transcript::after_hello_retry(suite, &ch1, &hrr).unwrap();
             prop_assert_eq!(stateless.current(), t.current());
             for (i, b) in bodies.iter().enumerate().skip(1) {
                 stateless.add(types(i), b).unwrap();
             }
-            let mut again = Transcript::new(hash);
+            let mut again = Transcript::new(suite);
             again.add(HandshakeType::CLIENT_HELLO, &bodies[0]).unwrap();
-            again.replace_with_message_hash().unwrap();
+            again.add_hello_retry_request(&hrr).unwrap();
             for (i, b) in bodies.iter().enumerate().skip(1) {
                 again.add(types(i), b).unwrap();
             }
@@ -229,39 +244,62 @@ proptest! {
     }
 
     /// The DTLS 1.2 transcript adds the 12-byte header as if unfragmented
-    /// (RFC 6347 §4.2.6).
+    /// (RFC 6347 §4.2.6), for messages of both senders with increasing
+    /// message_seq.
     #[test]
     fn transcript12_against_a_model(
         messages in prop::collection::vec(
-            (any::<u16>(), prop::collection::vec(any::<u8>(), 0..300)), 0..8),
+            (any::<bool>(), 1u16..100, prop::collection::vec(any::<u8>(), 0..300)), 0..8),
     ) {
-        let mut t = Transcript12::new(&SHA256);
+        let suite = &TLS12_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256;
+        let mut t = Transcript12::new(suite);
         let mut model = Vec::new();
-        for (seq, body) in &messages {
-            t.add(HandshakeType::CERTIFICATE, *seq, body).unwrap();
+        let mut add = |sender: Side, msg_type: u8, seq: u16, body: &[u8]| {
+            t.add(sender, HandshakeType(msg_type), seq, body).unwrap();
             let len = &(body.len() as u32).to_be_bytes()[1..];
-            model.push(11);
+            model.push(msg_type);
             model.extend_from_slice(len);
             model.extend_from_slice(&seq.to_be_bytes());
             model.extend_from_slice(&[0, 0, 0]);
             model.extend_from_slice(len);
             model.extend_from_slice(body);
+        };
+        add(Side::Client, 1, 1, b"ClientHello2");
+        let mut seq = [1u16, 0];
+        for (client, step, body) in &messages {
+            let (sender, i) = if *client { (Side::Client, 0) } else { (Side::Server, 1) };
+            seq[i] += step;
+            add(sender, 11, seq[i], body);
         }
         prop_assert_eq!(t.finish(), SHA256.hash(&model));
     }
 
-    /// Only the exact Finished value verifies.
+    /// Exactly the right Finished value verifies: it is accepted, and every
+    /// change to it (a flipped bit, a byte more or less) and any other
+    /// value is refused.
     #[test]
-    fn finished_accepts_only_the_value(received in prop::collection::vec(any::<u8>(), 0..64)) {
-        let s = TrafficSecret::from_secret(
+    fn finished_accepts_only_the_value(
+        flip in 0usize..256,
+        other in prop::collection::vec(any::<u8>(), 0..64),
+        transcript in prop::collection::vec(any::<u8>(), 0..64),
+    ) {
+        let s = TrafficSecret::dangerous_from_secret(
             &TLS13_AES_128_GCM_SHA256, P, Secret::new(&[3; 32]).unwrap(), 2).unwrap();
-        let h = SHA256.hash(b"t");
+        let h = SHA256.hash(&transcript);
         let good = s.finished_verify_data(&h).unwrap();
-        let r = s.verify_finished(provider(), &h, &received);
-        if received == good.as_bytes() {
-            prop_assert!(r.is_ok());
-        } else {
-            prop_assert_eq!(r, Err(KeyError::BadFinished));
+        prop_assert!(s.verify_finished(provider(), &h, good.as_bytes()).is_ok());
+        let mut flipped = good.as_bytes().to_vec();
+        flipped[flip / 8] ^= 1 << (flip % 8);
+        prop_assert_eq!(s.verify_finished(provider(), &h, &flipped), Err(KeyError::BadFinished));
+        let mut longer = good.as_bytes().to_vec();
+        longer.push(other.first().copied().unwrap_or(0));
+        prop_assert_eq!(s.verify_finished(provider(), &h, &longer), Err(KeyError::BadFinished));
+        prop_assert_eq!(
+            s.verify_finished(provider(), &h, &good.as_bytes()[1..]),
+            Err(KeyError::BadFinished)
+        );
+        if other != good.as_bytes() {
+            prop_assert_eq!(s.verify_finished(provider(), &h, &other), Err(KeyError::BadFinished));
         }
     }
 }

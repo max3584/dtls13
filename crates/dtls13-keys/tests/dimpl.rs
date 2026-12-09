@@ -112,13 +112,13 @@ impl Reassembly {
 /// secret of the newest epoch.
 #[derive(Default)]
 struct Epochs {
-    keys: Vec<TrafficKeys>,
+    keys: Vec<ReadKeys>,
     newest: Option<TrafficSecret>,
 }
 
 impl Epochs {
     fn install(&mut self, secret: TrafficSecret) {
-        self.keys.push(secret.keys().unwrap());
+        self.keys.push(secret.read_keys().unwrap());
         if !secret.is_handshake() {
             self.newest = Some(secret);
         }
@@ -166,8 +166,9 @@ impl Epochs {
             let seq = u64::from(header.sequence);
             let mut aad = [0u8; 8];
             let aad = header.aad(rec.body.len(), &mut aad).unwrap();
-            if let Some(pt) = open(keys.aead.as_ref(), seq, aad, rec.body) {
-                let inner = InnerPlaintext::decode(&pt).unwrap();
+            let mut buf = rec.body.to_vec();
+            if let Ok(pt) = keys.aead.open_in_place(seq, aad, &mut buf) {
+                let inner = InnerPlaintext::decode(pt).unwrap();
                 return Some((keys.epoch, seq, inner.content_type, inner.content.to_vec()));
             }
         }
@@ -248,14 +249,15 @@ fn check_dtls13(name: &str) {
                         "{name}: expected a HelloRetryRequest"
                     );
                     // stateful: message_hash replaces ClientHello1
-                    let mut t = Transcript::new(s.hash());
+                    let mut t = Transcript::new(s);
                     t.add(HandshakeType::CLIENT_HELLO, &hello[0].1).unwrap();
                     let ch1_hash = t.client_hello1_hash().unwrap();
-                    t.replace_with_message_hash().unwrap();
-                    // stateless: rebuilt from Hash(ClientHello1)
-                    let mut st =
-                        Transcript::from_client_hello1_hash(s.hash(), ch1_hash.as_bytes()).unwrap();
-                    for (ty, b) in &hello[1..] {
+                    t.add_hello_retry_request(&hello[1].1).unwrap();
+                    // stateless: rebuilt from Hash(ClientHello1) and the
+                    // HelloRetryRequest
+                    let restored = ClientHello1Hash::new(s, ch1_hash.as_bytes()).unwrap();
+                    let mut st = Transcript::after_hello_retry(s, &restored, &hello[1].1).unwrap();
+                    for (ty, b) in &hello[2..] {
                         t.add(*ty, b).unwrap();
                         st.add(*ty, b).unwrap();
                     }
@@ -267,11 +269,11 @@ fn check_dtls13(name: &str) {
                     read.entry(Dir::C2s)
                         .or_default()
                         .keys
-                        .push(hs.client.keys().unwrap());
+                        .push(hs.client.read_keys().unwrap());
                     read.entry(Dir::S2c)
                         .or_default()
                         .keys
-                        .push(hs.server.keys().unwrap());
+                        .push(hs.server.read_keys().unwrap());
                     schedule = Some(sched);
                     handshake = Some(hs);
                     transcript = Some(t);
@@ -382,12 +384,12 @@ fn check_dtls12(name: &str) {
     let cap = capture(name);
     let provider = provider();
     let mut reassembly = Reassembly::default();
-    let mut buffered: Vec<(HandshakeType, u16, Vec<u8>)> = Vec::new();
+    let mut buffered: Vec<(Side, HandshakeType, u16, Vec<u8>)> = Vec::new();
     let mut transcript: Option<Transcript12> = None;
     let mut randoms: ([u8; 32], [u8; 32]) = ([0; 32], [0; 32]);
     let mut suite: Option<&'static dtls13_crypto::Tls12Suite> = None;
     let mut master: Option<MasterSecret12> = None;
-    let mut keys: HashMap<Dir, Box<dyn dtls13_crypto::AeadKey>> = HashMap::new();
+    let mut keys: Option<Tls12Keys> = None;
     let mut app_seen: HashMap<Dir, Vec<Vec<u8>>> = HashMap::new();
     let mut finished = HashSet::new();
     let mut protected = 0;
@@ -423,8 +425,17 @@ fn check_dtls12(name: &str) {
                 aad.push(p.content_type.0);
                 aad.extend_from_slice(&p.version.0.to_be_bytes());
                 aad.extend_from_slice(&((ciphertext.len() - TAG_LEN) as u16).to_be_bytes());
-                open(keys[&dir].as_ref(), seq, &aad, ciphertext)
-                    .unwrap_or_else(|| panic!("{name}: a {dir:?} record did not decrypt"))
+                let keys = keys.as_ref().unwrap();
+                let mut buf = ciphertext.to_vec();
+                // the capture is read as the client: its write key opens
+                // the client's records, its read key the server's
+                match dir {
+                    Dir::C2s => keys.write.open_in_place(seq, &aad, &mut buf),
+                    Dir::S2c => keys.read.open_in_place(seq, &aad, &mut buf),
+                }
+                .ok()
+                .map(|p| p.to_vec())
+                .unwrap_or_else(|| panic!("{name}: a {dir:?} record did not decrypt"))
             };
             match p.content_type {
                 ContentType::HANDSHAKE => {}
@@ -437,33 +448,38 @@ fn check_dtls12(name: &str) {
                 other => panic!("{name}: content type {other:?}"),
             }
             for (msg_type, seq, body) in reassembly.push(dir, &content) {
+                let sender = if dir == Dir::C2s {
+                    Side::Client
+                } else {
+                    Side::Server
+                };
                 if msg_type == HandshakeType::HELLO_VERIFY_REQUEST {
                     // RFC 6347 §4.2.6: ClientHello1 and the
                     // HelloVerifyRequest are not in the transcript
                     assert_eq!(buffered.len(), 1, "{name}");
                     assert!(
-                        Transcript12::new(suite12(0xc02b).hash())
-                            .add(msg_type, seq, &body)
+                        Transcript12::new(suite12(0xc02b))
+                            .add(Side::Server, msg_type, seq, &body)
                             .is_err()
                     );
                     buffered.clear();
                     continue;
                 }
                 let Some(t) = transcript.as_mut() else {
-                    buffered.push((msg_type, seq, body.clone()));
+                    buffered.push((sender, msg_type, seq, body.clone()));
                     if msg_type != HandshakeType::SERVER_HELLO {
                         continue;
                     }
-                    let ch = ClientHello::decode_exact(&buffered[0].2).unwrap();
+                    let ch = ClientHello::decode_exact(&buffered[0].3).unwrap();
                     let sh = ServerHello::decode_exact(&body).unwrap();
                     assert!(has_ems(Some(ch.extensions())), "{name}: no EMS offered");
                     assert!(has_ems(sh.extensions), "{name}: no EMS accepted");
                     randoms = (ch.random, sh.random);
                     let s = suite12(sh.cipher_suite.0);
                     suite = Some(s);
-                    let mut t = Transcript12::new(s.hash());
-                    for (ty, q, b) in buffered.drain(..) {
-                        t.add(ty, q, &b).unwrap();
+                    let mut t = Transcript12::new(s);
+                    for (from, ty, q, b) in buffered.drain(..) {
+                        t.add(from, ty, q, &b).unwrap();
                     }
                     transcript = Some(t);
                     continue;
@@ -471,32 +487,25 @@ fn check_dtls12(name: &str) {
                 match msg_type {
                     HandshakeType::FINISHED => {
                         let ms = master.as_ref().unwrap();
-                        let side = if dir == Dir::C2s {
-                            Side::Client
-                        } else {
-                            Side::Server
-                        };
+                        let side = sender;
                         ms.verify_finished(provider, side, &t.current(), &body)
                             .unwrap_or_else(|e| panic!("{name}: {side:?} Finished: {e}"));
                         finished.insert(dir);
-                        t.add(msg_type, seq, &body).unwrap();
+                        t.add(sender, msg_type, seq, &body).unwrap();
                     }
                     HandshakeType::CLIENT_KEY_EXCHANGE => {
-                        t.add(msg_type, seq, &body).unwrap();
+                        t.add(sender, msg_type, seq, &body).unwrap();
                         // RFC 7627 §3: session_hash through the
                         // ClientKeyExchange
                         let session_hash = t.current();
-                        let ms =
+                        let mut ms =
                             MasterSecret12::extended(suite.unwrap(), &cap.shared, &session_hash)
                                 .unwrap();
                         let (cr, sr) = &randoms;
-                        let k = ms.key_block(cr, sr).unwrap();
-                        let (c, s) = k.into_write_read(Side::Client);
-                        keys.insert(Dir::C2s, c);
-                        keys.insert(Dir::S2c, s);
+                        keys = Some(ms.key_block(Side::Client, cr, sr).unwrap());
                         master = Some(ms);
                     }
-                    _ => t.add(msg_type, seq, &body).unwrap(),
+                    _ => t.add(sender, msg_type, seq, &body).unwrap(),
                 }
             }
         }

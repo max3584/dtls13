@@ -3,28 +3,31 @@
 
 use core::fmt;
 
-use dtls13_codec::HandshakeType;
-use dtls13_crypto::{Hash, HashAlgorithm, HashContext, HashOutput};
+use dtls13_codec::{CipherSuite, HELLO_RETRY_REQUEST_RANDOM, HandshakeType};
+use dtls13_crypto::{HashContext, HashOutput, Tls12Suite, Tls13Suite};
 
-use crate::error::KeyError;
+use crate::error::{Input, KeyError, Misuse};
+use crate::schedule::Side;
 
 /// The largest handshake message body: its length is a `uint24`.
 pub const MAX_MESSAGE_LEN: usize = 0xff_ffff;
 
 fn u24(len: usize) -> Result<[u8; 3], KeyError> {
+    let bad = KeyError::length(Input::HandshakeMessage, len);
     if len > MAX_MESSAGE_LEN {
-        return Err(KeyError::InvalidLength {
-            what: "handshake message",
-            len,
-        });
+        return Err(bad);
     }
-    let [_, a, b, c] = u32::try_from(len)
-        .map_err(|_| KeyError::InvalidLength {
-            what: "handshake message",
-            len,
-        })?
-        .to_be_bytes();
+    let [_, a, b, c] = u32::try_from(len).map_err(|_| bad)?.to_be_bytes();
     Ok([a, b, c])
+}
+
+/// Whether a ServerHello body carries the HelloRetryRequest random (RFC
+/// 8446 §4.1.3): `legacy_version (2) || random (32) || ...`. `None` when the
+/// body is too short to hold a random.
+fn is_hello_retry_request(server_hello: &[u8]) -> Option<bool> {
+    server_hello
+        .get(2..34)
+        .map(|random| random == HELLO_RETRY_REQUEST_RANDOM)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +39,77 @@ enum State {
     ClientHello1,
     /// Anything after the first message (or after `message_hash`).
     Running,
+}
+
+/// `Hash(ClientHello1)`, tied to the cipher suite whose hash made it: what
+/// a stateless server keeps in its cookie (RFC 9147 §5.1).
+///
+/// # What the cookie MUST bind
+///
+/// When a server sends a HelloRetryRequest and keeps no state, everything
+/// it needs to continue comes back in the client's cookie, so the cookie
+/// (the `dtls13-cookie` crate, docs/DESIGN.md §3.9) MUST:
+///
+/// - be authenticated with a keyed MAC under a server secret, so that a
+///   client cannot choose any of the values below;
+/// - carry this hash ([`ClientHello1Hash::as_bytes`]);
+/// - carry the cipher suite chosen for the HelloRetryRequest
+///   ([`ClientHello1Hash::suite`]): the hash is only meaningful for that
+///   suite's hash function, and the server must continue with that suite;
+/// - carry everything needed to rebuild the HelloRetryRequest byte for byte
+///   (RFC 9147 §5.1: "the complete HelloRetryRequest contents are needed"):
+///   the `selected_group` of its `key_share` (if any), the cookie itself,
+///   and any other field the server put in it; the HelloRetryRequest must
+///   be a deterministic function of the cookie content;
+/// - be bound to the client's IP address and port (docs/DESIGN.md §11,
+///   Q10), so that it cannot be replayed from another address;
+/// - expire (a timestamp checked against a lifetime), so that it cannot be
+///   replayed later.
+///
+/// Rebuild the transcript from it with [`Transcript::after_hello_retry`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClientHello1Hash {
+    suite: CipherSuite,
+    hash: HashOutput,
+}
+
+impl ClientHello1Hash {
+    /// The hash read back from a verified cookie, for `suite`.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::InvalidSuite`] for a suite whose parts do not match;
+    /// [`KeyError::InvalidLength`] when `hash` is not the suite's hash
+    /// length.
+    pub fn new(suite: &'static Tls13Suite, hash: &[u8]) -> Result<Self, KeyError> {
+        suite.validate().map_err(|_| KeyError::InvalidSuite)?;
+        if hash.len() != suite.hash().algorithm().output_len() {
+            return Err(KeyError::length(Input::ClientHello1Hash, hash.len()));
+        }
+        Ok(Self {
+            suite: suite.suite(),
+            hash: HashOutput::new(hash)?,
+        })
+    }
+
+    /// The cipher suite whose hash function made it.
+    pub fn suite(&self) -> CipherSuite {
+        self.suite
+    }
+
+    /// The hash bytes, for the cookie.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.hash.as_bytes()
+    }
+}
+
+impl fmt::Debug for ClientHello1Hash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientHello1Hash")
+            .field("suite", &self.suite)
+            .field("hash", &self.hash)
+            .finish()
+    }
 }
 
 /// The DTLS 1.3 transcript hash (RFC 8446 §4.4.1).
@@ -52,55 +126,67 @@ enum State {
 /// RFC 8446 §4.4.1: after a HelloRetryRequest, ClientHello1 is replaced by
 /// the synthetic message `message_hash (254) || 00 00 Hash.length ||
 /// Hash(ClientHello1)`, followed by the HelloRetryRequest and the rest.
+/// Each path is one call, and the only one that accepts a
+/// HelloRetryRequest:
 ///
-/// - A server that keeps state calls [`Transcript::replace_with_message_hash`]
-///   after adding ClientHello1 and before adding the HelloRetryRequest.
+/// - A server that keeps state adds ClientHello1, then calls
+///   [`Transcript::add_hello_retry_request`], which does the replacement
+///   and adds the HelloRetryRequest.
 /// - A stateless server (RFC 9147 §5.1) puts
-///   [`Transcript::client_hello1_hash`] in the cookie. When ClientHello2
-///   arrives with a valid cookie, it starts a new transcript from that hash
-///   with [`Transcript::from_client_hello1_hash`], adds the
-///   HelloRetryRequest it rebuilds from the cookie, then ClientHello2.
+///   [`Transcript::client_hello1_hash`] in its cookie (see
+///   [`ClientHello1Hash`] for what the cookie must bind). When ClientHello2
+///   arrives with a valid cookie, [`Transcript::after_hello_retry`] starts
+///   the transcript from that hash and the HelloRetryRequest it rebuilt
+///   from the cookie; ClientHello2 comes next.
 ///
-/// Both give the same hash (the tests check it). The transcript starts with
-/// a ClientHello; `message_hash` can only be made by these two calls, never
-/// added as a message.
+/// Both give the same hash (the tests check it). [`Transcript::add`]
+/// refuses a ServerHello that carries the HelloRetryRequest random, a first
+/// message that is not a ClientHello, and `message_hash`.
 pub struct Transcript {
-    hash: &'static dyn Hash,
+    suite: &'static Tls13Suite,
     ctx: Box<dyn HashContext>,
     state: State,
 }
 
 impl Transcript {
     /// An empty transcript with the cipher suite's hash.
-    pub fn new(hash: &'static dyn Hash) -> Self {
+    pub fn new(suite: &'static Tls13Suite) -> Self {
         Self {
-            hash,
-            ctx: hash.start(),
+            suite,
+            ctx: suite.hash().start(),
             state: State::Empty,
         }
     }
 
-    /// The transcript after a HelloRetryRequest, rebuilt from the hash of
-    /// ClientHello1 alone (a stateless server reads it from the cookie,
-    /// RFC 9147 §5.1): it holds the `message_hash` message. Add the
-    /// HelloRetryRequest next, then ClientHello2.
+    /// The transcript of a stateless server after a HelloRetryRequest: the
+    /// `message_hash` of ClientHello1 (from the cookie) followed by the
+    /// HelloRetryRequest (`hello_retry_request` is its body, rebuilt from
+    /// the cookie). Add ClientHello2 next.
     ///
     /// # Errors
     ///
-    /// [`KeyError::InvalidLength`] when `client_hello1_hash` is not the
-    /// length of `hash`'s output.
-    pub fn from_client_hello1_hash(
-        hash: &'static dyn Hash,
-        client_hello1_hash: &[u8],
+    /// [`Misuse::SuiteMismatch`] when `client_hello1_hash` was made for
+    /// another suite; [`Misuse::NotHelloRetryRequest`] when
+    /// `hello_retry_request` does not carry the HelloRetryRequest random.
+    pub fn after_hello_retry(
+        suite: &'static Tls13Suite,
+        client_hello1_hash: &ClientHello1Hash,
+        hello_retry_request: &[u8],
     ) -> Result<Self, KeyError> {
-        let mut t = Self::new(hash);
-        t.start_with_message_hash(client_hello1_hash)?;
+        if client_hello1_hash.suite != suite.suite() {
+            return Err(Misuse::SuiteMismatch.into());
+        }
+        let len = u24(hello_retry_request.len())?;
+        check_hello_retry_request(hello_retry_request)?;
+        let mut t = Self::new(suite);
+        t.start_with_message_hash(client_hello1_hash.as_bytes())?;
+        t.append(HandshakeType::SERVER_HELLO, len, hello_retry_request);
         Ok(t)
     }
 
-    /// The hash function.
-    pub fn algorithm(&self) -> HashAlgorithm {
-        self.hash.algorithm()
+    /// The cipher suite.
+    pub fn suite(&self) -> &'static Tls13Suite {
+        self.suite
     }
 
     /// Adds a handshake message: `msg_type || uint24 length || body`, with
@@ -110,43 +196,45 @@ impl Transcript {
     ///
     /// [`KeyError::InvalidLength`] when `body` is longer than
     /// [`MAX_MESSAGE_LEN`]; [`KeyError::WrongState`] when the first message
-    /// is not a ClientHello, or `msg_type` is `message_hash` (synthetic:
-    /// see [`Transcript::replace_with_message_hash`]).
+    /// is not a ClientHello ([`Misuse::TranscriptStart`]), for
+    /// `message_hash` ([`Misuse::MessageHash`]), and for a ServerHello with
+    /// the HelloRetryRequest random ([`Misuse::HelloRetryRequestViaAdd`]:
+    /// use [`Transcript::add_hello_retry_request`]).
     pub fn add(&mut self, msg_type: HandshakeType, body: &[u8]) -> Result<(), KeyError> {
         let len = u24(body.len())?;
         if msg_type == HandshakeType::MESSAGE_HASH {
-            return Err(KeyError::WrongState(
-                "message_hash is added by replace_with_message_hash",
-            ));
+            return Err(Misuse::MessageHash.into());
+        }
+        if msg_type == HandshakeType::SERVER_HELLO && is_hello_retry_request(body) == Some(true) {
+            return Err(Misuse::HelloRetryRequestViaAdd.into());
         }
         let next = match self.state {
             State::Empty if msg_type == HandshakeType::CLIENT_HELLO => State::ClientHello1,
-            State::Empty => {
-                return Err(KeyError::WrongState(
-                    "the transcript starts with a ClientHello",
-                ));
-            }
+            State::Empty => return Err(Misuse::TranscriptStart.into()),
             State::ClientHello1 | State::Running => State::Running,
         };
-        self.ctx.update(&[msg_type.0]);
-        self.ctx.update(&len);
-        self.ctx.update(body);
+        self.append(msg_type, len, body);
         self.state = next;
         Ok(())
     }
 
+    fn append(&mut self, msg_type: HandshakeType, len: [u8; 3], body: &[u8]) {
+        self.ctx.update(&[msg_type.0]);
+        self.ctx.update(&len);
+        self.ctx.update(body);
+    }
+
     /// Adds a complete TLS-style handshake message: its 4-byte header
-    /// (`msg_type`, `uint24 length`) and body, as RFC 8448 prints them.
+    /// (`msg_type`, `uint24 length`) and body, as RFC 8448 prints them. A
+    /// DTLS message with its 12-byte header is refused (its length field
+    /// does not match).
     ///
     /// # Errors
     ///
     /// [`KeyError::InvalidLength`] when the header is missing or its length
     /// does not match the body; the errors of [`Transcript::add`].
     pub fn add_message(&mut self, message: &[u8]) -> Result<(), KeyError> {
-        let bad = KeyError::InvalidLength {
-            what: "handshake message",
-            len: message.len(),
-        };
+        let bad = KeyError::length(Input::HandshakeMessage, message.len());
         let (header, body) = message.split_first_chunk::<4>().ok_or(bad)?;
         let [t, a, b, c] = *header;
         if u32::from_be_bytes([0, a, b, c]) as usize != body.len() {
@@ -155,53 +243,57 @@ impl Transcript {
         self.add(HandshakeType(t), body)
     }
 
-    /// `Hash(ClientHello1)`, for the cookie of a stateless
+    /// `Hash(ClientHello1)` with its suite, for the cookie of a stateless
     /// HelloRetryRequest (RFC 9147 §5.1).
     ///
     /// # Errors
     ///
-    /// [`KeyError::WrongState`] unless the transcript holds exactly one
-    /// message, a ClientHello.
-    pub fn client_hello1_hash(&self) -> Result<HashOutput, KeyError> {
+    /// [`Misuse::NotAfterClientHello1`] unless the transcript holds exactly
+    /// one message, a ClientHello.
+    pub fn client_hello1_hash(&self) -> Result<ClientHello1Hash, KeyError> {
         if self.state != State::ClientHello1 {
-            return Err(KeyError::WrongState(
-                "the transcript must hold ClientHello1 alone",
-            ));
+            return Err(Misuse::NotAfterClientHello1.into());
         }
-        Ok(self.ctx.current())
+        Ok(ClientHello1Hash {
+            suite: self.suite.suite(),
+            hash: self.ctx.current(),
+        })
     }
 
-    /// Replaces ClientHello1 with the synthetic `message_hash` message
-    /// (RFC 8446 §4.4.1), before the HelloRetryRequest is added:
+    /// Adds a HelloRetryRequest (`body` is the ServerHello body with the
+    /// HelloRetryRequest random), first replacing ClientHello1 with the
+    /// synthetic `message_hash` message (RFC 8446 §4.4.1):
     ///
     /// ```text
-    /// message_hash (254) || 00 00 Hash.length || Hash(ClientHello1)
+    /// message_hash (254) || 00 00 Hash.length || Hash(ClientHello1) || HelloRetryRequest
     /// ```
     ///
     /// # Errors
     ///
-    /// [`KeyError::WrongState`] unless the transcript holds exactly one
-    /// message, a ClientHello (so it can happen once, and only for
-    /// ClientHello1).
-    pub fn replace_with_message_hash(&mut self) -> Result<(), KeyError> {
+    /// [`Misuse::NotAfterClientHello1`] unless the transcript holds exactly
+    /// ClientHello1 (so it happens once); [`Misuse::NotHelloRetryRequest`]
+    /// when `body` does not carry the HelloRetryRequest random. Nothing
+    /// changes on an error.
+    pub fn add_hello_retry_request(&mut self, body: &[u8]) -> Result<(), KeyError> {
+        let len = u24(body.len())?;
         let ch1 = self.client_hello1_hash()?;
-        self.ctx = self.hash.start();
+        check_hello_retry_request(body)?;
+        self.ctx = self.suite.hash().start();
         self.state = State::Empty;
-        self.start_with_message_hash(ch1.as_bytes())
+        self.start_with_message_hash(ch1.as_bytes())?;
+        self.append(HandshakeType::SERVER_HELLO, len, body);
+        Ok(())
     }
 
     fn start_with_message_hash(&mut self, client_hello1_hash: &[u8]) -> Result<(), KeyError> {
-        let len = self.hash.algorithm().output_len();
+        let len = self.suite.hash().algorithm().output_len();
         if client_hello1_hash.len() != len {
-            return Err(KeyError::InvalidLength {
-                what: "ClientHello1 hash",
-                len: client_hello1_hash.len(),
-            });
+            return Err(KeyError::length(
+                Input::ClientHello1Hash,
+                client_hello1_hash.len(),
+            ));
         }
-        debug_assert_eq!(self.state, State::Empty);
-        self.ctx.update(&[HandshakeType::MESSAGE_HASH.0]);
-        self.ctx.update(&u24(len)?);
-        self.ctx.update(client_hello1_hash);
+        self.append(HandshakeType::MESSAGE_HASH, u24(len)?, client_hello1_hash);
         self.state = State::Running;
         Ok(())
     }
@@ -219,10 +311,18 @@ impl Transcript {
     }
 }
 
+fn check_hello_retry_request(body: &[u8]) -> Result<(), KeyError> {
+    match is_hello_retry_request(body) {
+        Some(true) => Ok(()),
+        Some(false) => Err(Misuse::NotHelloRetryRequest.into()),
+        None => Err(KeyError::length(Input::ServerHello, body.len())),
+    }
+}
+
 impl fmt::Debug for Transcript {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Transcript")
-            .field("hash", &self.hash.algorithm())
+            .field("suite", &self.suite.suite())
             .field("state", &self.state)
             .finish_non_exhaustive()
     }
@@ -243,38 +343,46 @@ impl fmt::Debug for Transcript {
 ///
 /// "In cases where the cookie exchange is used, the initial ClientHello and
 /// HelloVerifyRequest MUST NOT be included": start the transcript at
-/// ClientHello2. A HelloVerifyRequest (and a HelloRequest, RFC 5246
-/// §7.4.1.1) is refused.
+/// ClientHello2. The transcript refuses a first message that is not the
+/// client's ClientHello, a second ClientHello, a HelloVerifyRequest or
+/// HelloRequest (RFC 5246 §7.4.1.1), and a `message_seq` that is not greater
+/// than the same sender's previous one (each side counts on its own, RFC
+/// 6347 §4.2.2).
 pub struct Transcript12 {
-    hash: &'static dyn Hash,
+    suite: &'static Tls12Suite,
     ctx: Box<dyn HashContext>,
+    /// The last `message_seq` of the client and of the server.
+    last_seq: [Option<u16>; 2],
 }
 
 impl Transcript12 {
     /// An empty transcript with the PRF hash of the cipher suite.
-    pub fn new(hash: &'static dyn Hash) -> Self {
+    pub fn new(suite: &'static Tls12Suite) -> Self {
         Self {
-            hash,
-            ctx: hash.start(),
+            suite,
+            ctx: suite.hash().start(),
+            last_seq: [None, None],
         }
     }
 
-    /// The hash function.
-    pub fn algorithm(&self) -> HashAlgorithm {
-        self.hash.algorithm()
+    /// The cipher suite.
+    pub fn suite(&self) -> &'static Tls12Suite {
+        self.suite
     }
 
-    /// Adds a handshake message with its `message_seq`, as if sent in one
-    /// fragment.
+    /// Adds a handshake message sent by `sender` with its `message_seq`, as
+    /// if sent in one fragment.
     ///
     /// # Errors
     ///
     /// [`KeyError::InvalidLength`] when `body` is longer than
-    /// [`MAX_MESSAGE_LEN`]; [`KeyError::WrongState`] for a
-    /// HelloVerifyRequest or HelloRequest, which are not part of the
-    /// transcript, or `message_hash` (DTLS 1.3 only).
+    /// [`MAX_MESSAGE_LEN`]; [`KeyError::WrongState`] for
+    /// [`Misuse::TranscriptStart`], [`Misuse::RepeatedClientHello`],
+    /// [`Misuse::NotInTranscript12`] and [`Misuse::SequenceNotIncreasing`].
+    /// Nothing changes on an error.
     pub fn add(
         &mut self,
+        sender: Side,
         msg_type: HandshakeType,
         message_seq: u16,
         body: &[u8],
@@ -286,10 +394,25 @@ impl Transcript12 {
                 | HandshakeType::HELLO_REQUEST
                 | HandshakeType::MESSAGE_HASH
         ) {
-            return Err(KeyError::WrongState(
-                "HelloVerifyRequest, HelloRequest and message_hash are not in the DTLS 1.2 transcript",
-            ));
+            return Err(Misuse::NotInTranscript12.into());
         }
+        let started = self.last_seq != [None, None];
+        let is_client_hello = msg_type == HandshakeType::CLIENT_HELLO;
+        if !started && !(is_client_hello && sender == Side::Client) {
+            return Err(Misuse::TranscriptStart.into());
+        }
+        if started && is_client_hello {
+            return Err(Misuse::RepeatedClientHello.into());
+        }
+        let [client, server] = &mut self.last_seq;
+        let slot = match sender {
+            Side::Client => client,
+            Side::Server => server,
+        };
+        if matches!(*slot, Some(last) if message_seq <= last) {
+            return Err(Misuse::SequenceNotIncreasing.into());
+        }
+        *slot = Some(message_seq);
         self.ctx.update(&[msg_type.0]);
         self.ctx.update(&len);
         self.ctx.update(&message_seq.to_be_bytes());
@@ -315,7 +438,7 @@ impl Transcript12 {
 impl fmt::Debug for Transcript12 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Transcript12")
-            .field("hash", &self.hash.algorithm())
+            .field("suite", &self.suite.suite())
             .finish_non_exhaustive()
     }
 }

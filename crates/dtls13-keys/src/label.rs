@@ -5,7 +5,7 @@ use core::fmt;
 
 use dtls13_crypto::{HashOutput, Hkdf, Secret};
 
-use crate::error::KeyError;
+use crate::error::{Input, KeyError};
 
 /// The longest `HkdfLabel.label`, prefix included (`opaque label<7..255>`,
 /// RFC 8446 §7.1).
@@ -27,10 +27,11 @@ pub const MAX_OUTPUT_LEN: usize = u16::MAX as usize;
 /// "dtls13". This ensures key separation between DTLS 1.3 and TLS 1.3.
 /// Note that there is no trailing space".
 ///
-/// Both prefixes are six bytes. Only these two exist, so the type has no
-/// public constructor: [`LabelPrefix::DTLS13`] for DTLS 1.3, and
-/// [`LabelPrefix::TLS13`] to check this crate against the TLS 1.3 test
-/// vectors of RFC 8448.
+/// The type has no public constructor. [`LabelPrefix::DTLS13`] is the only
+/// prefix a DTLS connection uses. `LabelPrefix::TLS13` (`"tls13 "`, also six
+/// bytes) exists only with the feature `tls13-prefix`, to check this crate
+/// against the TLS 1.3 test vectors of RFC 8448; it is not in the default
+/// API so that a DTLS connection cannot be built with it by mistake.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LabelPrefix(&'static [u8]);
 
@@ -40,8 +41,10 @@ impl LabelPrefix {
     pub const DTLS13: Self = Self(b"dtls13");
 
     /// `"tls13 "`, six bytes with a trailing space: TLS 1.3 (RFC 8446
-    /// §7.1). For the RFC 8448 test vectors; a DTLS connection never uses
-    /// it.
+    /// §7.1). Only for checking against the RFC 8448 test vectors (feature
+    /// `tls13-prefix`); a DTLS connection must never use it.
+    #[cfg(any(test, feature = "tls13-prefix"))]
+    #[cfg_attr(docsrs, doc(cfg(feature = "tls13-prefix")))]
     pub const TLS13: Self = Self(b"tls13 ");
 
     /// The prefix bytes.
@@ -145,10 +148,7 @@ pub fn hkdf_expand_label_secret(
     let (length, label_len, context_len) = hkdf_label_header(prefix, label, context, len)?;
     check_prk(hkdf, secret)?;
     if len == 0 || len > dtls13_crypto::MAX_HASH_LEN {
-        return Err(KeyError::InvalidLength {
-            what: "derived secret",
-            len,
-        });
+        return Err(KeyError::length(Input::DerivedSecret, len));
     }
     let info: [&[u8]; 6] = [
         &length,
@@ -186,10 +186,10 @@ pub fn derive_secret(
 ) -> Result<Secret, KeyError> {
     let hash_len = hkdf.hash().output_len();
     if transcript_hash.len() != hash_len {
-        return Err(KeyError::InvalidLength {
-            what: "transcript hash",
-            len: transcript_hash.len(),
-        });
+        return Err(KeyError::length(
+            Input::TranscriptHash,
+            transcript_hash.len(),
+        ));
     }
     hkdf_expand_label_secret(
         hkdf,
@@ -206,10 +206,7 @@ pub fn derive_secret(
 /// gives the same error whatever the provider.
 fn check_prk(hkdf: &dyn Hkdf, secret: &Secret) -> Result<(), KeyError> {
     if secret.len() < hkdf.hash().output_len() {
-        return Err(KeyError::InvalidLength {
-            what: "HKDF PRK",
-            len: secret.len(),
-        });
+        return Err(KeyError::length(Input::Prk, secret.len()));
     }
     Ok(())
 }

@@ -8,7 +8,8 @@
 //!   (§7.5). Start with [`KeySchedule`].
 //! - **Transcript**: [`Transcript`] for DTLS 1.3 (TLS-style messages
 //!   without the DTLS fields, RFC 9147 §5.2; the HelloRetryRequest
-//!   `message_hash`, RFC 8446 §4.4.1, also for a stateless server) and
+//!   `message_hash`, RFC 8446 §4.4.1, also for a stateless server, whose
+//!   cookie must bind what [`ClientHello1Hash`] lists) and
 //!   [`Transcript12`] for DTLS 1.2 (with the DTLS fields, RFC 6347
 //!   §4.2.6).
 //! - **DTLS 1.2**: the PRF ([`prf_tls12`], RFC 5246 §5), the extended master
@@ -32,15 +33,18 @@
 //! let suite = &aws_lc_rs::TLS13_AES_128_GCM_SHA256;
 //! # let (client_hello, server_hello, encrypted_extensions) = (&[0u8; 4][..], &[1u8; 4][..], &[2u8; 4][..]);
 //! # let shared = SharedSecret::new(&[7; 32])?;
-//! let mut transcript = Transcript::new(suite.hash());
+//! let mut transcript = Transcript::new(suite);
 //! transcript.add(HandshakeType::CLIENT_HELLO, client_hello)?;
 //! transcript.add(HandshakeType::SERVER_HELLO, server_hello)?;
 //!
 //! let schedule = KeySchedule::new(suite, LabelPrefix::DTLS13)?;
 //! let (schedule, handshake) = schedule.into_handshake(&shared, &transcript.current())?;
-//! let (write, read) = handshake.into_write_read(Side::Server);
-//! let write_keys = write.keys()?; // epoch 2: an AEAD key and an sn_key mask
+//! let (mut write, read) = handshake.into_write_read(Side::Server);
+//! // epoch 2: an AEAD key and an sn_key mask, given out once; keep them
+//! // for the whole epoch, retransmissions included
+//! let write_keys = write.write_keys()?;
 //! assert_eq!(write_keys.epoch, 2);
+//! let read_keys = read.read_keys()?; // open only, any number of times
 //!
 //! transcript.add(HandshakeType::ENCRYPTED_EXTENSIONS, encrypted_extensions)?;
 //! // ... Certificate, CertificateVerify
@@ -53,16 +57,33 @@
 //! assert_eq!(next.epoch(), 4);
 //! let mut srtp = [0u8; 60];
 //! exporter.export(b"EXTRACTOR-dtls_srtp", b"", &mut srtp)?;
-//! # let _ = read;
+//! # let _ = read_keys;
 //! # Ok(()) }
 //! ```
+//!
+//! # Features
+//!
+//! Neither is on by default; both are for tests and debugging only.
+//!
+//! - `dangerous-keylog`: `dangerous_secret()` (read a secret's bytes, for
+//!   NSS key logs) and `dangerous_from_secret()` (build a secret from its
+//!   bytes) on [`TrafficSecret`], [`Exporter`] and [`MasterSecret12`].
+//!   Without it, secrets can neither leave the crate nor be injected, so a
+//!   secret cannot be duplicated and gives out its sealing keys once.
+//! - `tls13-prefix`: `LabelPrefix::TLS13` (`"tls13 "`), to check the
+//!   schedule against the TLS 1.3 vectors of RFC 8448. A DTLS connection
+//!   must never use it.
 //!
 //! # Secrets
 //!
 //! Every secret is a [`Secret`](dtls13_crypto::Secret) (wiped on drop,
 //! never in `Debug`, no `==`) held in a `Box`, so that moving the types of
-//! this crate moves a pointer, not the bytes. Key bytes are derived into
-//! wiped buffers and handed straight to the provider. Finished values are
+//! this crate moves a pointer, not the bytes. No type holding a secret is
+//! `Clone`. Key bytes are derived into wiped buffers and handed straight to
+//! the provider. Sealing keys come out once per secret ([`WriteKeys`],
+//! [`Tls12Keys`]), so the AEAD key's sequence number check covers every
+//! nonce of the epoch; opening keys ([`ReadKeys`], [`OpenKey`]) cannot
+//! seal. Finished values are
 //! compared with the provider's constant-time comparison
 //! ([`TrafficSecret::verify_finished`], [`MasterSecret12::verify_finished`]).
 //! docs/DESIGN.md §5.6 lists what cannot be wiped (copies left on the stack
@@ -104,22 +125,24 @@
 )]
 
 mod error;
+mod keys;
 mod label;
 mod schedule;
 mod tls12;
 mod transcript;
 
-pub use error::KeyError;
+pub use error::{Input, KeyError, Misuse};
+pub use keys::{OpenKey, ReadKeys, WriteKeys};
 pub use label::{
     LabelPrefix, MAX_CONTEXT_LEN, MAX_LABEL_LEN, MAX_OUTPUT_LEN, derive_secret, hkdf_expand_label,
     hkdf_expand_label_secret,
 };
 pub use schedule::{
     EPOCH_APPLICATION, EPOCH_HANDSHAKE, Exporter, HandshakeSchedule, KeySchedule, Side,
-    TrafficKeys, TrafficSecret, TrafficSecrets,
+    TrafficSecret, TrafficSecrets,
 };
 pub use tls12::{
     MASTER_SECRET_LEN, MAX_EXPORTER_CONTEXT_LEN, MasterSecret12, Tls12Keys, VERIFY_DATA_LEN,
     prf_tls12,
 };
-pub use transcript::{MAX_MESSAGE_LEN, Transcript, Transcript12};
+pub use transcript::{ClientHello1Hash, MAX_MESSAGE_LEN, Transcript, Transcript12};

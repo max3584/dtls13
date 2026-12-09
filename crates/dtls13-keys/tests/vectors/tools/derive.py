@@ -30,6 +30,10 @@ import sys
 
 HASHES = {"sha256": hashlib.sha256, "sha384": hashlib.sha384}
 
+# RFC 8446 §4.1.3: SHA-256("HelloRetryRequest")
+HRR_RANDOM = hashlib.sha256(b"HelloRetryRequest").digest()
+assert HRR_RANDOM.hex() == "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
+
 
 def hx(b):
     return b.hex()
@@ -259,7 +263,10 @@ def vectors13():
         msgs = []
         if retry:
             msgs.append(("client_hello1", 1, body("ClientHello1", 180)))
-            msgs.append(("hello_retry_request", 2, body("HelloRetryRequest", 90)))
+            # legacy_version and the HelloRetryRequest random (RFC 8446
+            # §4.1.3), then filler
+            msgs.append(("hello_retry_request", 2,
+                         bytes.fromhex("fefd") + HRR_RANDOM + body("HelloRetryRequest", 56)))
         msgs += [
             ("client_hello", 1, body(f"ClientHello {name}", 230)),
             ("server_hello", 2, body(f"ServerHello {name}", 90)),

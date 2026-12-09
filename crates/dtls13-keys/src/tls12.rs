@@ -9,7 +9,8 @@ use dtls13_crypto::{
 };
 use zeroize::Zeroizing;
 
-use crate::error::KeyError;
+use crate::error::{Input, KeyError, Misuse};
+use crate::keys::OpenKey;
 use crate::label::MAX_OUTPUT_LEN;
 use crate::schedule::Side;
 
@@ -73,10 +74,7 @@ pub fn prf_tls12(
     }
     let block_len = hmac.tag_len();
     if block_len == 0 {
-        return Err(KeyError::InvalidLength {
-            what: "HMAC output",
-            len: 0,
-        });
+        return Err(KeyError::length(Input::HmacOutput, 0));
     }
     let key = hmac.with_key(secret);
     // The message parts: [A(i)] + label + seed. The slots hold references,
@@ -96,10 +94,7 @@ pub fn prf_tls12(
         let bytes = block
             .as_bytes()
             .get(..chunk.len())
-            .ok_or(KeyError::InvalidLength {
-                what: "HMAC output",
-                len: block.len(),
-            })?;
+            .ok_or(KeyError::length(Input::HmacOutput, block.len()))?;
         chunk.copy_from_slice(bytes);
         a = key.sign(&[a.as_bytes()]);
     }
@@ -110,14 +105,11 @@ fn check_suite(suite: &Tls12Suite) -> Result<(), KeyError> {
     suite.validate().map_err(|_| KeyError::InvalidSuite)
 }
 
-fn check_hash(suite: &Tls12Suite, hash: &HashOutput, what: &'static str) -> Result<(), KeyError> {
+fn check_hash(suite: &Tls12Suite, hash: &HashOutput) -> Result<(), KeyError> {
     if hash.len() == suite.hash().algorithm().output_len() {
         Ok(())
     } else {
-        Err(KeyError::InvalidLength {
-            what,
-            len: hash.len(),
-        })
+        Err(KeyError::length(Input::TranscriptHash, hash.len()))
     }
 }
 
@@ -136,6 +128,7 @@ fn check_hash(suite: &Tls12Suite, hash: &HashOutput, what: &'static str) -> Resu
 pub struct MasterSecret12 {
     suite: &'static Tls12Suite,
     secret: Box<Secret>,
+    keys_taken: bool,
 }
 
 impl MasterSecret12 {
@@ -161,7 +154,7 @@ impl MasterSecret12 {
         session_hash: &HashOutput,
     ) -> Result<Self, KeyError> {
         check_suite(suite)?;
-        check_hash(suite, session_hash, "session_hash")?;
+        check_hash(suite, session_hash)?;
         let mut ms = Zeroizing::new([0u8; MASTER_SECRET_LEN]);
         prf_tls12(
             suite.hmac(),
@@ -173,28 +166,35 @@ impl MasterSecret12 {
         Ok(Self {
             suite,
             secret: Box::new(Secret::new(ms.as_slice())?),
+            keys_taken: false,
         })
     }
 
-    /// A master secret from its 48 bytes, for tests and for reading key
-    /// logs (`CLIENT_RANDOM` lines); a connection derives it with
-    /// [`MasterSecret12::extended`].
+    /// A master secret from its 48 bytes.
+    ///
+    /// **Dangerous**: only for tests and for reading key logs
+    /// (`CLIENT_RANDOM` lines). A master secret built this way can be built
+    /// again, so its sealing keys can exist twice. A connection derives it
+    /// with [`MasterSecret12::extended`].
     ///
     /// # Errors
     ///
     /// [`KeyError::InvalidSuite`] for a suite whose parts do not match;
     /// [`KeyError::InvalidLength`] when `secret` is not 48 bytes.
-    pub fn from_secret(suite: &'static Tls12Suite, secret: Secret) -> Result<Self, KeyError> {
+    #[cfg(feature = "dangerous-keylog")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "dangerous-keylog")))]
+    pub fn dangerous_from_secret(
+        suite: &'static Tls12Suite,
+        secret: Secret,
+    ) -> Result<Self, KeyError> {
         check_suite(suite)?;
         if secret.len() != MASTER_SECRET_LEN {
-            return Err(KeyError::InvalidLength {
-                what: "master secret",
-                len: secret.len(),
-            });
+            return Err(KeyError::length(Input::Secret, secret.len()));
         }
         Ok(Self {
             suite,
             secret: Box::new(secret),
+            keys_taken: false,
         })
     }
 
@@ -204,7 +204,11 @@ impl MasterSecret12 {
     }
 
     /// The master secret, for key logging only.
-    pub fn secret(&self) -> &Secret {
+    ///
+    /// **Dangerous**: whoever has it can derive every key of the session.
+    #[cfg(feature = "dangerous-keylog")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "dangerous-keylog")))]
+    pub fn dangerous_secret(&self) -> &Secret {
         &self.secret
     }
 
@@ -218,7 +222,8 @@ impl MasterSecret12 {
         )
     }
 
-    /// The record protection keys of both directions (RFC 5246 §6.3):
+    /// The record protection keys of the session for the endpoint `local`
+    /// (RFC 5246 §6.3), once:
     ///
     /// ```text
     /// key_block = PRF(master_secret, "key expansion", server_random + client_random)
@@ -231,40 +236,47 @@ impl MasterSecret12 {
     /// (RFC 5288 §3), the 12-byte XOR IV for ChaCha20-Poly1305 (RFC 7905
     /// §2). The key bytes never leave this call.
     ///
+    /// The sealing key is given out once: a second one would start its
+    /// sequence number check afresh and could reuse a nonce. Keep the
+    /// [`Tls12Keys`] for the whole session (DTLS 1.2 has no key update).
+    ///
     /// # Errors
     ///
-    /// [`KeyError::Crypto`] when the provider refuses a key.
+    /// [`Misuse::WriteKeysTaken`] on the second call; [`KeyError::Crypto`]
+    /// when the provider refuses a key.
     pub fn key_block(
-        &self,
+        &mut self,
+        local: Side,
         client_random: &[u8; 32],
         server_random: &[u8; 32],
     ) -> Result<Tls12Keys, KeyError> {
+        if self.keys_taken {
+            return Err(Misuse::WriteKeysTaken.into());
+        }
         let key_len = self.suite.aead().id().key_len();
         let iv_len = self.suite.fixed_iv_len();
+        let bad = KeyError::length(Input::KeyMaterial, key_len);
         let total = key_len
             .checked_add(iv_len)
             .and_then(|n| n.checked_mul(2))
-            .ok_or(KeyError::InvalidLength {
-                what: "key block",
-                len: usize::MAX,
-            })?;
+            .ok_or(bad)?;
         let mut buf = Zeroizing::new([0u8; MAX_KEY_BLOCK_LEN]);
-        let block = buf.get_mut(..total).ok_or(KeyError::InvalidLength {
-            what: "key block",
-            len: total,
-        })?;
+        let block = buf.get_mut(..total).ok_or(bad)?;
         self.prf(b"key expansion", &[server_random, client_random], block)?;
-        let bad = KeyError::InvalidLength {
-            what: "key block",
-            len: total,
-        };
         let (client_key, rest) = block.split_at_checked(key_len).ok_or(bad)?;
         let (server_key, rest) = rest.split_at_checked(key_len).ok_or(bad)?;
         let (client_iv, server_iv) = rest.split_at_checked(iv_len).ok_or(bad)?;
         let aead = self.suite.aead();
+        let client = aead.new_key(client_key, self.suite.nonce_mode(client_iv)?)?;
+        let server = aead.new_key(server_key, self.suite.nonce_mode(server_iv)?)?;
+        let (write, read) = match local {
+            Side::Client => (client, server),
+            Side::Server => (server, client),
+        };
+        self.keys_taken = true;
         Ok(Tls12Keys {
-            client_write: aead.new_key(client_key, self.suite.nonce_mode(client_iv)?)?,
-            server_write: aead.new_key(server_key, self.suite.nonce_mode(server_iv)?)?,
+            write,
+            read: OpenKey::new(read),
         })
     }
 
@@ -287,7 +299,7 @@ impl MasterSecret12 {
         sender: Side,
         handshake_hash: &HashOutput,
     ) -> Result<Tag, KeyError> {
-        check_hash(self.suite, handshake_hash, "handshake hash")?;
+        check_hash(self.suite, handshake_hash)?;
         let label: &[u8] = match sender {
             Side::Client => b"client finished",
             Side::Server => b"server finished",
@@ -333,9 +345,10 @@ impl MasterSecret12 {
     ///
     /// # Errors
     ///
-    /// [`KeyError::InvalidLabel`] for an empty label or one of the PRF
-    /// labels the protocol uses ("client finished", "server finished",
-    /// "master secret", "key expansion", "extended master secret");
+    /// [`KeyError::InvalidLabel`] for an empty label;
+    /// [`KeyError::ReservedLabel`] for one of the PRF labels the protocol
+    /// uses ("client finished", "server finished", "master secret", "key
+    /// expansion", "extended master secret");
     /// [`KeyError::ContextTooLong`] past 65535 bytes;
     /// [`KeyError::OutputTooLong`] past 65535 bytes.
     pub fn export(
@@ -346,8 +359,11 @@ impl MasterSecret12 {
         context: Option<&[u8]>,
         out: &mut [u8],
     ) -> Result<(), KeyError> {
-        if label.is_empty() || RESERVED_LABELS.contains(&label) {
-            return Err(KeyError::InvalidLabel { len: label.len() });
+        if label.is_empty() {
+            return Err(KeyError::InvalidLabel { len: 0 });
+        }
+        if RESERVED_LABELS.contains(&label) {
+            return Err(KeyError::ReservedLabel);
         }
         match context {
             None => self.prf(label, &[client_random, server_random], out),
@@ -369,23 +385,14 @@ impl fmt::Debug for MasterSecret12 {
     }
 }
 
-/// The DTLS 1.2 record protection keys of both directions, built by the
+/// The DTLS 1.2 record protection keys of one endpoint, built by the
 /// crypto provider from the key block.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Tls12Keys {
-    /// `client_write_key` with `client_write_IV`.
-    pub client_write: Box<dyn AeadKey>,
-    /// `server_write_key` with `server_write_IV`.
-    pub server_write: Box<dyn AeadKey>,
-}
-
-impl Tls12Keys {
-    /// The keys as `(write, read)` for the endpoint `local`.
-    pub fn into_write_read(self, local: Side) -> (Box<dyn AeadKey>, Box<dyn AeadKey>) {
-        match local {
-            Side::Client => (self.client_write, self.server_write),
-            Side::Server => (self.server_write, self.client_write),
-        }
-    }
+    /// This endpoint's write key with its write IV: seals by `epoch || seq`
+    /// (RFC 5288 §3, RFC 7905 §2).
+    pub write: Box<dyn AeadKey>,
+    /// The peer's write key, open only.
+    pub read: OpenKey,
 }

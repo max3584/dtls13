@@ -111,7 +111,7 @@ fn message(steps: &Steps, role: &str, prefix: &str, nth: usize, field: &str) -> 
 /// Seals the record of a "send ... record" step and compares it with the
 /// RFC's `complete record`: header as AAD, `payload || content type` as
 /// the TLSInnerPlaintext (RFC 8446 §5.2).
-fn check_record(record: &Record, keys: &TrafficKeys, seq: u64, content_type: u8) {
+fn check_record(record: &Record, keys: &WriteKeys, seq: u64, content_type: u8) {
     let complete = record.hex("complete_record");
     assert_eq!(
         complete[0], 0x17,
@@ -127,8 +127,9 @@ fn check_record(record: &Record, keys: &TrafficKeys, seq: u64, content_type: u8)
         "{}",
         record.comment
     );
+    let mut buf = ciphertext.to_vec();
     assert_eq!(
-        open(keys.aead.as_ref(), seq, header, ciphertext).unwrap(),
+        keys.aead.open_in_place(seq, header, &mut buf).unwrap(),
         inner
     );
 }
@@ -157,7 +158,7 @@ fn s3_simple_handshake_through_the_api() {
     let sfin = message(&s, "server", "construct a Finished", 0, "Finished");
     let cfin = message(&s, "client", "construct a Finished", 0, "Finished");
 
-    let mut t = Transcript::new(suite().hash());
+    let mut t = Transcript::new(suite());
     t.add_message(&ch).unwrap();
     t.add_message(&sh).unwrap();
     let hello_hash = t.current();
@@ -167,10 +168,13 @@ fn s3_simple_handshake_through_the_api() {
     let shared =
         SharedSecret::new(&s.field("server", "extract secret \"handshake\"", 0, "IKM")).unwrap();
     let schedule = KeySchedule::new(suite(), LabelPrefix::TLS13).unwrap();
-    let (schedule, hs) = schedule.into_handshake(&shared, &hello_hash).unwrap();
-    assert_eq!(hs.client.secret().secret_bytes(), c_hs.hex("expanded"));
+    let (schedule, mut hs) = schedule.into_handshake(&shared, &hello_hash).unwrap();
     assert_eq!(
-        hs.server.secret().secret_bytes(),
+        hs.client.dangerous_secret().secret_bytes(),
+        c_hs.hex("expanded")
+    );
+    assert_eq!(
+        hs.server.dangerous_secret().secret_bytes(),
         s.field(
             "server",
             "derive secret \"tls13 s hs traffic\"",
@@ -183,8 +187,11 @@ fn s3_simple_handshake_through_the_api() {
 
     // server handshake keys: the RFC's key and iv, and its encrypted flight
     let keys_step = s.find("server", "derive write traffic keys for handshake data", 0);
-    assert_eq!(keys_step.hex("PRK"), hs.server.secret().secret_bytes());
-    let server_hs_keys = hs.server.keys().unwrap();
+    assert_eq!(
+        keys_step.hex("PRK"),
+        hs.server.dangerous_secret().secret_bytes()
+    );
+    let server_hs_keys = hs.server.write_keys().unwrap();
     assert_eq!(server_hs_keys.epoch, 2);
 
     t.add_message(&ee).unwrap();
@@ -222,15 +229,18 @@ fn s3_simple_handshake_through_the_api() {
     // record 0 of the client is its plaintext ClientHello
     check_record(
         s.find("client", "send handshake record", 1),
-        &hs.client.keys().unwrap(),
+        &hs.client.write_keys().unwrap(),
         0,
         0x16,
     );
 
-    let (app, exporter) = schedule.into_application(&handshake_hash).unwrap();
-    assert_eq!(app.client.secret().secret_bytes(), c_ap.hex("expanded"));
+    let (mut app, exporter) = schedule.into_application(&handshake_hash).unwrap();
     assert_eq!(
-        app.server.secret().secret_bytes(),
+        app.client.dangerous_secret().secret_bytes(),
+        c_ap.hex("expanded")
+    );
+    assert_eq!(
+        app.server.dangerous_secret().secret_bytes(),
         s.field(
             "server",
             "derive secret \"tls13 s ap traffic\"",
@@ -239,7 +249,7 @@ fn s3_simple_handshake_through_the_api() {
         )
     );
     assert_eq!(
-        exporter.secret().secret_bytes(),
+        exporter.dangerous_secret().secret_bytes(),
         s.field(
             "server",
             "derive secret \"tls13 exp master\"",
@@ -259,8 +269,8 @@ fn s3_simple_handshake_through_the_api() {
 
     // application records: NewSessionTicket (server, seq 0), data both
     // ways, the alerts
-    let server_app = app.server.keys().unwrap();
-    let client_app = app.client.keys().unwrap();
+    let server_app = app.server.write_keys().unwrap();
+    let client_app = app.client.write_keys().unwrap();
     check_record(
         s.find("server", "send handshake record", 2),
         &server_app,
@@ -330,42 +340,47 @@ fn s5_hello_retry_request_transcript_and_schedule() {
     let c_hs = s.find("server", "derive secret \"tls13 c hs traffic\"", 0);
     let expected_hello_hash = c_hs.hex("hash");
 
-    // stateful: replace ClientHello1 in place
-    let mut t = Transcript::new(suite().hash());
+    // stateful: ClientHello1, then the HelloRetryRequest in one step
+    let mut t = Transcript::new(suite());
     t.add_message(&ch1).unwrap();
     let ch1_hash = t.client_hello1_hash().unwrap();
-    assert_eq!(ch1_hash, suite().hash().hash(&ch1));
-    t.replace_with_message_hash().unwrap();
-    t.add_message(&hrr).unwrap();
+    assert_eq!(ch1_hash.as_bytes(), suite().hash().hash(&ch1).as_bytes());
+    assert_eq!(ch1_hash.suite(), suite().suite());
+    // the HelloRetryRequest cannot go in as a plain message
+    assert_eq!(
+        t.add_message(&hrr),
+        Err(KeyError::WrongState(Misuse::HelloRetryRequestViaAdd))
+    );
+    t.add_hello_retry_request(&hrr[4..]).unwrap();
     t.add_message(&ch2).unwrap();
     t.add_message(&sh).unwrap();
     assert_eq!(t.current().as_bytes(), expected_hello_hash);
 
-    // stateless: the server kept only Hash(ClientHello1) in the cookie
-    let mut stateless =
-        Transcript::from_client_hello1_hash(suite().hash(), ch1_hash.as_bytes()).unwrap();
-    stateless.add_message(&hrr).unwrap();
+    // stateless: the server kept only Hash(ClientHello1) and the suite in
+    // the cookie, and rebuilt the HelloRetryRequest
+    let restored = ClientHello1Hash::new(suite(), ch1_hash.as_bytes()).unwrap();
+    let mut stateless = Transcript::after_hello_retry(suite(), &restored, &hrr[4..]).unwrap();
     stateless.add_message(&ch2).unwrap();
     stateless.add_message(&sh).unwrap();
     assert_eq!(stateless.current(), t.current());
 
     // without the replacement the hash differs (the test would catch a
     // transcript that forgot message_hash)
-    let mut plain = Transcript::new(suite().hash());
-    for m in [&ch1, &hrr, &ch2, &sh] {
-        plain.add_message(m).unwrap();
-    }
-    assert_ne!(plain.current().as_bytes(), expected_hello_hash);
+    let plain = suite().hash().hash(&[&ch1[..], &hrr, &ch2, &sh].concat());
+    assert_ne!(plain.as_bytes(), expected_hello_hash);
 
     let shared =
         SharedSecret::new(&s.field("server", "extract secret \"handshake\"", 0, "IKM")).unwrap();
-    let (schedule, hs) = KeySchedule::new(suite(), LabelPrefix::TLS13)
+    let (schedule, mut hs) = KeySchedule::new(suite(), LabelPrefix::TLS13)
         .unwrap()
         .into_handshake(&shared, &t.current())
         .unwrap();
-    assert_eq!(hs.client.secret().secret_bytes(), c_hs.hex("expanded"));
     assert_eq!(
-        hs.server.secret().secret_bytes(),
+        hs.client.dangerous_secret().secret_bytes(),
+        c_hs.hex("expanded")
+    );
+    assert_eq!(
+        hs.server.dangerous_secret().secret_bytes(),
         s.field(
             "server",
             "derive secret \"tls13 s hs traffic\"",
@@ -389,7 +404,7 @@ fn s5_hello_retry_request_transcript_and_schedule() {
     // the server's records: HelloRetryRequest, ServerHello, then the flight
     check_record(
         s.find("server", "send handshake record", 2),
-        &hs.server.keys().unwrap(),
+        &hs.server.write_keys().unwrap(),
         0,
         0x16,
     );
@@ -402,15 +417,18 @@ fn s5_hello_retry_request_transcript_and_schedule() {
     // the client's records: ClientHello1, ClientHello2, then Finished
     check_record(
         s.find("client", "send handshake record", 2),
-        &hs.client.keys().unwrap(),
+        &hs.client.write_keys().unwrap(),
         0,
         0x16,
     );
 
-    let (app, exporter) = schedule.into_application(&handshake_hash).unwrap();
-    assert_eq!(app.client.secret().secret_bytes(), c_ap.hex("expanded"));
+    let (mut app, exporter) = schedule.into_application(&handshake_hash).unwrap();
     assert_eq!(
-        app.server.secret().secret_bytes(),
+        app.client.dangerous_secret().secret_bytes(),
+        c_ap.hex("expanded")
+    );
+    assert_eq!(
+        app.server.dangerous_secret().secret_bytes(),
         s.field(
             "server",
             "derive secret \"tls13 s ap traffic\"",
@@ -419,7 +437,7 @@ fn s5_hello_retry_request_transcript_and_schedule() {
         )
     );
     assert_eq!(
-        exporter.secret().secret_bytes(),
+        exporter.dangerous_secret().secret_bytes(),
         s.field(
             "server",
             "derive secret \"tls13 exp master\"",
@@ -432,8 +450,8 @@ fn s5_hello_retry_request_transcript_and_schedule() {
         t.current().as_bytes(),
         s.field("client", "derive secret \"tls13 res master\"", 0, "hash")
     );
-    let client_app = app.client.keys().unwrap();
-    let server_app = app.server.keys().unwrap();
+    let client_app = app.client.write_keys().unwrap();
+    let server_app = app.server.write_keys().unwrap();
     // §5 ends with an alert from each side, the first application records
     check_record(
         s.find("client", "send alert record", 0),

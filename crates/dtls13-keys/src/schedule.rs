@@ -4,12 +4,13 @@
 use core::fmt;
 
 use dtls13_crypto::{
-    AeadKey, CryptoProvider, HashOutput, MAX_HASH_LEN, NONCE_LEN, NonceMode, Secret, SharedSecret,
-    SnMaskKey, Tag, Tls13Suite,
+    CryptoProvider, HashOutput, MAX_HASH_LEN, NONCE_LEN, NonceMode, Secret, SharedSecret, Tag,
+    Tls13Suite,
 };
 use zeroize::Zeroizing;
 
-use crate::error::KeyError;
+use crate::error::{Input, KeyError, Misuse};
+use crate::keys::{OpenKey, ReadKeys, WriteKeys};
 use crate::label::{LabelPrefix, derive_secret, hkdf_expand_label, hkdf_expand_label_secret};
 
 /// The DTLS 1.3 epoch of the handshake traffic keys (RFC 9147 §6.1).
@@ -50,14 +51,11 @@ fn hash_len(suite: &Tls13Suite) -> usize {
     suite.hash().algorithm().output_len()
 }
 
-fn check_hash(suite: &Tls13Suite, hash: &HashOutput, what: &'static str) -> Result<(), KeyError> {
+fn check_hash(suite: &Tls13Suite, hash: &HashOutput) -> Result<(), KeyError> {
     if hash.len() == hash_len(suite) {
         Ok(())
     } else {
-        Err(KeyError::InvalidLength {
-            what,
-            len: hash.len(),
-        })
+        Err(KeyError::length(Input::TranscriptHash, hash.len()))
     }
 }
 
@@ -66,10 +64,9 @@ fn check_hash(suite: &Tls13Suite, hash: &HashOutput, what: &'static str) -> Resu
 fn zeros(suite: &Tls13Suite) -> Result<&'static [u8], KeyError> {
     const ZEROS: [u8; MAX_HASH_LEN] = [0; MAX_HASH_LEN];
     let len = hash_len(suite);
-    ZEROS.get(..len).ok_or(KeyError::InvalidLength {
-        what: "hash length",
-        len,
-    })
+    ZEROS
+        .get(..len)
+        .ok_or(KeyError::length(Input::TranscriptHash, len))
 }
 
 /// `Derive-Secret(secret, "derived", "")`, the salt of the next stage.
@@ -151,7 +148,7 @@ impl KeySchedule {
             prefix,
             early_secret,
         } = self;
-        check_hash(suite, hello_hash, "ClientHello..ServerHello hash")?;
+        check_hash(suite, hello_hash)?;
         let hkdf = suite.hkdf();
         let salt = derived(suite, prefix, &early_secret)?;
         drop(early_secret);
@@ -235,7 +232,7 @@ impl HandshakeSchedule {
             prefix,
             handshake_secret,
         } = self;
-        check_hash(suite, handshake_hash, "ClientHello..server Finished hash")?;
+        check_hash(suite, handshake_hash)?;
         let salt = derived(suite, prefix, &handshake_secret)?;
         drop(handshake_secret);
         let master_secret = Box::new(
@@ -315,10 +312,28 @@ impl TrafficSecrets {
 /// A traffic secret of one direction and one epoch: a handshake traffic
 /// secret (epoch 2) or an application traffic secret (epoch 3 and later).
 ///
-/// It gives the record protection keys of its epoch ([`TrafficSecret::keys`]),
-/// the next application traffic secret after a KeyUpdate
-/// ([`TrafficSecret::into_next`]), and, for a handshake traffic secret, the
-/// Finished value ([`TrafficSecret::finished_verify_data`]).
+/// It gives the record protection keys of its epoch, the next application
+/// traffic secret after a KeyUpdate ([`TrafficSecret::into_next`]), and, for
+/// a handshake traffic secret, the Finished value
+/// ([`TrafficSecret::finished_verify_data`]).
+///
+/// # Keys
+///
+/// - [`TrafficSecret::write_keys`] gives the sealing keys **once**. The
+///   AEAD key refuses a sequence number it has already sealed, but only
+///   for itself: a second key object from the same secret would start its
+///   check afresh and could reuse a nonce. Keep the [`WriteKeys`] for the
+///   whole epoch, retransmissions included.
+/// - [`TrafficSecret::read_keys`] gives opening keys as often as needed
+///   (the record layer keeps old read keys after a KeyUpdate, RFC 9147
+///   §8). They cannot seal.
+///
+/// Call `write_keys` on the secret this endpoint writes with and
+/// `read_keys` on the peer's ([`TrafficSecrets::into_write_read`]).
+///
+/// The type is not `Clone`, and its bytes cannot be read or injected
+/// without the feature `dangerous-keylog`, so each secret gives at most one
+/// sealing key.
 ///
 /// Wiped on drop. `Debug` shows the suite, prefix and epoch only.
 pub struct TrafficSecret {
@@ -326,6 +341,7 @@ pub struct TrafficSecret {
     prefix: LabelPrefix,
     secret: Box<Secret>,
     epoch: u64,
+    write_taken: bool,
 }
 
 impl TrafficSecret {
@@ -337,33 +353,27 @@ impl TrafficSecret {
         transcript_hash: &HashOutput,
         epoch: u64,
     ) -> Result<Self, KeyError> {
-        Ok(Self {
-            suite,
-            prefix,
-            secret: Box::new(derive_secret(
-                suite.hkdf(),
-                prefix,
-                stage_secret,
-                label,
-                transcript_hash,
-            )?),
-            epoch,
-        })
+        let secret = derive_secret(suite.hkdf(), prefix, stage_secret, label, transcript_hash)?;
+        Ok(Self::from_parts(suite, prefix, secret, epoch))
     }
 
-    /// A traffic secret from its bytes, for an epoch: 2 for a handshake
-    /// traffic secret, 3 or more for an application traffic secret.
-    ///
-    /// For tests and for reading key logs; a connection gets its secrets
-    /// from [`KeySchedule`].
-    ///
-    /// # Errors
-    ///
-    /// [`KeyError::InvalidSuite`] for a suite whose parts do not match;
-    /// [`KeyError::InvalidLength`] when `secret` is not the suite's hash
-    /// length; [`KeyError::WrongState`] for epoch 0 (no keys) or 1 (early
-    /// data, not supported).
-    pub fn from_secret(
+    fn from_parts(
+        suite: &'static Tls13Suite,
+        prefix: LabelPrefix,
+        secret: Secret,
+        epoch: u64,
+    ) -> Self {
+        Self {
+            suite,
+            prefix,
+            secret: Box::new(secret),
+            epoch,
+            write_taken: false,
+        }
+    }
+
+    #[cfg(any(test, feature = "dangerous-keylog"))]
+    pub(crate) fn checked(
         suite: &'static Tls13Suite,
         prefix: LabelPrefix,
         secret: Secret,
@@ -371,22 +381,46 @@ impl TrafficSecret {
     ) -> Result<Self, KeyError> {
         check_suite(suite)?;
         if secret.len() != hash_len(suite) {
-            return Err(KeyError::InvalidLength {
-                what: "traffic secret",
-                len: secret.len(),
-            });
+            return Err(KeyError::length(Input::Secret, secret.len()));
         }
         if epoch < EPOCH_HANDSHAKE {
-            return Err(KeyError::WrongState(
-                "traffic secrets start at epoch 2 (no early data)",
-            ));
+            return Err(Misuse::EpochBeforeHandshake.into());
         }
-        Ok(Self {
-            suite,
-            prefix,
-            secret: Box::new(secret),
-            epoch,
-        })
+        Ok(Self::from_parts(suite, prefix, secret, epoch))
+    }
+
+    /// A traffic secret from its bytes, for an epoch: 2 for a handshake
+    /// traffic secret, 3 or more for an application traffic secret.
+    ///
+    /// **Dangerous**: only for tests and for reading key logs. A secret
+    /// built this way can be built again, so its sealing keys can exist
+    /// twice. A connection gets its secrets from [`KeySchedule`].
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::InvalidSuite`] for a suite whose parts do not match;
+    /// [`KeyError::InvalidLength`] when `secret` is not the suite's hash
+    /// length; [`Misuse::EpochBeforeHandshake`] for epoch 0 or 1.
+    #[cfg(feature = "dangerous-keylog")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "dangerous-keylog")))]
+    pub fn dangerous_from_secret(
+        suite: &'static Tls13Suite,
+        prefix: LabelPrefix,
+        secret: Secret,
+        epoch: u64,
+    ) -> Result<Self, KeyError> {
+        Self::checked(suite, prefix, secret, epoch)
+    }
+
+    /// The secret bytes, for key logging only (the NSS key log format logs
+    /// traffic secrets).
+    ///
+    /// **Dangerous**: whoever has them can derive every key of this epoch
+    /// and all later ones.
+    #[cfg(feature = "dangerous-keylog")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "dangerous-keylog")))]
+    pub fn dangerous_secret(&self) -> &Secret {
+        &self.secret
     }
 
     /// The cipher suite.
@@ -411,14 +445,7 @@ impl TrafficSecret {
         self.epoch == EPOCH_HANDSHAKE
     }
 
-    /// The secret bytes, for key logging only (the NSS key log format logs
-    /// traffic secrets). Handle with care.
-    pub fn secret(&self) -> &Secret {
-        &self.secret
-    }
-
-    /// The record protection keys of this epoch (RFC 8446 §7.3, RFC 9147
-    /// §4.2.3), ready for the record layer:
+    /// The sealing keys of this epoch (RFC 8446 §7.3, RFC 9147 §4.2.3), once:
     ///
     /// ```text
     /// [sender]_write_key = HKDF-Expand-Label(Secret, "key", "", key_length)
@@ -433,16 +460,42 @@ impl TrafficSecret {
     ///
     /// # Errors
     ///
-    /// [`KeyError::Crypto`] when the provider refuses a key.
-    pub fn keys(&self) -> Result<TrafficKeys, KeyError> {
+    /// [`Misuse::WriteKeysTaken`] on the second call (see the type's
+    /// documentation); [`KeyError::Crypto`] when the provider refuses a
+    /// key.
+    pub fn write_keys(&mut self) -> Result<WriteKeys, KeyError> {
+        if self.write_taken {
+            return Err(Misuse::WriteKeysTaken.into());
+        }
         let material = self.key_material()?;
         let aead = self
             .suite
             .aead()
             .new_key(material.key()?, NonceMode::xor(material.iv.as_slice())?)?;
         let sn_mask = self.suite.sn_mask().new_key(material.sn_key()?)?;
-        Ok(TrafficKeys {
+        self.write_taken = true;
+        Ok(WriteKeys {
             aead,
+            sn_mask,
+            epoch: self.epoch,
+        })
+    }
+
+    /// The opening keys of this epoch, derived as for
+    /// [`TrafficSecret::write_keys`]. Any number of times: they cannot seal.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError::Crypto`] when the provider refuses a key.
+    pub fn read_keys(&self) -> Result<ReadKeys, KeyError> {
+        let material = self.key_material()?;
+        let aead = self
+            .suite
+            .aead()
+            .new_key(material.key()?, NonceMode::xor(material.iv.as_slice())?)?;
+        let sn_mask = self.suite.sn_mask().new_key(material.sn_key()?)?;
+        Ok(ReadKeys {
+            aead: OpenKey::new(aead),
             sn_mask,
             epoch: self.epoch,
         })
@@ -457,10 +510,10 @@ impl TrafficSecret {
             sn_key: Zeroizing::new([0; MAX_KEY_LEN]),
             sn_key_len: self.suite.sn_mask().id().key_len(),
         };
-        let key = m.key.get_mut(..m.key_len).ok_or(KeyError::InvalidLength {
-            what: "AEAD key",
-            len: m.key_len,
-        })?;
+        let key = m
+            .key
+            .get_mut(..m.key_len)
+            .ok_or(KeyError::length(Input::KeyMaterial, m.key_len))?;
         hkdf_expand_label(hkdf, self.prefix, &self.secret, b"key", b"", key)?;
         hkdf_expand_label(
             hkdf,
@@ -475,10 +528,7 @@ impl TrafficSecret {
         let sn_key = m
             .sn_key
             .get_mut(..m.sn_key_len)
-            .ok_or(KeyError::InvalidLength {
-                what: "sn_key",
-                len: m.sn_key_len,
-            })?;
+            .ok_or(KeyError::length(Input::KeyMaterial, m.sn_key_len))?;
         hkdf_expand_label(hkdf, self.prefix, &self.secret, b"sn", b"", sn_key)?;
         Ok(m)
     }
@@ -493,35 +543,29 @@ impl TrafficSecret {
     ///
     /// Consumes this secret: RFC 8446 §7.2 says to delete the old secret
     /// once the new one is computed. The record layer keeps the old keys
-    /// as long as it still needs them (RFC 9147 §8).
+    /// as long as it still needs them (RFC 9147 §8). The new secret's
+    /// sealing keys can be taken once again.
     ///
     /// # Errors
     ///
-    /// [`KeyError::WrongState`] for a handshake traffic secret (KeyUpdate
-    /// comes after the handshake, RFC 8446 §4.6.3);
+    /// [`Misuse::KeyUpdateOfHandshakeSecret`] for a handshake traffic
+    /// secret (KeyUpdate comes after the handshake, RFC 8446 §4.6.3);
     /// [`KeyError::EpochExhausted`] when the epoch would pass `2^64 - 1`
     /// (RFC 9147 §4.2.1: epochs must not wrap).
     pub fn into_next(self) -> Result<Self, KeyError> {
         if self.is_handshake() {
-            return Err(KeyError::WrongState(
-                "KeyUpdate of a handshake traffic secret",
-            ));
+            return Err(Misuse::KeyUpdateOfHandshakeSecret.into());
         }
         let epoch = self.epoch.checked_add(1).ok_or(KeyError::EpochExhausted)?;
-        let secret = Box::new(hkdf_expand_label_secret(
+        let secret = hkdf_expand_label_secret(
             self.suite.hkdf(),
             self.prefix,
             &self.secret,
             b"traffic upd",
             b"",
             hash_len(self.suite),
-        )?);
-        Ok(Self {
-            suite: self.suite,
-            prefix: self.prefix,
-            secret,
-            epoch,
-        })
+        )?;
+        Ok(Self::from_parts(self.suite, self.prefix, secret, epoch))
     }
 
     /// The Finished `verify_data` this side sends (RFC 8446 §4.4.4):
@@ -535,17 +579,15 @@ impl TrafficSecret {
     ///
     /// # Errors
     ///
-    /// [`KeyError::WrongState`] for an application traffic secret (its
-    /// Finished would be post-handshake authentication, which is not
-    /// supported); [`KeyError::InvalidLength`] when `transcript_hash` is not
-    /// the suite's hash length.
+    /// [`Misuse::FinishedFromApplicationSecret`] for an application
+    /// traffic secret (its Finished would be post-handshake authentication,
+    /// which is not supported); [`KeyError::InvalidLength`] when
+    /// `transcript_hash` is not the suite's hash length.
     pub fn finished_verify_data(&self, transcript_hash: &HashOutput) -> Result<Tag, KeyError> {
         if !self.is_handshake() {
-            return Err(KeyError::WrongState(
-                "Finished from an application traffic secret (post-handshake authentication)",
-            ));
+            return Err(Misuse::FinishedFromApplicationSecret.into());
         }
-        check_hash(self.suite, transcript_hash, "Finished transcript hash")?;
+        check_hash(self.suite, transcript_hash)?;
         let finished_key = hkdf_expand_label_secret(
             self.suite.hkdf(),
             self.prefix,
@@ -607,34 +649,16 @@ pub(crate) struct KeyMaterial {
 
 impl KeyMaterial {
     pub(crate) fn key(&self) -> Result<&[u8], KeyError> {
-        self.key.get(..self.key_len).ok_or(KeyError::InvalidLength {
-            what: "AEAD key",
-            len: self.key_len,
-        })
+        self.key
+            .get(..self.key_len)
+            .ok_or(KeyError::length(Input::KeyMaterial, self.key_len))
     }
 
     pub(crate) fn sn_key(&self) -> Result<&[u8], KeyError> {
         self.sn_key
             .get(..self.sn_key_len)
-            .ok_or(KeyError::InvalidLength {
-                what: "sn_key",
-                len: self.sn_key_len,
-            })
+            .ok_or(KeyError::length(Input::KeyMaterial, self.sn_key_len))
     }
-}
-
-/// The record protection keys of one direction and epoch (RFC 8446 §7.3,
-/// RFC 9147 §4.2.3), built by the crypto provider.
-#[derive(Debug)]
-#[non_exhaustive]
-pub struct TrafficKeys {
-    /// The AEAD key, holding its IV ([`NonceMode::xor`]): seal and open by
-    /// 64-bit record sequence number.
-    pub aead: Box<dyn AeadKey>,
-    /// The record number mask key from `sn_key` (RFC 9147 §4.2.3).
-    pub sn_mask: Box<dyn SnMaskKey>,
-    /// The epoch these keys protect.
-    pub epoch: u64,
 }
 
 /// The exporter master secret (RFC 8446 §7.5), for keying material
@@ -649,26 +673,26 @@ pub struct Exporter {
 }
 
 impl Exporter {
-    /// An exporter from the bytes of an exporter master secret, for tests
-    /// and key logs; a connection gets it from
-    /// [`HandshakeSchedule::into_application`].
+    /// An exporter from the bytes of an exporter master secret.
+    ///
+    /// **Dangerous**: only for tests and key logs; a connection gets it
+    /// from [`HandshakeSchedule::into_application`].
     ///
     /// # Errors
     ///
     /// [`KeyError::InvalidSuite`] for a suite whose parts do not match;
     /// [`KeyError::InvalidLength`] when `secret` is not the suite's hash
     /// length.
-    pub fn from_secret(
+    #[cfg(feature = "dangerous-keylog")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "dangerous-keylog")))]
+    pub fn dangerous_from_secret(
         suite: &'static Tls13Suite,
         prefix: LabelPrefix,
         secret: Secret,
     ) -> Result<Self, KeyError> {
         check_suite(suite)?;
         if secret.len() != hash_len(suite) {
-            return Err(KeyError::InvalidLength {
-                what: "exporter master secret",
-                len: secret.len(),
-            });
+            return Err(KeyError::length(Input::Secret, secret.len()));
         }
         Ok(Self {
             suite,
@@ -678,7 +702,11 @@ impl Exporter {
     }
 
     /// The exporter master secret, for key logging only.
-    pub fn secret(&self) -> &Secret {
+    ///
+    /// **Dangerous**: whoever has it can derive every exported key.
+    #[cfg(feature = "dangerous-keylog")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "dangerous-keylog")))]
+    pub fn dangerous_secret(&self) -> &Secret {
         &self.secret
     }
 
@@ -795,7 +823,7 @@ mod tests {
         for which in ["c_hs", "s_ap"] {
             let secret = Secret::new(&get(&format!("{which}_traffic"))).unwrap();
             let epoch = if which == "c_hs" { 2 } else { 3 };
-            let t = TrafficSecret::from_secret(suite, LabelPrefix::DTLS13, secret, epoch).unwrap();
+            let t = TrafficSecret::checked(suite, LabelPrefix::DTLS13, secret, epoch).unwrap();
             let m = t.key_material().unwrap();
             assert_eq!(m.key().unwrap(), get(&format!("{which}_key")));
             assert_eq!(m.iv.as_slice(), get(&format!("{which}_iv")));

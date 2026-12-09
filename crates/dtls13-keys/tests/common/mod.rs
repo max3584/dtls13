@@ -119,3 +119,45 @@ pub fn open(key: &dyn AeadKey, seq: u64, aad: &[u8], ciphertext: &[u8]) -> Optio
         .ok()
         .map(|p| p.to_vec())
 }
+
+/// Whether `text` looks like it prints raw bytes at all: a run of 16 or
+/// more hex digits, or 4 or more numbers in a comma-separated list (the
+/// detector of dtls13-crypto's conformance suite).
+pub fn shows_bytes(text: &str) -> bool {
+    let mut hex_run = 0usize;
+    for c in text.chars() {
+        hex_run = if c.is_ascii_hexdigit() {
+            hex_run + 1
+        } else {
+            0
+        };
+        if hex_run >= 16 {
+            return true;
+        }
+    }
+    let mut numbers = 0usize;
+    for part in text.split(',') {
+        let t = part.trim().trim_start_matches('[').trim_end_matches(']');
+        numbers = if !t.is_empty() && t.parse::<u16>().is_ok() {
+            numbers + 1
+        } else {
+            0
+        };
+        if numbers >= 4 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `text` shows any of `secret`: the hex of any 4 consecutive bytes
+/// (lower or upper case), or any 3 consecutive bytes as a decimal list.
+pub fn shows_secret(text: &str, secret: &[u8]) -> bool {
+    let lower = text.to_lowercase();
+    let hex_leak = secret.windows(4).any(|w| lower.contains(&to_hex(w)));
+    let dec_leak = secret.windows(3).any(|w| {
+        let d: Vec<String> = w.iter().map(|b| b.to_string()).collect();
+        text.contains(&d.join(", ")) || text.contains(&d.join(","))
+    });
+    hex_leak || dec_leak
+}

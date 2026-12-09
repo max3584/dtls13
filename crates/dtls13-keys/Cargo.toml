@@ -19,10 +19,41 @@ dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", default-features
 # Apache-2.0 OR MIT. Intermediate key material is wiped when it is dropped.
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
+[features]
+# Read and inject secret bytes (`dangerous_secret`, `dangerous_from_secret`),
+# for NSS key logs and tests. Never on in production: a secret built from
+# its bytes can be built twice, and so can its sealing keys.
+dangerous-keylog = []
+# `LabelPrefix::TLS13` ("tls13 "), to check the schedule against the TLS 1.3
+# vectors of RFC 8448. A DTLS connection must never use it.
+tls13-prefix = []
+
 [dev-dependencies]
 # The tests run against the aws-lc-rs provider.
 dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", features = ["aws-lc-rs"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
+
+# The tests that need secret bytes or the TLS 1.3 prefix; the others run
+# with no feature.
+[[test]]
+name = "rfc8448"
+required-features = ["dangerous-keylog", "tls13-prefix"]
+
+[[test]]
+name = "dtls13_derived"
+required-features = ["dangerous-keylog", "tls13-prefix"]
+
+[[test]]
+name = "tls12"
+required-features = ["dangerous-keylog"]
+
+[[test]]
+name = "properties"
+required-features = ["dangerous-keylog", "tls13-prefix"]
+
+[[test]]
+name = "keylog"
+required-features = ["dangerous-keylog"]
 
 [package.metadata.docs.rs]
 all-features = true

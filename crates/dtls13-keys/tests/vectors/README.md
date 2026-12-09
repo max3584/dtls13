@@ -51,8 +51,8 @@ writing anything, the script checks its own HKDF code against RFC 8448 §3
 and its PRF against the Birr-Pixton vectors below; with `--openssl` it also
 checks every DTLS 1.2 value against `openssl kdf TLS1-PRF` (OpenSSL 3.5.7).
 The DTLS 1.3 file has one vector per cipher suite (one through a
-HelloRetryRequest, one with a 64-byte shared secret, the X25519MLKEM768
-size), with every secret, key, IV and `sn_key`, both Finished values, three
+HelloRetryRequest whose body carries the HelloRetryRequest random of RFC
+8446 §4.1.3, one with a 64-byte shared secret, the X25519MLKEM768 size), with every secret, key, IV and `sn_key`, both Finished values, three
 KeyUpdates each way and two exporter outputs. The message bodies are
 deterministic filler: the schedule does not parse them.
 
