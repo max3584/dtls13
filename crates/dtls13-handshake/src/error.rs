@@ -60,6 +60,10 @@ pub enum Error {
     /// of times without an acknowledgement: the client is gone. No alert
     /// is sent.
     KeyUpdateTimeout,
+    /// No authentic record came from the client for the configured idle
+    /// timeout (`ServerConfigBuilder::with_idle_timeout`): the connection
+    /// ended, with a close_notify.
+    IdleTimeout,
     /// The client's certificate or CertificateVerify was refused; the
     /// alert is [`CertError::alert`].
     Certificate(CertError),
@@ -110,6 +114,7 @@ impl Error {
             | Self::AlertReceived(_)
             | Self::HandshakeTimeout
             | Self::KeyUpdateTimeout
+            | Self::IdleTimeout
             | Self::Certificate(_)
             | Self::Record(_)
             | Self::Crypto(_)
@@ -144,6 +149,7 @@ impl Error {
             Self::AlertReceived(_)
             | Self::HandshakeTimeout
             | Self::KeyUpdateTimeout
+            | Self::IdleTimeout
             | Self::Closed
             | Self::NotEstablished
             | Self::PayloadTooLarge { .. }
@@ -186,6 +192,7 @@ impl fmt::Display for Error {
             Self::AlertReceived(a) => write!(f, "received fatal alert {}", alert_name(*a)),
             Self::HandshakeTimeout => write!(f, "handshake timed out"),
             Self::KeyUpdateTimeout => write!(f, "KeyUpdate never acknowledged"),
+            Self::IdleTimeout => write!(f, "no traffic from the client for the idle timeout"),
             Self::Certificate(e) => write!(f, "client certificate: {e}"),
             Self::Record(e) => write!(f, "record layer: {e}"),
             Self::Crypto(e) => write!(f, "crypto provider: {e}"),
@@ -230,6 +237,7 @@ mod tests {
             Error::AlertReceived(AlertDescription::DECODE_ERROR),
             Error::HandshakeTimeout,
             Error::KeyUpdateTimeout,
+            Error::IdleTimeout,
             Error::Certificate(CertError::BadSignature),
             Error::Record(RecordError::EpochExhausted),
             Error::Crypto(CryptoError::Unspecified),

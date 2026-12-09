@@ -1,0 +1,1003 @@
+//! The interop harness shared by the live OpenSSL tests (`openssl.rs`,
+//! ignored by default, run by the interop workflow) and the replay of
+//! their recordings (`recorded.rs`, every `cargo test`).
+//!
+//! A recording is the server side of one handshake with OpenSSL, as the
+//! list of every call made on the acceptor and the connection (with its
+//! time) and of everything that came out of them. Replaying a recording
+//! makes the same calls on a fresh server and requires the same outputs,
+//! byte for byte. For that the server must be deterministic, which it is
+//! once its randomness is:
+//!
+//! - [`DeterministicProvider`]: aws-lc-rs with `fill_random` from a
+//!   SHA-256 counter and ECDHE groups with fixed private keys (the
+//!   server's share and the shared secret are then a function of the
+//!   client's share);
+//! - [`RecordedSigner`]: ECDSA signatures are randomized, so the
+//!   recording keeps the signatures the server made, and the replay
+//!   returns them in order, after checking each one against the message
+//!   the replayed server asks to sign (Ed25519 is deterministic anyway);
+//! - the cookie keys and the wall clock are fixed (`cookie_keys`,
+//!   `FixedTime(NOW_UNIX)`); monotonic time is the recorded offset from
+//!   the start.
+//!
+//! Nothing of OpenSSL's side has to be deterministic: its datagrams are
+//! recorded and fed back as they were.
+#![allow(dead_code)]
+
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aws_lc_rs::{agreement, digest};
+use dtls13_cert::{CertifiedKey, ClientCertVerifier, WebPkiClientVerifier};
+use dtls13_codec::{CipherSuite, NamedGroup, SignatureScheme};
+use dtls13_crypto::{
+    CryptoError, CryptoProvider, Hash, HashAlgorithm, Hkdf, Hmac, KxAccepted, KxError, KxGroup,
+    KxPending, PrivateKeyDer, SharedSecret, SignatureVerifier, SigningKey, Tls12Suite, Tls13Suite,
+    check_ecdhe_share, check_x25519_shared_secret,
+};
+use dtls13_handshake::{
+    Accept, Acceptor, CookiePolicy, Event, Route, ServerConfig, ServerConnection,
+};
+
+use super::{FixedTime, NOW_UNIX, cert, cookie_keys, fixture, provider};
+
+// ------------------------------------------------------------ the provider
+
+/// aws-lc-rs with deterministic randomness and ECDHE (see the module
+/// documentation). For tests only: the "random" values are public.
+#[derive(Debug)]
+pub struct DeterministicProvider {
+    inner: Arc<dyn CryptoProvider>,
+    counter: Mutex<u64>,
+}
+
+impl DeterministicProvider {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: provider(),
+            counter: Mutex::new(0),
+        })
+    }
+}
+
+static DET_GROUPS: [&'static dyn KxGroup; 3] = [&DET_X25519, &DET_P256, &DET_P384];
+
+impl CryptoProvider for DeterministicProvider {
+    fn tls13_cipher_suites(&self) -> &[&'static Tls13Suite] {
+        self.inner.tls13_cipher_suites()
+    }
+
+    fn tls12_cipher_suites(&self) -> &[&'static Tls12Suite] {
+        self.inner.tls12_cipher_suites()
+    }
+
+    fn kx_groups(&self) -> &[&'static dyn KxGroup] {
+        &DET_GROUPS
+    }
+
+    fn hash(&self, alg: HashAlgorithm) -> Option<&'static dyn Hash> {
+        self.inner.hash(alg)
+    }
+
+    fn hmac(&self, alg: HashAlgorithm) -> Option<&'static dyn Hmac> {
+        self.inner.hmac(alg)
+    }
+
+    fn hkdf(&self, alg: HashAlgorithm) -> Option<&'static dyn Hkdf> {
+        self.inner.hkdf(alg)
+    }
+
+    fn signature_verifier(&self) -> &dyn SignatureVerifier {
+        self.inner.signature_verifier()
+    }
+
+    fn load_signing_key(&self, key: PrivateKeyDer<'_>) -> Result<Arc<dyn SigningKey>, CryptoError> {
+        self.inner.load_signing_key(key)
+    }
+
+    fn fill_random(&self, out: &mut [u8]) -> Result<(), CryptoError> {
+        let mut counter = self.counter.lock().unwrap();
+        for chunk in out.chunks_mut(32) {
+            let mut input = b"dtls13 interop replay".to_vec();
+            input.extend_from_slice(&counter.to_be_bytes());
+            *counter += 1;
+            let d = digest::digest(&digest::SHA256, &input);
+            chunk.copy_from_slice(&d.as_ref()[..chunk.len()]);
+        }
+        Ok(())
+    }
+
+    fn ct_eq(&self, a: &[u8], b: &[u8]) -> bool {
+        self.inner.ct_eq(a, b)
+    }
+}
+
+/// An ECDHE group whose server key is fixed.
+#[derive(Debug)]
+pub struct FixedEcdhe {
+    name: NamedGroup,
+    alg: &'static agreement::Algorithm,
+    private: &'static [u8],
+}
+
+static DET_X25519: FixedEcdhe = FixedEcdhe {
+    name: NamedGroup::X25519,
+    alg: &agreement::X25519,
+    private: &[0x11; 32],
+};
+
+static DET_P256: FixedEcdhe = FixedEcdhe {
+    name: NamedGroup::SECP256R1,
+    alg: &agreement::ECDH_P256,
+    private: &[0x22; 32],
+};
+
+static DET_P384: FixedEcdhe = FixedEcdhe {
+    name: NamedGroup::SECP384R1,
+    alg: &agreement::ECDH_P384,
+    private: &[0x33; 48],
+};
+
+impl KxGroup for FixedEcdhe {
+    fn name(&self) -> NamedGroup {
+        self.name
+    }
+
+    fn accept(&self, client_share: &[u8]) -> Result<KxAccepted, KxError> {
+        check_ecdhe_share(self.name, client_share)?;
+        let private = agreement::PrivateKey::from_private_key(self.alg, self.private)
+            .map_err(|_| CryptoError::Unspecified)?;
+        let share = private
+            .compute_public_key()
+            .map_err(|_| CryptoError::Unspecified)?
+            .as_ref()
+            .to_vec();
+        let peer = agreement::UnparsedPublicKey::new(self.alg, client_share);
+        let name = self.name;
+        let secret = agreement::agree(&private, peer, KxError::InvalidPublicKey, |ss| {
+            if name == NamedGroup::X25519 {
+                check_x25519_shared_secret(ss)?;
+            }
+            Ok(SharedSecret::new(ss)?)
+        })?;
+        Ok(KxAccepted::new(share, secret))
+    }
+
+    fn start(&self) -> Result<Box<dyn KxPending>, CryptoError> {
+        provider()
+            .kx_group(self.name)
+            .ok_or(CryptoError::UnsupportedAlgorithm)?
+            .start()
+    }
+}
+
+// ------------------------------------------------------------ signatures
+
+/// A signing key that records its signatures (live) or returns recorded
+/// ones (replay).
+#[derive(Debug)]
+pub struct RecordedSigner {
+    inner: Arc<dyn SigningKey>,
+    replay: bool,
+    /// Live: the signatures made, in order. Replay: those still to return.
+    pub signatures: Signatures,
+}
+
+impl SigningKey for RecordedSigner {
+    fn scheme(&self) -> SignatureScheme {
+        self.inner.scheme()
+    }
+
+    fn public_key(&self) -> &[u8] {
+        self.inner.public_key()
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let mut sigs = self.signatures.lock().unwrap();
+        if self.replay {
+            assert!(
+                !sigs.is_empty(),
+                "the replay asks for more signatures than recorded"
+            );
+            let sig = sigs.remove(0);
+            // the replayed server must sign what the recorded one signed
+            provider()
+                .signature_verifier()
+                .verify(self.scheme(), self.public_key(), message, &sig)
+                .expect("a recorded signature does not verify over the replayed transcript");
+            Ok(sig)
+        } else {
+            let sig = self.inner.sign(message)?;
+            sigs.push(sig.clone());
+            Ok(sig)
+        }
+    }
+}
+
+/// The signatures a [`RecordedSigner`] made or has still to return.
+pub type Signatures = Arc<Mutex<Vec<Vec<u8>>>>;
+
+/// The server key `name` of the fixtures (with its root), signing
+/// through a [`RecordedSigner`].
+pub fn recorded_key(name: &str, replay: Option<Vec<Vec<u8>>>) -> (Arc<CertifiedKey>, Signatures) {
+    let root = match name {
+        "server-p384" => "root-p384",
+        "server-ed25519" => "root-ed25519",
+        _ => "root-p256",
+    };
+    let der = fixture(&format!("{name}.key.der"));
+    let inner = provider()
+        .load_signing_key(PrivateKeyDer::Pkcs8(&der))
+        .unwrap();
+    let signatures = Arc::new(Mutex::new(replay.clone().unwrap_or_default()));
+    let signer = RecordedSigner {
+        inner,
+        replay: replay.is_some(),
+        signatures: signatures.clone(),
+    };
+    let key = CertifiedKey::new(vec![cert(name), cert(root)], Arc::new(signer)).unwrap();
+    (Arc::new(key), signatures)
+}
+
+// ------------------------------------------------------------ the cases
+
+/// Client authentication asked by the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientAuth {
+    None,
+    Optional,
+    Required,
+}
+
+/// What the harness does after the first echo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyUpdates {
+    None,
+    /// The server updates its keys and requests the client's.
+    Server,
+    /// The client (`{keyup:req}` in s_client's advanced command mode).
+    Client,
+}
+
+/// One interop case: the server's configuration, the client's command
+/// line and what must come out.
+#[derive(Clone, Copy, Debug)]
+pub struct Case {
+    pub name: &'static str,
+    pub server_key: &'static str,
+    /// The server's groups in preference order (None: the defaults).
+    pub groups: Option<&'static [NamedGroup]>,
+    /// `CookiePolicy::WhenNeeded` instead of `Always`.
+    pub cookie_when_needed: bool,
+    pub client_auth: ClientAuth,
+    /// The server's MTU (None: the default).
+    pub mtu: Option<usize>,
+    /// The arguments of `openssl s_client -dtls1_3` besides the address;
+    /// `{fixtures}` is replaced by the fixture directory.
+    pub client_args: &'static [&'static str],
+    pub key_updates: KeyUpdates,
+    /// Drop about one datagram in five, both ways, from this seed.
+    pub loss_seed: Option<u64>,
+    /// Datagrams to drop: (towards the server, index in that direction).
+    pub drops: &'static [(bool, usize)],
+    /// `with_empty_session_ticket` (on by default; `DTLS13_TICKET=0` turns
+    /// it off for experiments).
+    pub ticket: bool,
+    /// What must be negotiated.
+    pub suite: CipherSuite,
+    pub group: NamedGroup,
+    /// A HelloRetryRequest is expected.
+    pub hello_retry: bool,
+    /// A client certificate is expected to be accepted.
+    pub client_cert: bool,
+}
+
+const BASE: Case = Case {
+    name: "",
+    server_key: "server-p256",
+    groups: None,
+    cookie_when_needed: false,
+    client_auth: ClientAuth::None,
+    mtu: None,
+    client_args: &[],
+    key_updates: KeyUpdates::None,
+    loss_seed: None,
+    drops: &[],
+    ticket: true,
+    suite: CipherSuite::TLS_AES_128_GCM_SHA256,
+    group: NamedGroup::X25519,
+    hello_retry: true,
+    client_cert: false,
+};
+
+/// Every case, run live by the interop workflow and replayed from its
+/// recording by `cargo test`.
+pub const CASES: &[Case] = &[
+    // OpenSSL's defaults: which groups and shares it offers
+    Case {
+        name: "defaults",
+        ..BASE
+    },
+    // each group, with the cookie exchange
+    Case {
+        name: "x25519_p256",
+        client_args: &["-groups", "X25519"],
+        ..BASE
+    },
+    Case {
+        name: "secp256r1_p256",
+        client_args: &["-groups", "P-256"],
+        group: NamedGroup::SECP256R1,
+        ..BASE
+    },
+    Case {
+        name: "secp384r1_p384",
+        server_key: "server-p384",
+        client_args: &["-groups", "P-384"],
+        group: NamedGroup::SECP384R1,
+        ..BASE
+    },
+    // each server key type and suite
+    Case {
+        name: "ed25519_chacha20",
+        server_key: "server-ed25519",
+        client_args: &[
+            "-groups",
+            "X25519",
+            "-ciphersuites",
+            "TLS_CHACHA20_POLY1305_SHA256",
+        ],
+        suite: CipherSuite::TLS_CHACHA20_POLY1305_SHA256,
+        ..BASE
+    },
+    Case {
+        name: "p384_aes256",
+        server_key: "server-p384",
+        client_args: &[
+            "-groups",
+            "X25519",
+            "-ciphersuites",
+            "TLS_AES_256_GCM_SHA384",
+        ],
+        suite: CipherSuite::TLS_AES_256_GCM_SHA384,
+        ..BASE
+    },
+    // a HelloRetryRequest that asks for another group (and has the cookie)
+    Case {
+        name: "hrr_group",
+        client_args: &["-groups", "P-384:X25519"],
+        ..BASE
+    },
+    // CookiePolicy::WhenNeeded: OpenSSL's default hello (1480 bytes with
+    // its X25519MLKEM768 share) is large enough for the whole flight
+    // within three times its size, so no HelloRetryRequest at all ...
+    Case {
+        name: "no_cookie",
+        cookie_when_needed: true,
+        hello_retry: false,
+        ..BASE
+    },
+    // ... but an X25519-only hello is not, and gets the cookie exchange
+    // (the stall found here, docs/DESIGN.md §3.12, "As implemented (M9)")
+    Case {
+        name: "no_cookie_small_hello",
+        cookie_when_needed: true,
+        client_args: &["-groups", "X25519"],
+        ..BASE
+    },
+    // ... nor is a 482-byte hello, whose three times holds the flight once
+    // but not twice; with the datagram carrying the ServerHello lost, a
+    // connection without a cookie would have stalled (the review's probe)
+    Case {
+        name: "no_cookie_once_not_twice",
+        cookie_when_needed: true,
+        client_args: &["-groups", "*secp384r1:*secp521r1:*X25519"],
+        drops: &[(false, 1)],
+        ..BASE
+    },
+    // client certificates
+    Case {
+        name: "client_auth_p256",
+        client_auth: ClientAuth::Required,
+        client_args: &[
+            "-groups",
+            "X25519",
+            "-cert",
+            "{fixtures}/client-p256.der",
+            "-certform",
+            "DER",
+            "-key",
+            "{fixtures}/client-p256.key.der",
+            "-keyform",
+            "DER",
+        ],
+        client_cert: true,
+        ..BASE
+    },
+    Case {
+        name: "client_auth_ed25519",
+        server_key: "server-ed25519",
+        client_auth: ClientAuth::Required,
+        client_args: &[
+            "-groups",
+            "X25519",
+            "-cert",
+            "{fixtures}/client-ed25519.der",
+            "-certform",
+            "DER",
+            "-key",
+            "{fixtures}/client-ed25519.key.der",
+            "-keyform",
+            "DER",
+        ],
+        client_cert: true,
+        ..BASE
+    },
+    Case {
+        name: "client_auth_optional_none",
+        client_auth: ClientAuth::Optional,
+        client_args: &["-groups", "X25519"],
+        ..BASE
+    },
+    // KeyUpdate both ways
+    Case {
+        name: "key_update_server",
+        client_args: &["-groups", "X25519"],
+        key_updates: KeyUpdates::Server,
+        ..BASE
+    },
+    Case {
+        name: "key_update_client",
+        client_args: &["-groups", "X25519"],
+        key_updates: KeyUpdates::Client,
+        ..BASE
+    },
+    // small MTUs: the server's flight and the client's certificate flight
+    // in many fragments
+    Case {
+        name: "mtu_fragments",
+        client_auth: ClientAuth::Required,
+        mtu: Some(200),
+        client_args: &[
+            "-groups",
+            "X25519",
+            "-mtu",
+            "400",
+            "-cert",
+            "{fixtures}/client-p256.der",
+            "-certform",
+            "DER",
+            "-key",
+            "{fixtures}/client-p256.key.der",
+            "-keyform",
+            "DER",
+        ],
+        client_cert: true,
+        ..BASE
+    },
+    // lost datagrams, chosen: the server's whole first flight (the client
+    // resends ClientHello2, the server its flight) ...
+    Case {
+        name: "lost_flight",
+        client_args: &["-groups", "X25519"],
+        drops: &[(false, 1), (false, 2)],
+        ..BASE
+    },
+    // ... the datagram with the ServerHello while the next one, with the
+    // Finished, arrives: OpenSSL 4.1.1's client then stalls after the
+    // handshake unless a NewSessionTicket follows (the server's empty
+    // ticket, docs/DESIGN.md §9.5) ...
+    Case {
+        name: "lost_server_hello",
+        client_args: &["-groups", "X25519"],
+        drops: &[(false, 1)],
+        ..BASE
+    },
+    // ... the client's final flight (the server resends its flight on its
+    // timer, the client its final flight) ...
+    Case {
+        name: "lost_finished",
+        client_args: &["-groups", "X25519"],
+        drops: &[(true, 2)],
+        ..BASE
+    },
+    // ... the server's ACK of the final flight (the client resends it,
+    // the server acknowledges it again, RFC 9147 §5.8.1) ...
+    Case {
+        name: "lost_final_ack",
+        client_args: &["-groups", "X25519"],
+        drops: &[(false, 3)],
+        ..BASE
+    },
+    // ... and the server's KeyUpdate (resent on its timer, RFC 9147
+    // §5.8.4). Not the client's ACK of it: OpenSSL 4.1.1 then stops
+    // sending application data (docs/DESIGN.md §9.5, as found in M9).
+    Case {
+        name: "lost_key_update",
+        client_args: &["-groups", "X25519"],
+        key_updates: KeyUpdates::Server,
+        drops: &[(false, 5)],
+        ..BASE
+    },
+    // random loss both ways (one datagram in five), with a client
+    // certificate
+    Case {
+        name: "loss",
+        client_auth: ClientAuth::Required,
+        client_args: &[
+            "-groups",
+            "X25519",
+            "-cert",
+            "{fixtures}/client-p256.der",
+            "-certform",
+            "DER",
+            "-key",
+            "{fixtures}/client-p256.key.der",
+            "-keyform",
+            "DER",
+        ],
+        loss_seed: Some(7),
+        client_cert: true,
+        ..BASE
+    },
+];
+
+pub fn case(name: &str) -> &'static Case {
+    CASES
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("no case {name}"))
+}
+
+/// The fixture directory of dtls13-cert.
+pub fn fixture_dir() -> String {
+    format!(
+        "{}/../dtls13-cert/tests/fixtures",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+fn verifier(mandatory: bool) -> Arc<dyn ClientCertVerifier> {
+    let roots = vec![cert("root-p256"), cert("root-p384"), cert("root-ed25519")];
+    let b = WebPkiClientVerifier::builder(roots, provider());
+    let b = if mandatory {
+        b
+    } else {
+        b.allow_unauthenticated()
+    };
+    Arc::new(b.build().unwrap())
+}
+
+// ------------------------------------------------------------ the script
+
+/// One line of a recording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Op {
+    // inputs (time in microseconds from the start)
+    /// A datagram from the client, given to the server.
+    In(u64, Vec<u8>),
+    /// A datagram from the client lost on the way (not given; live only).
+    LostIn(u64, Vec<u8>),
+    /// `handle_timeout`.
+    Timeout(u64),
+    /// `send` of this application data.
+    Send(u64, Vec<u8>),
+    /// `key_update(request_peer)`.
+    KeyUpdate(u64, bool),
+    /// `close`.
+    Close(u64),
+    // outputs
+    /// A datagram the server sent.
+    Out(Vec<u8>),
+    /// A datagram the server sent that was lost on the way (live only;
+    /// compared like `Out`).
+    LostOut(Vec<u8>),
+    /// Application data the server received.
+    Recv(Vec<u8>),
+    /// An event of the connection or the acceptor, as text.
+    Event(String),
+}
+
+fn hex(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        let _ = write!(s, "{x:02x}");
+    }
+    s
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    assert!(s.len().is_multiple_of(2), "odd hex");
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+impl Op {
+    fn is_input(&self) -> bool {
+        matches!(
+            self,
+            Op::In(..) | Op::Timeout(_) | Op::Send(..) | Op::KeyUpdate(..) | Op::Close(_)
+        )
+    }
+
+    fn line(&self) -> String {
+        match self {
+            Op::In(t, d) => format!("in {t} {}", hex(d)),
+            Op::LostIn(t, d) => format!("lost-in {t} {}", hex(d)),
+            Op::Timeout(t) => format!("timeout {t}"),
+            Op::Send(t, d) => format!("send {t} {}", hex(d)),
+            Op::KeyUpdate(t, r) => format!("key-update {t} {}", u8::from(*r)),
+            Op::Close(t) => format!("close {t}"),
+            Op::Out(d) => format!("out {}", hex(d)),
+            Op::LostOut(d) => format!("lost-out {}", hex(d)),
+            Op::Recv(d) => format!("recv {}", hex(d)),
+            Op::Event(e) => format!("event {e}"),
+        }
+    }
+
+    fn parse(line: &str) -> Self {
+        let mut it = line.splitn(3, ' ');
+        let kind = it.next().unwrap();
+        let a = it.next().unwrap_or("");
+        let b = it.next().unwrap_or("");
+        let t = || a.parse::<u64>().unwrap();
+        match kind {
+            "in" => Op::In(t(), unhex(b)),
+            "lost-in" => Op::LostIn(t(), unhex(b)),
+            "timeout" => Op::Timeout(t()),
+            "send" => Op::Send(t(), unhex(b)),
+            "key-update" => Op::KeyUpdate(t(), b == "1"),
+            "close" => Op::Close(t()),
+            "out" => Op::Out(unhex(a)),
+            "lost-out" => Op::LostOut(unhex(a)),
+            "recv" => Op::Recv(unhex(a)),
+            "event" => Op::Event(line["event ".len()..].to_owned()),
+            _ => panic!("unknown line {line:?}"),
+        }
+    }
+}
+
+/// A recording: its header lines and its operations.
+#[derive(Clone, Debug, Default)]
+pub struct Recording {
+    pub case: String,
+    /// `name = value` lines kept as they are (OpenSSL's version, the
+    /// command line, the date).
+    pub header: Vec<(String, String)>,
+    pub signatures: Vec<Vec<u8>>,
+    pub ops: Vec<Op>,
+}
+
+impl Recording {
+    pub fn to_text(&self) -> String {
+        let mut s = String::new();
+        s.push_str("# A DTLS 1.3 handshake of OpenSSL's s_client with dtls13-handshake's\n");
+        s.push_str("# server, recorded by tests/openssl.rs; replayed by tests/recorded.rs.\n");
+        s.push_str("# See tests/vectors/openssl/README.md for the format.\n");
+        let _ = writeln!(s, "case = {}", self.case);
+        for (k, v) in &self.header {
+            let _ = writeln!(s, "{k} = {v}");
+        }
+        for sig in &self.signatures {
+            let _ = writeln!(s, "signature = {}", hex(sig));
+        }
+        for op in &self.ops {
+            s.push_str(&op.line());
+            s.push('\n');
+        }
+        s
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut r = Recording::default();
+        for line in text.lines() {
+            let line = line.trim_end();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once(" = ") {
+                match k {
+                    "case" => r.case = v.to_owned(),
+                    "signature" => r.signatures.push(unhex(v)),
+                    _ => r.header.push((k.to_owned(), v.to_owned())),
+                }
+                continue;
+            }
+            r.ops.push(Op::parse(line));
+        }
+        r
+    }
+}
+
+// ------------------------------------------------------------ the server side
+
+/// The server side of one client: the acceptor, the connection, and the
+/// log of everything done and seen, routed as docs/DESIGN.md §4.3 says.
+pub struct ServerSide {
+    pub acceptor: Acceptor,
+    pub conn: Option<Box<ServerConnection>>,
+    pub log: Vec<Op>,
+    pub events: Vec<Event>,
+    pub received: Vec<Vec<u8>>,
+    pub signatures: Signatures,
+    pub hello_retries: usize,
+    /// The last `key_update` was refused (the ticket is not acknowledged
+    /// yet): the live test tries again.
+    pub key_update_refused: bool,
+    start: Instant,
+    mtu: Option<usize>,
+}
+
+impl ServerSide {
+    /// The server of `case`; `replay` has the recorded signatures.
+    pub fn new(case: &Case, start: Instant, replay: Option<Vec<Vec<u8>>>) -> Self {
+        let det = DeterministicProvider::new();
+        let (key, signatures) = recorded_key(case.server_key, replay);
+        let mut b = ServerConfig::builder_with_provider(det.clone())
+            .with_single_cert(key)
+            .with_time_provider(Arc::new(FixedTime(NOW_UNIX)));
+        if let Some(g) = case.groups {
+            b = b.with_groups(g);
+        }
+        match case.client_auth {
+            ClientAuth::None => {}
+            ClientAuth::Optional => b = b.with_client_cert_verifier(verifier(false)),
+            ClientAuth::Required => b = b.with_client_cert_verifier(verifier(true)),
+        }
+        if let Some(m) = case.mtu {
+            b = b.with_mtu(m);
+        }
+        b = b.with_empty_session_ticket(
+            case.ticket && std::env::var("DTLS13_TICKET").map_or(true, |v| v != "0"),
+        );
+        let config = Arc::new(b.build().unwrap());
+        let policy = if case.cookie_when_needed {
+            CookiePolicy::WhenNeeded(cookie_keys())
+        } else {
+            CookiePolicy::Always(cookie_keys())
+        };
+        let acceptor =
+            Acceptor::with_config(config, policy).with_time_provider(Arc::new(FixedTime(NOW_UNIX)));
+        Self {
+            acceptor,
+            conn: None,
+            log: Vec::new(),
+            events: Vec::new(),
+            received: Vec::new(),
+            signatures,
+            hello_retries: 0,
+            key_update_refused: false,
+            start,
+            mtu: case.mtu,
+        }
+    }
+
+    fn at(&self, t: u64) -> Instant {
+        self.start + Duration::from_micros(t)
+    }
+
+    /// The time `now` as an offset from the start.
+    pub fn offset(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.start).as_micros() as u64
+    }
+
+    /// Applies one input and returns the datagrams the server sends.
+    pub fn apply(&mut self, op: Op) -> Vec<Vec<u8>> {
+        assert!(op.is_input() || matches!(op, Op::LostIn(..)), "{op:?}");
+        self.log.push(op.clone());
+        let mut out = vec![0u8; 2048];
+        let mut sent = Vec::new();
+        let now = match op {
+            Op::In(t, _) | Op::Timeout(t) | Op::Send(t, _) | Op::KeyUpdate(t, _) | Op::Close(t) => {
+                self.at(t)
+            }
+            _ => return sent,
+        };
+        match op {
+            Op::In(_, mut d) => match Acceptor::route(&d, self.conn.as_deref()) {
+                Route::Connection => {
+                    let conn = self.conn.as_mut().unwrap();
+                    let got: Vec<Vec<u8>> = conn
+                        .handle_datagram(now, &mut d)
+                        .map(<[u8]>::to_vec)
+                        .collect();
+                    for g in got {
+                        self.log.push(Op::Recv(g.clone()));
+                        self.received.push(g);
+                    }
+                }
+                route => {
+                    let peer = super::addr(1);
+                    let r = if route == Route::Accept {
+                        self.acceptor.accept(now, &peer, &d, &mut out)
+                    } else {
+                        self.acceptor
+                            .accept_requiring_cookie(now, &peer, &d, &mut out)
+                    };
+                    match r {
+                        Accept::Reply(n) => {
+                            self.hello_retries += 1;
+                            sent.push(out[..n].to_vec());
+                        }
+                        Accept::New { mut conn, hello } => {
+                            self.log.push(Op::Event(format!("new {hello:?}")));
+                            if let Some(m) = self.mtu {
+                                conn.set_mtu(m);
+                            }
+                            if route == Route::Accept || hello.may_replace_existing() {
+                                self.conn = Some(conn);
+                            }
+                        }
+                        Accept::Drop(r) => self.log.push(Op::Event(format!("drop {r:?}"))),
+                        other => panic!("{other:?}"),
+                    }
+                }
+            },
+            Op::Timeout(_) => {
+                if let Some(c) = self.conn.as_mut()
+                    && c.poll_timeout().is_some_and(|d| d <= now)
+                {
+                    c.handle_timeout(now);
+                }
+            }
+            Op::Send(_, data) => {
+                let c = self.conn.as_mut().unwrap();
+                match c.send(now, &data, &mut out) {
+                    Ok(n) => sent.push(out[..n].to_vec()),
+                    Err(e) => self.log.push(Op::Event(format!("send failed {e:?}"))),
+                }
+            }
+            Op::KeyUpdate(_, request) => {
+                let r = self.conn.as_mut().unwrap().key_update(now, request);
+                if let Err(e) = r {
+                    self.log.push(Op::Event(format!("key_update failed {e:?}")));
+                    self.key_update_refused = true;
+                } else {
+                    self.key_update_refused = false;
+                }
+            }
+            Op::Close(_) => {
+                self.conn.as_mut().unwrap().close(now);
+            }
+            _ => unreachable!(),
+        }
+        if let Some(c) = self.conn.as_mut() {
+            while let Some(n) = c.poll_transmit(now, &mut out) {
+                sent.push(out[..n].to_vec());
+            }
+            while let Some(e) = c.poll_event() {
+                self.log.push(Op::Event(format!("{e:?}")));
+                self.events.push(e);
+            }
+        }
+        sent
+    }
+
+    /// Logs a datagram as sent (or lost on the way).
+    pub fn sent(&mut self, d: Vec<u8>, lost: bool) {
+        self.log
+            .push(if lost { Op::LostOut(d) } else { Op::Out(d) });
+    }
+
+    pub fn poll_timeout(&self) -> Option<Instant> {
+        self.conn.as_ref().and_then(|c| c.poll_timeout())
+    }
+
+    pub fn complete(&self) -> bool {
+        self.events.contains(&Event::HandshakeComplete)
+    }
+
+    pub fn failure(&self) -> Option<&dtls13_handshake::Error> {
+        self.events.iter().find_map(|e| match e {
+            Event::Failed(err) => Some(err),
+            _ => None,
+        })
+    }
+
+    /// Checks what the case expects of a finished run.
+    pub fn check(&self, case: &Case) {
+        assert!(
+            self.complete(),
+            "{}: no handshake: {:?}",
+            case.name,
+            self.events
+        );
+        assert!(
+            self.failure().is_none(),
+            "{}: {:?}",
+            case.name,
+            self.failure()
+        );
+        let conn = self.conn.as_ref().unwrap();
+        let n = conn.negotiated();
+        assert_eq!(n.cipher_suite, case.suite, "{}", case.name);
+        assert_eq!(n.group, case.group, "{}", case.name);
+        assert_eq!(
+            self.hello_retries > 0,
+            case.hello_retry,
+            "{}: HelloRetryRequests {}",
+            case.name,
+            self.hello_retries
+        );
+        assert_eq!(
+            conn.peer_certificates().is_some(),
+            case.client_cert,
+            "{}",
+            case.name
+        );
+        assert!(
+            !self.received.is_empty(),
+            "{}: no application data",
+            case.name
+        );
+        if case.key_updates != KeyUpdates::None {
+            for dir in ["Receiving", "Sending"] {
+                assert!(
+                    self.events
+                        .iter()
+                        .any(|e| format!("{e:?}").contains(&format!("direction: {dir}"))),
+                    "{}: no KeyUpdate {dir}: {:?}",
+                    case.name,
+                    self.events
+                );
+            }
+        }
+    }
+}
+
+/// Replays `rec` against a fresh server and compares every output.
+pub fn replay(rec: &Recording) -> ServerSide {
+    let case = case(&rec.case);
+    let mut s = ServerSide::new(case, Instant::now(), Some(rec.signatures.clone()));
+    let mut expected_outs = Vec::new();
+    for op in &rec.ops {
+        if op.is_input() || matches!(op, Op::LostIn(..)) {
+            for d in s.apply(op.clone()) {
+                expected_outs.push(d);
+            }
+        }
+    }
+    // the recorded log, with each datagram the server sent in place
+    let mut got = Vec::new();
+    let mut outs = expected_outs.into_iter();
+    for op in &rec.ops {
+        match op {
+            Op::Out(_) | Op::LostOut(_) => {
+                let d = outs.next().unwrap_or_default();
+                got.push(match op {
+                    Op::Out(_) => Op::Out(d),
+                    _ => Op::LostOut(d),
+                });
+            }
+            _ => {}
+        }
+    }
+    assert!(outs.next().is_none(), "{}: the replay sent more", rec.case);
+    let want: Vec<&Op> = rec
+        .ops
+        .iter()
+        .filter(|o| matches!(o, Op::Out(_) | Op::LostOut(_)))
+        .collect();
+    assert_eq!(want.len(), got.len(), "{}", rec.case);
+    for (i, (w, g)) in want.iter().zip(&got).enumerate() {
+        assert_eq!(*w, g, "{}: datagram {i} of the server differs", rec.case);
+    }
+    // and the rest of the log: what was received and the events
+    let strip = |ops: &[Op]| -> Vec<Op> {
+        ops.iter()
+            .filter(|o| matches!(o, Op::Recv(_) | Op::Event(_)))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(strip(&rec.ops), strip(&s.log), "{}", rec.case);
+    assert!(
+        s.signatures.lock().unwrap().is_empty(),
+        "{}: recorded signatures left over",
+        rec.case
+    );
+    s
+}

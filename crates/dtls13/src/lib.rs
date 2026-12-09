@@ -1,23 +1,256 @@
-//! DTLS 1.3 ([RFC 9147]) and DTLS 1.2 ([RFC 6347]) in Rust, sans-I/O, with the
-//! hybrid X25519MLKEM768 key exchange ([RFC 10024]).
-//!
-//! **Status: in development.** This is the facade that re-exports the
-//! protocol crates behind cargo features. So far it has the wire codec,
-//! [`codec`], the crypto provider traits, [`crypto`] (with the aws-lc-rs
-//! provider behind the default feature `aws-lc-rs`), key derivation,
-//! [`keys`], the record layer, [`record`], handshake fragmentation,
-//! flights and retransmission, [`fragment`], stateless cookies, [`cookie`],
-//! and certificates, [`cert`] (with the rustls-webpki client certificate
-//! verifier behind the default feature `webpki`), and the DTLS 1.3 server,
-//! [`handshake`] (the stateless acceptor and the server connection); DTLS
-//! 1.2, the client and the rest follow (see
-//! [docs/DESIGN.md](https://github.com/max3584/dtls13/blob/main/docs/DESIGN.md),
+//! DTLS 1.3 ([RFC 9147]) in Rust, sans-I/O: a server with a stateless,
+//! cookie-validating acceptor, certificate authentication both ways,
+//! KeyUpdate, and a deterministic network simulator for tests. DTLS 1.2
+//! ([RFC 6347]), the client and the hybrid X25519MLKEM768 key exchange
+//! ([RFC 10024]) by default come in later milestones
+//! ([docs/DESIGN.md](https://github.com/max3584/dtls13/blob/main/docs/DESIGN.md),
 //! "Milestones").
+//!
+//! **Status: in development, not published.** The DTLS 1.3 server
+//! interoperates with OpenSSL 4.1 (`openssl s_client -dtls1_3`) and dimpl
+//! 0.9.
+//!
+//! # Sans-I/O
+//!
+//! Nothing in this crate opens a socket, reads a clock, spawns a thread or
+//! needs an async runtime. You receive a datagram and hand it in with the
+//! current [`Instant`](std::time::Instant); you send what comes out; you
+//! call the timer when [`poll_timeout`][server::ServerConnection::poll_timeout]
+//! says. The same code runs on a blocking `UdpSocket`, inside tokio, or in
+//! a simulator.
+//!
+//! The server has two parts ([docs/DESIGN.md §4](https://github.com/max3584/dtls13/blob/main/docs/DESIGN.md#4-the-sans-io-api)):
+//!
+//! - one [`Acceptor`][server::Acceptor] per receive loop. It answers a
+//!   ClientHello without a cookie with a HelloRetryRequest whose cookie
+//!   carries everything it needs, so it keeps **no state per client** and
+//!   allocates nothing before the client has proved its address (RFC 9147
+//!   §5.1). A ClientHello with a valid cookie becomes a connection;
+//! - one [`ServerConnection`][server::ServerConnection] per client, which
+//!   you keep in your own table (by address), feed with that client's
+//!   datagrams and drain with `poll_transmit` and `poll_event`.
+//!
+//! # A complete server
+//!
+//! An echo server on a blocking socket (the full program, with command
+//! line options and client certificates, is `examples/echo_server.rs`):
+//!
+//! ```no_run
+//! # #[cfg(all(feature = "server", feature = "aws-lc-rs"))]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::collections::HashMap;
+//! use std::net::{SocketAddr, UdpSocket};
+//! use std::sync::Arc;
+//! use std::time::{Duration, Instant, SystemTime};
+//!
+//! use dtls13::cert::CertifiedKey;
+//! use dtls13::cert::pki_types::CertificateDer;
+//! use dtls13::cookie::{CookieConfig, CookieKeys, CookieSecret, UnixTime};
+//! use dtls13::crypto::PrivateKeyDer;
+//! use dtls13::server::{Accept, Acceptor, CookiePolicy, Event, Route, ServerConfig, ServerConnection};
+//!
+//! let provider = dtls13::crypto::aws_lc_rs::provider();
+//! // the server's chain (leaf first) and its PKCS #8 key, in DER
+//! let chain = vec![CertificateDer::from(std::fs::read("server.der")?)];
+//! let key = std::fs::read("server.key.der")?;
+//! let key = CertifiedKey::from_der(chain, PrivateKeyDer::Pkcs8(&key), &*provider)?;
+//! let config = Arc::new(
+//!     ServerConfig::builder()
+//!         .with_single_cert(Arc::new(key))
+//!         // DTLS has no keep-alive: end connections that went quiet
+//!         .with_idle_timeout(Some(Duration::from_secs(300)))
+//!         .build()?,
+//! );
+//!
+//! // cookie keys that rotate on their own (CookieConfig::rotation_period)
+//! let seed = CookieSecret::generate(&*provider)?;
+//! let cookies = CookieKeys::with_schedule(
+//!     provider.clone(),
+//!     CookieConfig::default(),
+//!     &seed,
+//!     UnixTime::from(SystemTime::now()),
+//! )?;
+//! let mut acceptor = Acceptor::with_config(config, CookiePolicy::Always(cookies));
+//!
+//! let socket = UdpSocket::bind("0.0.0.0:4433")?;
+//! // a send error concerns one peer (port 0, a broadcast address, a route
+//! // that went away): it must not stop the server
+//! let send = |data: &[u8], peer: SocketAddr| socket.send_to(data, peer).is_ok();
+//! let mut conns: HashMap<SocketAddr, Box<ServerConnection>> = HashMap::new();
+//! let (mut buf, mut out) = (vec![0u8; 65536], vec![0u8; 2048]);
+//! loop {
+//!     // sleep until a datagram comes or the earliest timer is due
+//!     let next = conns.values().filter_map(|c| c.poll_timeout()).min();
+//!     socket.set_read_timeout(next.map(|t| {
+//!         t.saturating_duration_since(Instant::now()).max(Duration::from_millis(1))
+//!     }))?;
+//!     // (a real server tells a timeout from a socket error here)
+//!     if let Ok((n, peer)) = socket.recv_from(&mut buf) {
+//!         let (now, datagram) = (Instant::now(), &mut buf[..n]);
+//!         // the routing rules, see "Routing datagrams safely" below
+//!         let route = Acceptor::route(datagram, conns.get(&peer).map(|c| &**c));
+//!         match route {
+//!             Route::Connection => {
+//!                 let conn = conns.get_mut(&peer).expect("routed to a connection");
+//!                 for data in conn.handle_datagram(now, datagram) {
+//!                     // the application data, decrypted in place: echo it
+//!                     if let Ok(m) = conn.send(now, data, &mut out) {
+//!                         send(&out[..m], peer);
+//!                     }
+//!                 }
+//!             }
+//!             _ => {
+//!                 let reply = if route == Route::AcceptRequiringCookie {
+//!                     acceptor.accept_requiring_cookie(now, &peer.into(), datagram, &mut out)
+//!                 } else {
+//!                     acceptor.accept(now, &peer.into(), datagram, &mut out)
+//!                 };
+//!                 match reply {
+//!                     Accept::Reply(m) => {
+//!                         send(&out[..m], peer);
+//!                     }
+//!                     Accept::New { conn, hello } => {
+//!                         // (and a cap on the table's size, by address prefix)
+//!                         if route == Route::Accept || hello.may_replace_existing() {
+//!                             conns.insert(peer, conn);
+//!                         }
+//!                     }
+//!                     _ => {} // dropped; nothing was kept
+//!                 }
+//!             }
+//!         }
+//!     }
+//!     let now = Instant::now();
+//!     let mut unreachable = Vec::new();
+//!     for (peer, conn) in &mut conns {
+//!         if conn.poll_timeout().is_some_and(|t| t <= now) {
+//!             conn.handle_timeout(now);
+//!         }
+//!         while let Some(m) = conn.poll_transmit(now, &mut out) {
+//!             if !send(&out[..m], *peer) {
+//!                 unreachable.push(*peer);
+//!                 break;
+//!             }
+//!         }
+//!         while let Some(event) = conn.poll_event() {
+//!             if let Event::HandshakeComplete = event {
+//!                 println!("{peer}: {:?}", conn.negotiated());
+//!             }
+//!         }
+//!     }
+//!     for peer in unreachable {
+//!         conns.remove(&peer);
+//!     }
+//!     // closed, failed or idle: gone
+//!     conns.retain(|_, c| !c.is_closed());
+//! }
+//! # }
+//! # #[cfg(not(all(feature = "server", feature = "aws-lc-rs")))]
+//! # fn main() {}
+//! ```
+//!
+//! # Routing datagrams safely
+//!
+//! The table from address to connection is yours (so are its limits and
+//! its eviction policy), and so is the decision where a datagram goes.
+//! [`Acceptor::route`][server::Acceptor::route] makes it from the
+//! datagram and the connection the address has now:
+//!
+//! 1. **No connection for the address**: to
+//!    [`Acceptor::accept`][server::Acceptor::accept]. Whatever is not a
+//!    ClientHello is dropped there without an answer.
+//! 2. **A connection, and the datagram is not a ClientHello, or is a
+//!    ClientHello with the connection's own random**: to the connection.
+//!    A ClientHello with the same random is the client resending its
+//!    ClientHello because the server's flight was lost; the connection
+//!    resends its flight (rate-limited). Sending it to the acceptor
+//!    instead would make a second connection, with another ServerHello,
+//!    that the client would never answer.
+//! 3. **A connection, and a ClientHello with another random**: a new
+//!    association from the same address (RFC 9147 §5.11, for example a
+//!    client that restarted). To
+//!    [`Acceptor::accept_requiring_cookie`][server::Acceptor::accept_requiring_cookie],
+//!    which always asks for a cookie, so that the connection it returns
+//!    has proved the address. Only that connection may replace the old
+//!    one ([`AcceptedHello::may_replace_existing`][server::AcceptedHello::may_replace_existing]):
+//!    RFC 9147 §5.11 forbids destroying a live association for a
+//!    ClientHello that anyone who knows the address could have sent.
+//!
+//! Remove a connection once it [`is_closed`][server::ServerConnection::is_closed]
+//! (after draining its last `poll_transmit`, which may hold an alert).
+//!
+//! With [`CookiePolicy::Always`][server::CookiePolicy::Always] (the
+//! default to use, RFC 9147 §5.1) every connection is validated.
+//! [`CookiePolicy::WhenNeeded`][server::CookiePolicy::WhenNeeded] skips
+//! the cookie round trip when the client's key share is acceptable and the
+//! server's first flight fits twice in three times the ClientHello; it is for
+//! networks where amplification is not a concern.
+//!
+//! # Features
+//!
+//! | Feature | Default | What it turns on |
+//! |---|---|---|
+//! | `server` | yes | [`server`][server]: the DTLS 1.3 acceptor and server connection |
+//! | `aws-lc-rs` | yes | the default crypto provider, `crypto::aws_lc_rs`, and `ServerConfig::builder` |
+//! | `webpki` | yes | `cert::WebPkiClientVerifier`, the client certificate verifier built on rustls-webpki |
+//!
+//! Without `aws-lc-rs`, bring your own [`crypto::CryptoProvider`] and use
+//! `ServerConfig::builder_with_provider`. The features `client`, `dtls12`
+//! and `mlkem` of the design come with the client, DTLS 1.2 and the hybrid
+//! groups.
+//!
+//! # The crates
+//!
+//! This crate re-exports the protocol crates, which can also be used on
+//! their own (for example the codec in a sniffer):
+//! [`codec`] (wire formats), [`crypto`] (the provider traits), [`keys`]
+//! (the key schedule), [`record`] (record protection), [`fragment`]
+//! (fragmentation, flights, retransmission, ACKs), [`cookie`] (stateless
+//! cookies), [`cert`] (certificates and signatures) and, with `server`,
+//! [`server`][server] (`dtls13-handshake`). To test an integration without a
+//! network, `dtls13-sim` is a deterministic simulator with loss,
+//! duplication, reordering and MTU changes.
 //!
 //! [RFC 9147]: https://www.rfc-editor.org/rfc/rfc9147
 //! [RFC 6347]: https://www.rfc-editor.org/rfc/rfc6347
 //! [RFC 10024]: https://www.rfc-editor.org/rfc/rfc10024
 
+#![cfg_attr(
+    feature = "server",
+    doc = r#"
+[server::AcceptedHello::may_replace_existing]: server::AcceptedHello::may_replace_existing
+[server::Acceptor]: server::Acceptor
+[server::Acceptor::accept]: server::Acceptor::accept
+[server::Acceptor::accept_requiring_cookie]: server::Acceptor::accept_requiring_cookie
+[server::Acceptor::route]: server::Acceptor::route
+[server::CookiePolicy::Always]: server::CookiePolicy::Always
+[server::CookiePolicy::WhenNeeded]: server::CookiePolicy::WhenNeeded
+[server::ServerConnection]: server::ServerConnection
+[server::ServerConnection::is_closed]: server::ServerConnection::is_closed
+[server::ServerConnection::poll_timeout]: server::ServerConnection::poll_timeout
+[server]: server
+"#
+)]
+#![cfg_attr(
+    not(feature = "server"),
+    doc = r#"
+[server::AcceptedHello::may_replace_existing]: https://docs.rs/dtls13-handshake
+[server::Acceptor]: https://docs.rs/dtls13-handshake
+[server::Acceptor::accept]: https://docs.rs/dtls13-handshake
+[server::Acceptor::accept_requiring_cookie]: https://docs.rs/dtls13-handshake
+[server::Acceptor::route]: https://docs.rs/dtls13-handshake
+[server::CookiePolicy::Always]: https://docs.rs/dtls13-handshake
+[server::CookiePolicy::WhenNeeded]: https://docs.rs/dtls13-handshake
+[server::ServerConnection]: https://docs.rs/dtls13-handshake
+[server::ServerConnection::is_closed]: https://docs.rs/dtls13-handshake
+[server::ServerConnection::poll_timeout]: https://docs.rs/dtls13-handshake
+[server]: https://docs.rs/dtls13-handshake
+"#
+)]
+// The links to the server module are defined above twice, for builds with
+// and without the `server` feature; with it, the definitions name their own
+// target, which this lint reports.
+#![allow(rustdoc::redundant_explicit_links)]
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -52,7 +285,20 @@ pub use dtls13_cookie as cookie;
 /// verification (the [`dtls13-cert`](https://docs.rs/dtls13-cert) crate).
 pub use dtls13_cert as cert;
 
-/// The DTLS 1.3 server: the stateless acceptor with HelloRetryRequest
-/// cookies and the server connection (the
-/// [`dtls13-handshake`](https://docs.rs/dtls13-handshake) crate).
-pub use dtls13_handshake as handshake;
+/// The DTLS 1.3 server: the stateless [`Acceptor`](server::Acceptor) with
+/// HelloRetryRequest cookies, the [`ServerConfig`]
+/// and the [`ServerConnection`](server::ServerConnection) (the
+/// [`dtls13-handshake`](https://docs.rs/dtls13-handshake) crate), with the
+/// cookie and certificate types a server needs.
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
+pub mod server {
+    pub use dtls13_handshake::*;
+
+    pub use dtls13_cert::{CertifiedKey, ClientCertVerifier, ResolvesServerCert};
+    pub use dtls13_cookie::{ClientAddress, CookieConfig, CookieKeys, CookieSecret};
+}
+
+#[cfg(feature = "server")]
+#[cfg_attr(docsrs, doc(cfg(feature = "server")))]
+pub use dtls13_handshake::{Error, Event, ServerConfig};

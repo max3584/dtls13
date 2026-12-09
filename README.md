@@ -9,10 +9,45 @@ draft-ietf-tls-ecdhe-mlkem) on top of DTLS 1.3.
 provider traits with the aws-lc-rs provider (`dtls13-crypto`), key
 derivation (`dtls13-keys`), the record layer (`dtls13-record`), handshake
 fragmentation, flights and retransmission (`dtls13-fragment`), stateless
-cookies (`dtls13-cookie`), certificates (`dtls13-cert`) and a first DTLS 1.3
-server (`dtls13-handshake`: the stateless acceptor and the server
-connection, tested with the network simulator `dtls13-sim`) exist so far.
-DTLS 1.2, the client side and X25519MLKEM768 are not there yet.**
+cookies (`dtls13-cookie`), certificates (`dtls13-cert`), a DTLS 1.3 server
+(`dtls13-handshake`: the stateless acceptor and the server connection,
+tested with the network simulator `dtls13-sim`) and the facade `dtls13`
+with an echo example exist so far. The server interoperates with OpenSSL
+4.1's `s_client -dtls1_3` (checked in CI, `.github/workflows/interop.yml`)
+and dimpl 0.9. DTLS 1.2, the client side and X25519MLKEM768 by default are
+not there yet.**
+
+## Try it: the echo server
+
+`crates/dtls13/examples/echo_server.rs` is a complete server on a plain
+`std::net::UdpSocket`: it answers every client with a stateless
+HelloRetryRequest cookie, keeps one connection per address, and sends every
+application datagram back. It takes the server's certificate chain and key
+(PEM or DER; ECDSA P-256 or P-384, or Ed25519):
+
+```sh
+cargo run -p dtls13 --example echo_server -- cert.pem key.pem --listen 127.0.0.1:4433
+```
+
+With `--client-ca root.pem` it asks for a client certificate issued under
+that root (`--require-client-cert` makes it mandatory); `--mtu N` sets the
+largest datagram it sends; `--max-connections N` (1000) caps the table and
+`--idle-timeout SECONDS` (300, 0 for none) ends connections that went
+quiet. Any DTLS 1.3 client can talk to it, for example
+OpenSSL 4.1 or later:
+
+```sh
+openssl s_client -dtls1_3 -connect 127.0.0.1:4433
+```
+
+Type a line and it comes back. The test certificates in
+`crates/dtls13-cert/tests/fixtures/` work for a quick try (DER):
+
+```sh
+cargo run -p dtls13 --example echo_server -- \
+    crates/dtls13-cert/tests/fixtures/server-p256.der \
+    crates/dtls13-cert/tests/fixtures/server-p256.key.der
+```
 
 ## Why
 
@@ -47,7 +82,7 @@ forwarding rules, but the crates are meant to be usable on their own.
   exist ([RFC 8448] and others), fuzz targets, and unit tests. CI checks
   interoperability with independent implementations.
 
-## Planned crates
+## Crates
 
 The crates are meant to be ordinary dependencies for any project, published on
 crates.io (nothing is published yet). Most users depend on the facade crate
@@ -56,7 +91,7 @@ the codec for a sniffer or a proxy, can depend on that crate alone.
 
 | Crate | Scope |
 |---|---|
-| `dtls13` | Facade: re-exports the crates below behind the features `server`, `client`, `dtls12`, `mlkem`, `aws-lc-rs`, `webpki` |
+| `dtls13` | Facade: re-exports the crates below behind the features `server`, `aws-lc-rs` and `webpki` (later `client`, `dtls12`, `mlkem`) |
 | `dtls13-codec` | Encoding and decoding of records and handshake messages (pure functions) |
 | `dtls13-crypto` | The crypto provider traits, with aws-lc-rs as the default provider |
 | `dtls13-record` | Record layer: protection, epochs, the replay window |

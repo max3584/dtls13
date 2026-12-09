@@ -1,8 +1,9 @@
 name: CI
 
 # The checks every pull request needs. The job ids are the check names
-# (fmt, clippy, test, deny, doc, msrv); keep them stable, because branch
-# protection refers to them by name.
+# (fmt, clippy, test, deny, doc, msrv, features; features is not required
+# yet); keep them stable, because
+# branch protection refers to them by name.
 on:
   push:
     branches: [main]
@@ -69,6 +70,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --locked --no-deps --workspace --all-features
+
+  # Every crate without its default features and with each feature alone,
+  # the facade with every combination of its features (clippy, doctests,
+  # docs), and the docs without default features: the other jobs build
+  # with all features only.
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: .github/scripts/features.sh
 
   # The minimum supported Rust version: `rust-version` in Cargo.toml. Only the
   # libraries are checked (not tests, benches or examples), because users build

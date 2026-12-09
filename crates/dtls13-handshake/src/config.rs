@@ -89,7 +89,8 @@ impl Default for Limits {
 
 /// The configuration of a DTLS 1.3 server: what it offers, its
 /// certificates, its limits and timers. Built with
-/// [`ServerConfig::builder`] (or [`ServerConfig::builder_with_provider`])
+/// `ServerConfig::builder` (feature `aws-lc-rs`) or
+/// [`ServerConfig::builder_with_provider`]
 /// and shared by every connection that uses it (`Arc<ServerConfig>`).
 pub struct ServerConfig {
     pub(crate) provider: Arc<dyn CryptoProvider>,
@@ -101,6 +102,8 @@ pub struct ServerConfig {
     pub(crate) limits: Limits,
     pub(crate) timer: TimerConfig,
     pub(crate) handshake_timeout: Duration,
+    pub(crate) idle_timeout: Option<Duration>,
+    pub(crate) send_empty_ticket: bool,
     pub(crate) mtu: usize,
     pub(crate) record: RecordConfig,
     pub(crate) record_size_limit: u16,
@@ -125,6 +128,7 @@ impl fmt::Debug for ServerConfig {
             .field("client_auth", &self.client_verifier.is_some())
             .field("mtu", &self.mtu)
             .field("handshake_timeout", &self.handshake_timeout)
+            .field("idle_timeout", &self.idle_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -149,6 +153,8 @@ impl ServerConfig {
             limits: Limits::default(),
             timer: TimerConfig::default(),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            idle_timeout: None,
+            send_empty_ticket: true,
             mtu: DEFAULT_MTU,
             record: RecordConfig::default(),
             record_size_limit: MAX_INNER_PLAINTEXT_LEN as u16,
@@ -191,6 +197,17 @@ impl ServerConfig {
         &self.limits
     }
 
+    /// Whether an empty NewSessionTicket follows the handshake
+    /// ([`ServerConfigBuilder::with_empty_session_ticket`]).
+    pub fn sends_empty_session_ticket(&self) -> bool {
+        self.send_empty_ticket
+    }
+
+    /// The idle timeout of established connections, if any.
+    pub fn idle_timeout(&self) -> Option<Duration> {
+        self.idle_timeout
+    }
+
     /// The largest datagram the server sends.
     pub fn mtu(&self) -> usize {
         self.mtu
@@ -223,6 +240,8 @@ pub struct ServerConfigBuilder {
     limits: Limits,
     timer: TimerConfig,
     handshake_timeout: Duration,
+    idle_timeout: Option<Duration>,
+    send_empty_ticket: bool,
     mtu: usize,
     record: RecordConfig,
     record_size_limit: u16,
@@ -323,6 +342,39 @@ impl ServerConfigBuilder {
     /// The handshake deadline. Default 30 s.
     pub fn with_handshake_timeout(mut self, timeout: Duration) -> Self {
         self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Ends an established connection when no authentic record has come
+    /// from the client for `timeout` ([`Error::IdleTimeout`], with a
+    /// close_notify; [`ServerConnection::poll_timeout`](crate::ServerConnection::poll_timeout)
+    /// includes the deadline). Only the client's protected records count:
+    /// what the server sends does not, and nor does anything unprotected
+    /// (anyone can send that). `None`, the default, keeps a connection
+    /// until it is closed: the application owns its session table and its
+    /// eviction (docs/DESIGN.md §4.1), and DTLS has no keep-alive, so a
+    /// useful value depends on the application's traffic.
+    pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    /// Sends one NewSessionTicket right after the handshake, with
+    /// `ticket_lifetime` 0 (RFC 8446 §4.6.1: "a value of zero indicates
+    /// that the ticket should be discarded immediately"): no resumption is
+    /// offered. On by default, for interoperability: OpenSSL 4.1.1's
+    /// client can otherwise stop after the handshake when the server's
+    /// first datagram was lost but a later one of its flight arrived; the
+    /// ticket gets it going again (docs/DESIGN.md §9.5).
+    ///
+    /// The cost: one more record and its ACK per handshake, and a
+    /// [`ServerConnection::key_update`](crate::ServerConnection::key_update)
+    /// waits until the ticket is acknowledged (about one round trip;
+    /// RFC 9147 §8 and erratum 8047). An unacknowledged ticket is resent
+    /// on the retransmission timer and then dropped without ending the
+    /// connection.
+    pub fn with_empty_session_ticket(mut self, send: bool) -> Self {
+        self.send_empty_ticket = send;
         self
     }
 
@@ -456,6 +508,9 @@ impl ServerConfigBuilder {
         if self.handshake_timeout.is_zero() {
             return Err(Error::Config("handshake timeout of zero"));
         }
+        if self.idle_timeout.is_some_and(|t| t.is_zero()) {
+            return Err(Error::Config("idle timeout of zero"));
+        }
         // the record layer checks its own configuration
         let probe = suites
             .first()
@@ -473,6 +528,8 @@ impl ServerConfigBuilder {
             limits: self.limits,
             timer: self.timer,
             handshake_timeout: self.handshake_timeout,
+            idle_timeout: self.idle_timeout,
+            send_empty_ticket: self.send_empty_ticket,
             mtu: self.mtu,
             record: self.record,
             record_size_limit: self.record_size_limit,

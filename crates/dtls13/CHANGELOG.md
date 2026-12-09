@@ -17,5 +17,14 @@ the rules in docs/DESIGN.md ("Library hygiene").
 - `dtls13::cookie`, a re-export of `dtls13-cookie`.
 - `dtls13::cert`, a re-export of `dtls13-cert`, and the default feature
   `webpki` that builds its rustls-webpki client certificate verifier.
-- `dtls13::handshake`, a re-export of `dtls13-handshake` (the DTLS 1.3
-  server); the `aws-lc-rs` feature also gives it `ServerConfig::builder`.
+- `dtls13::server` behind the default feature `server`: the DTLS 1.3
+  server of `dtls13-handshake` (`Acceptor`, `Route`, `ServerConfig`,
+  `ServerConnection`, `Event`, ...) with the cookie and certificate types a
+  server needs; `Error`, `Event` and `ServerConfig` also at the root. The
+  `aws-lc-rs` feature also gives it `ServerConfig::builder`. (Before M9
+  the server was re-exported as `dtls13::handshake`.)
+- The crate documentation: a complete server, the routing rules (RFC 9147
+  §5.11), the features.
+- `examples/echo_server.rs`: an echo server on `std::net::UdpSocket` with
+  PEM or DER keys, optional client certificates, a connection cap and an
+  idle timeout; a failed send drops that peer only.

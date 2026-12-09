@@ -14,7 +14,7 @@ use dtls13_keys::ClientHello1Hash;
 use crate::config::{ServerConfig, SystemTimeProvider, TimeProvider};
 use crate::error::Error;
 use crate::hello::{self, AfterRetry, BINDING_LEN, Hello};
-use crate::server::{Retry, ServerConnection, Setup};
+use crate::server::{Retry, ServerConnection, Setup, first_flight_bound};
 use crate::wire;
 
 /// The largest ClientHello body the acceptor reads from one datagram. A
@@ -46,10 +46,12 @@ pub enum CookiePolicy {
     /// allocated for it. rproxy's choice (docs/DESIGN.md §11, Q1).
     Always(CookieKeys),
     /// The cookie exchange is skipped when the client sent an acceptable
-    /// key share: for networks where amplification is not a concern (RFC
-    /// 9147 §5.1: "the server MAY be configured not to perform a cookie
-    /// exchange"). The connection then sends at most three times what it
-    /// received until the handshake completes. A HelloRetryRequest that
+    /// key share and three times the ClientHello holds the server's first
+    /// flight twice (once, and once more after a loss): for networks where
+    /// amplification is not a concern (RFC 9147 §5.1: "the server MAY be
+    /// configured not to perform a cookie exchange"). The connection then
+    /// sends at most three times what it received until the handshake
+    /// completes; a hello too small for that gets the cookie exchange. A HelloRetryRequest that
     /// asks for another key share still carries a cookie, so the acceptor
     /// stays stateless.
     WhenNeeded(CookieKeys),
@@ -111,6 +113,21 @@ impl AcceptedHello {
     pub fn may_replace_existing(&self) -> bool {
         self.address_validated
     }
+}
+
+/// Where a datagram goes: the answer of [`Acceptor::route`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Route {
+    /// To the address's connection, [`ServerConnection::handle_datagram`].
+    Connection,
+    /// The address has no connection: to [`Acceptor::accept`].
+    Accept,
+    /// A ClientHello that starts a new association on an address that
+    /// has a connection (RFC 9147 §5.11): to
+    /// [`Acceptor::accept_requiring_cookie`]. A connection it returns
+    /// replaces the old one; until then the old one stays.
+    AcceptRequiringCookie,
 }
 
 /// What [`Acceptor::accept`] did with a datagram.
@@ -214,6 +231,41 @@ impl Acceptor {
     pub fn client_hello_random(datagram: &[u8]) -> Option<[u8; 32]> {
         let (_, frag) = wire::first_client_hello(datagram)?;
         wire::client_hello_random(&frag)
+    }
+
+    /// Where a datagram from an address goes, given the connection that
+    /// address has now, if any (docs/DESIGN.md §4.3, the routing rules of
+    /// §3.12, "As implemented (M8)"):
+    ///
+    /// - no connection: [`Route::Accept`], for [`accept`](Self::accept);
+    /// - a connection, and the datagram is not a ClientHello, or is a
+    ///   ClientHello with the connection's own
+    ///   [`client_random`](ServerConnection::client_random) (a
+    ///   retransmission, which the connection answers by resending its
+    ///   flight): [`Route::Connection`], for
+    ///   [`ServerConnection::handle_datagram`];
+    /// - a connection, and a ClientHello with another random (a new
+    ///   association, RFC 9147 §5.11): [`Route::AcceptRequiringCookie`],
+    ///   for [`accept_requiring_cookie`](Self::accept_requiring_cookie),
+    ///   whose connection may then replace the old one.
+    ///
+    /// Cheap: no allocation, no cryptography. Remove a connection from
+    /// the table once it [`is_closed`](ServerConnection::is_closed), so
+    /// that a later ClientHello from its address takes the first path.
+    pub fn route(datagram: &[u8], existing: Option<&ServerConnection>) -> Route {
+        let Some(conn) = existing else {
+            return Route::Accept;
+        };
+        match wire::first_client_hello(datagram) {
+            None => Route::Connection,
+            Some((_, frag)) => {
+                if wire::client_hello_random(&frag) == Some(conn.client_random()) {
+                    Route::Connection
+                } else {
+                    Route::AcceptRequiringCookie
+                }
+            }
+        }
     }
 
     /// Handles a datagram from `peer` that belongs to no connection (or a
@@ -337,15 +389,45 @@ impl Acceptor {
             // cookie exchange". The operator chose a network where
             // amplification is not a concern, so a refusal gets its alert
             // (at most 15 bytes) towards the unvalidated address.
-            return match hello::negotiate(&config, &hello, None).and_then(|neg| {
-                ServerConnection::accept(&config, setup.into_setup(&hello, neg, None, false))
-            }) {
-                Ok(conn) => new_connection(conn, &hello, false),
-                Err(e) => match e.alert() {
-                    Some(a) => alert(a, out),
-                    None => Accept::Drop(DropReason::Internal),
-                },
+            //
+            // Only when two transmissions of the whole first flight fit in
+            // three times the ClientHello (RFC 9147 §5.1: "A server SHOULD
+            // limit the amount of data it sends toward a client address to
+            // three times the amount of data sent by the client"): the
+            // flight once, and once more after a loss. A client need not
+            // acknowledge a partial flight (RFC 9147 §7.3: "the use of the
+            // ACK message is optional, because the peer will retransmit in
+            // any case"), and OpenSSL 4.1's sends nothing after a
+            // ServerHello until it has the rest, so a flight the limit
+            // holds back waits for a client that waits for it. A larger
+            // flight gets the cookie exchange, which validates the address
+            // (found with OpenSSL 4.1 in M9). The bound is computed before
+            // the key exchange and the signature, so a hello that gets a
+            // HelloRetryRequest costs no more than under
+            // CookiePolicy::Always.
+            let neg = match hello::negotiate(&config, &hello, None) {
+                Ok(neg) => neg,
+                Err(e) => {
+                    return match e.alert() {
+                        Some(a) => alert(a, out),
+                        None => Accept::Drop(DropReason::Internal),
+                    };
+                }
             };
+            let fits = first_flight_bound(&config, &hello, &neg)
+                .is_ok_and(|bound| bound.saturating_mul(2) <= datagram.len().saturating_mul(3));
+            if fits {
+                return match ServerConnection::accept(
+                    &config,
+                    setup.into_setup(&hello, neg, None, false),
+                ) {
+                    Ok(conn) => new_connection(conn, &hello, false),
+                    Err(e) => match e.alert() {
+                        Some(a) => alert(a, out),
+                        None => Accept::Drop(DropReason::Internal),
+                    },
+                };
+            }
         }
         self.hello_retry(&config, &hello, peer, unix, record_seq, datagram.len(), out)
     }

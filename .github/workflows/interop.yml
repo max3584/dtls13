@@ -1,0 +1,147 @@
+name: Interop
+
+# Interoperability with other DTLS implementations (docs/DESIGN.md §9.5).
+# Not a required check yet: it depends on an external build. The job id
+# (openssl) is the check name.
+#
+# OpenSSL 4.1 is the first release with DTLS 1.3 and no distribution ships
+# it yet, so it is built from the official release tarball (Apache-2.0),
+# pinned by version and SHA-256, and cached. Then:
+#
+# - `cargo test -p dtls13-handshake --test openssl -- --ignored`: one test
+#   per case (each group, each server key type and suite, both
+#   HelloRetryRequest paths, no cookie, client certificates, KeyUpdate both
+#   ways, small MTUs, lost datagrams), `openssl s_client -dtls1_3` against
+#   the server over UDP on the loopback. Each run is recorded and replayed
+#   at once; the recordings are uploaded as the artifact
+#   `openssl-recordings` (the ones in
+#   crates/dtls13-handshake/tests/vectors/openssl/ were made this way).
+# - the echo example (crates/dtls13/examples/echo_server.rs) with each
+#   server key type and three s_client processes at once.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # weekly, to notice changes of the runner image
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interop-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -D warnings
+  OPENSSL_VERSION: 4.1.1
+  # from https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz.sha256
+  # and https://www.openssl.org/source/openssl-4.1.1.tar.gz.sha256 (the same)
+  OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+
+jobs:
+  openssl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      # actions pinned by commit (the interop job runs third-party builds)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: cache the OpenSSL build
+        id: cache-openssl
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/openssl-${{ env.OPENSSL_VERSION }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-ubuntu-24.04-v1
+
+      - name: build OpenSSL from the release tarball
+        if: steps.cache-openssl.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/openssl-build"
+          mkdir -p "$work"
+          cd "$work"
+          tarball="openssl-$OPENSSL_VERSION.tar.gz"
+          curl -fsSL --retry 3 -o "$tarball" \
+            "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/$tarball"
+          echo "$OPENSSL_SHA256  $tarball" | sha256sum -c -
+          tar -xzf "$tarball"
+          cd "openssl-$OPENSSL_VERSION"
+          # static, only the command line tool is needed
+          ./Configure no-shared no-tests no-docs --prefix="$HOME/openssl-$OPENSSL_VERSION"
+          make -j"$(nproc)" build_programs
+          mkdir -p "$HOME/openssl-$OPENSSL_VERSION/bin"
+          cp apps/openssl "$HOME/openssl-$OPENSSL_VERSION/bin/"
+
+      - name: OpenSSL version
+        run: |
+          echo "OPENSSL_BIN=$HOME/openssl-$OPENSSL_VERSION/bin/openssl" >> "$GITHUB_ENV"
+          "$HOME/openssl-$OPENSSL_VERSION/bin/openssl" version
+          "$HOME/openssl-$OPENSSL_VERSION/bin/openssl" s_client -help 2>&1 | grep -- -dtls1_3
+
+      - name: s_client against the server (and record)
+        env:
+          DTLS13_RECORD_DIR: ${{ runner.temp }}/openssl-recordings
+        run: |
+          cargo test --locked -p dtls13-handshake --test openssl -- \
+            --ignored --test-threads 1
+
+      - name: the recordings replay
+        run: cargo test --locked -p dtls13-handshake --test recorded
+
+      - name: upload the recordings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: openssl-recordings
+          path: ${{ runner.temp }}/openssl-recordings
+          if-no-files-found: ignore
+
+      - name: the echo example with three clients at once
+        run: |
+          set -euo pipefail
+          cargo build --locked -p dtls13 --example echo_server
+          fixtures=crates/dtls13-cert/tests/fixtures
+          server=target/debug/examples/echo_server
+          port=24433
+          for key in p256 p384 ed25519; do
+            root=root-p256
+            [ "$key" = p384 ] && root=root-p384
+            log="$RUNNER_TEMP/echo-$key.log"
+            "$server" "$fixtures/server-$key.der" "$fixtures/server-$key.key.der" \
+              --listen "127.0.0.1:$port" --client-ca "$fixtures/root-p256.der" >"$log" 2>&1 &
+            pid=$!
+            sleep 1
+            pids=()
+            for i in 1 2 3; do
+              ( sleep 1; echo "hello $key $i"; sleep 2 ) | "$OPENSSL_BIN" s_client -dtls1_3 \
+                -connect "127.0.0.1:$port" -nocommands \
+                -cert "$fixtures/client-p256.der" -certform DER \
+                -key "$fixtures/client-p256.key.der" -keyform DER \
+                >"$RUNNER_TEMP/client-$key-$i.log" 2>&1 &
+              pids+=($!)
+            done
+            for p in "${pids[@]}"; do wait "$p" || true; done
+            kill "$pid"
+            cat "$log"
+            for i in 1 2 3; do
+              grep -q "hello $key $i" "$RUNNER_TEMP/client-$key-$i.log" || {
+                echo "client $i got no echo with the $key key"
+                cat "$RUNNER_TEMP/client-$key-$i.log"
+                exit 1
+              }
+            done
+            [ "$(grep -c 'handshake complete' "$log")" = 3 ]
+            [ "$(grep -c 'client certificate: true' "$log")" = 3 ]
+            port=$((port + 1))
+          done

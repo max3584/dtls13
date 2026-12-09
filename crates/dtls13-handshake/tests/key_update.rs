@@ -502,3 +502,86 @@ fn an_ack_naming_an_epoch_the_server_never_sent_in_is_refused() {
         Some(AlertDescription::ILLEGAL_PARAMETER)
     );
 }
+
+// ------------------------------------------------- the empty NewSessionTicket
+
+/// A handshake whose last server datagram (the ACK of the final flight and
+/// the NewSessionTicket) reached the client, but not the client's answer.
+fn ticket_sent(config: Arc<dtls13_handshake::ServerConfig>) -> (Pair, Vec<Vec<u8>>) {
+    let mut p = Pair::new(config, ClientConfig::new());
+    for d in p.until_final_flight() {
+        p.deliver(d);
+    }
+    assert!(p.complete());
+    p.server_to_client();
+    let answer = p.client_output();
+    (p, answer)
+}
+
+#[test]
+fn an_empty_session_ticket_follows_the_handshake() {
+    // docs/DESIGN.md §3.13, "As implemented (M9)": on by default, as its
+    // own post-handshake flight (RFC 9147 §5.8.4); a KeyUpdate waits for
+    // its ACK (RFC 9147 §8, erratum 8047: every earlier message
+    // acknowledged first)
+    let (mut p, answer) = ticket_sent(server_config());
+    assert_eq!(answer.len(), 1, "the client acknowledges the ticket");
+    let now = p.now;
+    assert_eq!(
+        p.conn().key_update(now, false),
+        Err(Error::KeyUpdateInProgress)
+    );
+    for d in answer {
+        p.deliver(d);
+    }
+    let now = p.now;
+    p.conn().key_update(now, false).unwrap();
+    p.run();
+    assert!(p.events.iter().any(|e| matches!(
+        e,
+        Event::KeyUpdated {
+            direction: KeyUpdateDirection::Sending,
+            ..
+        }
+    )));
+    assert!(ping(&mut p, b"after the ticket"));
+}
+
+#[test]
+fn a_lost_ticket_is_resent_and_given_up_quietly() {
+    // the client's ACK never arrives: the ticket is retransmitted on its
+    // timer, then dropped without ending the connection (it is only a
+    // courtesy to clients that need one)
+    let (mut p, _lost) = ticket_sent(server_config());
+    let mut resent = 0;
+    for _ in 0..200 {
+        let Some(t) = p.conn().poll_timeout() else {
+            break;
+        };
+        if t > p.now + Duration::from_secs(200) {
+            break; // only the grace period of the handshake keys is left
+        }
+        p.now = t;
+        let now = p.now;
+        p.conn().handle_timeout(now);
+        resent += p.server_output().len();
+    }
+    assert_eq!(resent, 7, "the retransmission limit");
+    assert!(p.failed().is_none(), "{:?}", p.events);
+    let now = p.now;
+    p.conn().key_update(now, false).unwrap();
+}
+
+#[test]
+fn without_the_empty_ticket_nothing_follows_the_final_ack() {
+    let config = Arc::new(
+        server_builder("server-p256")
+            .with_empty_session_ticket(false)
+            .build()
+            .unwrap(),
+    );
+    let (mut p, answer) = ticket_sent(config);
+    assert!(answer.is_empty(), "nothing to acknowledge");
+    let now = p.now;
+    p.conn().key_update(now, false).unwrap();
+}
