@@ -1,0 +1,48 @@
+[package]
+name = "dtls13-cert"
+description = "Certificate selection, CertificateVerify signatures and client certificate verification for DTLS 1.3 (RFC 9147) and DTLS 1.2 (RFC 6347), with a rustls-webpki verifier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["dtls", "tls", "x509", "certificate", "webpki"]
+categories = ["cryptography", "network-programming"]
+# Nothing is published before the first release (docs/DESIGN.md, "Library hygiene").
+publish = false
+
+[dependencies]
+dtls13-codec = { version = "0.0.0", path = "../dtls13-codec" }
+# Only the traits: signatures are made and checked by whatever provider the
+# user passes in, so the aws-lc-rs provider is not turned on here.
+dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", default-features = false }
+# MIT OR Apache-2.0. The common certificate types of the Rust TLS ecosystem
+# (CertificateDer, UnixTime, TrustAnchor) and the signature algorithm trait
+# rustls-webpki calls (docs/DESIGN.md §6).
+rustls-pki-types = { version = "1.12", default-features = false, features = ["std"] }
+# ISC. Path building, validity, key usage and name constraints for
+# `WebPkiClientVerifier` (docs/DESIGN.md §6). Its own crypto backends (ring,
+# aws-lc-rs) are not turned on: chain signatures are checked through the
+# crypto provider.
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"], optional = true }
+
+[features]
+default = ["webpki"]
+# `WebPkiClientVerifier`, the default client certificate verifier.
+webpki = ["dep:rustls-webpki"]
+
+[dev-dependencies]
+# The tests run against the aws-lc-rs provider.
+dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", features = ["aws-lc-rs"] }
+proptest = { version = "1", default-features = false, features = ["std"] }
+# An RSA chain algorithm for the test of `with_extra_chain_algorithms`
+# (tests/webpki.rs); the crate itself never does RSA.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+
+[[test]]
+name = "webpki"
+required-features = ["webpki"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

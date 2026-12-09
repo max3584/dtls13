@@ -1437,6 +1437,125 @@ pub trait ServerCertVerifier: Send + Sync + core::fmt::Debug { /* client side, l
 mapped to the alert RFC 8446 §6.2 names (bad_certificate, unknown_ca,
 certificate_expired, certificate_revoked, decrypt_error, ...).
 
+**As implemented (M7).** Differences from the sketch above, and why:
+
+- **`CertifiedKey` checks itself.** `CertifiedKey::new(chain, key)` (or
+  `from_der` with the provider) refuses an empty chain, a key that is not
+  the end-entity certificate's (public key or scheme differ), a key usage
+  without digitalSignature (RFC 8446 §4.4.2.2) and any key other than
+  ECDSA P-256, ECDSA P-384 or Ed25519; the fields are private behind
+  accessors. It encodes the Certificate body of both versions (DTLS 1.3
+  with an empty context and no entry extensions; DTLS 1.2) once. The
+  validity of the server's own certificate is not checked: it is
+  configuration.
+- **`ClientHelloInfo`** is `#[non_exhaustive]` with `new(version,
+  signature_schemes)` and `with_*` setters, and also carries
+  signature_algorithms_cert, supported_groups and
+  certificate_authorities; the version is the codec's `DtlsVersion`.
+  `CertifiedKey::suitability` decides whether a key fits and how well
+  (`Suitability { chain_advertised, known_authority }`, ordered): the
+  key's scheme must be in signature_algorithms and usable in the version;
+  in DTLS 1.2 an ECDSA key's curve must be in supported_groups (RFC 8422
+  §5.3; Ed25519 is not a NamedCurve and is not checked); the chain's
+  signatures are compared with signature_algorithms_cert (else
+  signature_algorithms), and a chain the client did not advertise is a
+  fallback (RFC 8446 §4.4.2.2), refused only if it uses SHA-1 the client
+  did not advertise. A certificate signature is mapped to a scheme with
+  the issuer's key when the chain holds the issuer (a P-384 issuer signing
+  with SHA-256 has no TLS 1.3 scheme) and by the hash alone for the last
+  certificate, whose issuer is not sent; RSASSA-PSS certificate
+  signatures are never taken as advertised (their hash is in parameters
+  the crate does not read). `choose_key` picks the best, the earliest on a
+  tie; `StaticCertResolver` and `SniCertResolver` use it. The SNI map
+  compares names without ASCII case and trailing dot, gives unknown names
+  and a missing server_name the default keys (if any), refuses IP
+  addresses, and with `webpki` checks that each certificate covers its
+  name.
+- **A small DER reader, `CertInfo`**, reads the key type, public key,
+  signature algorithm, issuer, subject and key usage, for the checks
+  above, for the client's key type and for CertificateVerify (rustls-webpki
+  does not expose them). It is strict DER (definite minimal lengths,
+  single-byte tags, nothing left over, inner and outer algorithms equal,
+  one key usage) and validates nothing. It is the crate's parsing surface,
+  so the crate denies the parsing lints of §3.4 and has the fuzz targets
+  `cert_parse` and `cert_verify`.
+- **Signatures**: `tls13_signed_content(side, transcript_hash)` builds the
+  RFC 8446 §4.4.3 content (`Side` mirrors `dtls13_keys::Side`; cert is at
+  the level of keys and does not depend on it);
+  `dtls12_server_key_exchange_content` the RFC 8422 §5.4 one; a DTLS 1.2
+  CertificateVerify signs `handshake_messages` as they are (RFC 8422
+  §5.8), which the handshake layer must keep in the single-fragment form
+  of RFC 6347 §4.2.6, since Ed25519 signs the messages, not a hash.
+  `verify_signature` checks the scheme was offered and is usable in the
+  version (`usable_for_handshake`: never SHA-1, MD5, SHA-224 or DSA; no
+  RSASSA-PKCS1-v1_5 in DTLS 1.3), that it fits the end-entity key, then
+  the signature. `ClientCertVerifier::verify_signature` takes the
+  `DtlsVersion` and the whole signed content.
+- **DTLS 1.2 curves and hashes.** In DTLS 1.2 the ECDSA code points name a
+  hash, not a curve (RFC 8446 §4.2.3: "implementations MUST be prepared to
+  accept a signature that uses any curve that they advertised"). The
+  providers verify only the TLS 1.3 pairs (P-256 with SHA-256, P-384 with
+  SHA-384), so a DTLS 1.2 peer with a P-384 key that signs with SHA-256 is
+  refused (illegal_parameter), and a P-384 server key needs a client that
+  offers ecdsa_secp384r1_sha384. Supporting the other pairs needs a
+  provider change; deferred until an interop test needs it.
+- **`WebPkiClientVerifier`** (builder: `allow_unauthenticated`,
+  `never_request`, `without_root_hints`, `with_crls`,
+  `only_check_end_entity_revocation`, `allow_unknown_revocation_status`,
+  `enforce_revocation_expiration`, `with_extra_chain_algorithms`) uses
+  rustls-webpki 0.103 without its own crypto backends: the chain's
+  signatures go through the provider for ECDSA P-256 / SHA-256, ECDSA
+  P-384 / SHA-384 and Ed25519 (other pairs, RSA CAs among them, are
+  unsupported_certificate unless the user adds algorithms). The client's
+  own key must be one of the provider's three types (RSA client keys are
+  always refused, as rproxy requires). The extended key usage must allow
+  id-kp-clientAuth when present (absent is accepted, RFC 5280
+  §4.2.1.12). With CRLs, an uncovered certificate is refused by default
+  and an expired CRL is accepted by default (as rustls). Root subjects
+  are the hints, as whole DER `Name`s, without duplicates.
+  `root_hint_subjects` returns an owned `DistinguishedNameBuf` (the
+  codec's `DistinguishedName` borrows). `ClientCertVerified` is a marker
+  made by `assertion()`.
+- **Errors.** Beyond the sketch: `CertificateRequired`
+  (certificate_required; `alert_for(Dtls12)` gives handshake_failure),
+  `UnknownRevocationStatus` and `ExpiredRevocationList`
+  (certificate_unknown), `BadChainSignature` (bad_certificate, RFC 8446
+  §6.2: "contained signatures that did not verify correctly"; `BadSignature`
+  is the CertificateVerify's, decrypt_error), `UnsupportedSignatureScheme`
+  (illegal_parameter), `UnsupportedSignatureAlgorithm`,
+  `UnsupportedCertificate` and `InvalidPurpose` (unsupported_certificate),
+  `NameConstraintViolation` and `InvalidCertificate(&str)`
+  (bad_certificate), `AccessDenied`, `Crypto` (internal_error), and
+  `Config(ConfigError)` with `Disposition::Refused`. `Other` holds an
+  `OtherError` (an `Arc`, equal by pointer) so that `CertError` stays
+  `Clone` and `PartialEq`.
+- **Dependencies**: `rustls-pki-types` is required (the traits use its
+  `CertificateDer` and `UnixTime`; re-exported as `dtls13_cert::pki_types`),
+  `rustls-webpki` is optional behind `webpki` (default). The facade gains
+  the `webpki` feature (default) and `dtls13::cert`. deny.toml needed no
+  new licence (rustls-webpki and untrusted are ISC).
+- **`ServerCertVerifier`** (the client side) is not defined yet: it comes
+  with the client (M13).
+- **Tests**: RFC 8448 §3 signs with rsa_pss_rsae_sha256 and a 1024-bit
+  key, which no provider here verifies; the test checks the PSS encoding
+  of our content against the RSA output computed by a script
+  (`tests/vectors/tools/rfc8448_pss.py`). The test PKI is generated by
+  OpenSSL with explicit algorithms and 100-year validity
+  (`tests/fixtures/generate.sh`); the tests pass their own time.
+
+Left to the handshake layer (TODO for M8 and M11): send missing_extension
+when a DTLS 1.3 ClientHello has no signature_algorithms and a certificate
+is needed (RFC 8446 §4.2.3); send handshake_failure when no key fits;
+build the CertificateRequest from `supported_schemes`,
+`root_hint_subjects` and, for DTLS 1.2, `DTLS12_CLIENT_CERTIFICATE_TYPES`;
+handle an empty client Certificate with `client_auth_mandatory`
+(`CertError::CertificateRequired`); require an empty
+certificate_request_context in the main handshake; ignore the
+CertificateEntry extensions it did not request; keep the DTLS 1.2
+handshake messages for the client's CertificateVerify; pass the current
+time to `verify_client_cert`; keep the verified chain for
+`peer_certificates()`.
+
 ### 3.12 `dtls13-handshake`
 
 **Responsibility.** The sans-I/O handshake state machines, the stateless
@@ -2305,6 +2424,8 @@ captures:
 | `acceptor` | Datagrams into `Acceptor::accept` (checks no allocation outside the pool, reply size) |
 | `server_handshake` | A structured sequence of datagrams and timer events into a `ServerConnection`, starting from a valid validated ClientHello, with the client side's keys known so the fuzzer can produce encrypted records |
 | `client_handshake` | Same for the client (later) |
+| `cert_parse` | Arbitrary bytes into dtls13-cert's DER reader and, as a one-certificate chain, into `CertifiedKey::new` with a fixed key: what is read lies inside the input, only the key's own certificate is accepted (M7) |
+| `cert_verify` | Arbitrary client chains and CertificateVerify signatures into `WebPkiClientVerifier` with the test PKI: only the valid fixtures are accepted, a signature only under a scheme that fits the key (M7) |
 
 CI runs each target for a short time on every pull request (a few minutes in
 total) and longer in a nightly job; crashes become regression tests. Fuzzing
