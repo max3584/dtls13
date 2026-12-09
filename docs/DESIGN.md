@@ -1843,8 +1843,10 @@ client certificates and KeyUpdate.) The rules were checked against the RFC texts
   smaller, overlapping fragments); `TimeProvider` returns the time since
   the Unix epoch.
 - **Client certificates** (the TODO list of §3.11). With a
-  `ClientCertVerifier` that offers client authentication
-  (`ServerConfigBuilder::with_client_cert_verifier`), the flight has a
+  `ClientCertVerifier` that offers client authentication or makes it
+  mandatory (`ServerConfigBuilder::with_client_cert_verifier`; a
+  mandatory verifier is always asked, whatever `offer_client_auth` says,
+  so no client completes unauthenticated against it), the flight has a
   CertificateRequest after EncryptedExtensions: an empty context, the
   verifier's `supported_schemes` as signature_algorithms (RFC 8446
   §4.3.2: "MUST be specified") and its `root_hint_subjects` as
@@ -1880,11 +1882,22 @@ client certificates and KeyUpdate.) The rules were checked against the RFC texts
   `KeyUpdated { direction: Sending, .. }`, and refuses a second update
   meanwhile (`Error::KeyUpdateInProgress`). Unacknowledged after the
   retransmission limit: `Error::KeyUpdateTimeout`. update_requested is
-  answered unless a KeyUpdate is already in flight, the next epoch would
-  pass `2^48 - 1` (§8: "SHOULD instead ignore the "update_requested"
-  flag"), or the last answer is younger than
-  `key_update_answer_interval` (1 s; docs/DESIGN.md §5.8, the rate limit
-  on the peer's KeyUpdates: the client's own new keys are still taken).
+  always answered (RFC 8446 §4.6.3, MUST), but the answer is owed rather
+  than sent at once while a KeyUpdate of the server is unacknowledged
+  (it follows the ACK) or while the last answer is younger than
+  `key_update_answer_interval` (1 s; §5.8, the rate limit on the peer's
+  KeyUpdates); several requests in that time get one answer, and the
+  client's own new keys are taken every time. It is ignored, as §8 says
+  for the epoch limit ("SHOULD instead ignore the "update_requested"
+  flag"), when the next epoch would pass `2^48 - 1` or no `message_seq`
+  is left (erratum 8048: it must not wrap; `key_update` is refused then,
+  with `Error::EpochsExhausted`). Application data stops
+  `KEY_UPDATE_RESERVE` (32) records before an epoch's AEAD limit
+  (`Error::KeysExhausted`, refused, and a KeyUpdate starts), so the
+  KeyUpdate's retransmissions and the ACKs owed while it waits for its
+  ACK can still be sealed in the old epoch; if even the reserve runs out
+  the connection fails with the record layer's `KeyExhausted` (no alert
+  can be sealed in that epoch).
   The server starts a KeyUpdate by itself when the record layer advises
   one (`needs_key_update` at 2^23 records sealed,
   `should_request_key_update`, with update_requested, at half the
@@ -1896,8 +1909,13 @@ client certificates and KeyUpdate.) The rules were checked against the RFC texts
   server's KeyUpdate from a lower epoch (and the other way round). The
   reported erratum 8108 would forbid that and deadlock such updates. So
   an ACK protected with application keys (epoch 3 and up) may name
-  records of any epoch, and the server's ACKs after the handshake name
-  every recorded record (`AckTracker::write_ack` with no epoch bound).
+  records up to the server's current write epoch (the peer can only
+  acknowledge what the server sent; above that, still illegal_parameter),
+  and the server's ACKs after the handshake name every recorded record
+  (`AckTracker::write_ack` with no epoch bound). Note for interop: a peer
+  that applies erratum 8108 literally after the handshake would refuse
+  such an ACK when the client's epoch is ahead of the server's; dimpl
+  0.9 does not.
   During the handshake, and for epoch-2 ACKs, the rule stays strict
   (`AckEpochTooHigh`, illegal_parameter). The erratum's aim (an
   unprotected ACK must not touch encrypted epochs) is kept: unprotected

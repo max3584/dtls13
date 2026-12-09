@@ -26,13 +26,18 @@ use dtls13_keys::{
     TrafficSecret, Transcript,
 };
 use dtls13_record::{
-    DatagramCursor, Disposition as RecordDisposition, MAX_SEND_EPOCH, RecordLayer13, SealOptions,
+    DatagramCursor, Disposition as RecordDisposition, MAX_SEND_EPOCH, RecordError, RecordLayer13,
+    SealOptions,
 };
 
 use crate::config::ServerConfig;
 use crate::error::Error;
 use crate::hello::{self, Hello};
 use crate::wire;
+
+/// Sequence numbers at the end of an epoch that `send` leaves for the
+/// KeyUpdate's retransmissions and ACKs (see `ServerConnection::send`).
+pub const KEY_UPDATE_RESERVE: u64 = 32;
 
 /// The most application data records one datagram yields
 /// ([`Incoming`]); more are dropped and counted.
@@ -250,6 +255,9 @@ pub struct ServerConnection {
     /// record that completed each (message_seq, epoch).
     completed_in: Vec<(u16, u64)>,
     last_key_update_answer: Option<Instant>,
+    /// The client asked for an update (update_requested) that the server
+    /// has not answered yet (RFC 8446 §4.6.3: it MUST be answered).
+    answer_owed: bool,
     /// The read epoch in use the connection saw last, and when to retire
     /// the one before it.
     read_in_use: Option<u64>,
@@ -436,7 +444,10 @@ impl ServerConnection {
         let verifier = config
             .client_verifier
             .as_ref()
-            .filter(|v| v.offer_client_auth());
+            // a verifier that makes authentication mandatory gets its
+            // certificate asked for even if it does not "offer" it: never
+            // complete unauthenticated against a mandatory verifier
+            .filter(|v| v.offer_client_auth() || v.client_auth_mandatory());
         let certificate_request = match verifier {
             Some(v) => {
                 let hints: Vec<DistinguishedName<'_>> = v
@@ -578,6 +589,7 @@ impl ServerConnection {
             peer_epoch: dtls13_keys::EPOCH_APPLICATION,
             completed_in: Vec::new(),
             last_key_update_answer: None,
+            answer_owed: false,
             read_in_use: None,
             retire_read_at: None,
             client_chain: Vec::new(),
@@ -1268,25 +1280,65 @@ impl ServerConnection {
             epoch: self.peer_epoch,
         });
         if ku.request_update == KeyUpdateRequest::Requested {
-            let answered_lately = self.last_key_update_answer.is_some_and(|t| {
-                now.saturating_duration_since(t) < self.config.key_update_answer_interval
-            });
-            // RFC 9147 §8: a sender that would exceed the epoch limit
-            // "SHOULD instead ignore the "update_requested" flag"; one with
-            // a KeyUpdate in flight already updates (RFC 8446 §4.6.3)
-            if !answered_lately && self.key_update.is_empty() && self.next_send_epoch_allowed() {
-                self.last_key_update_answer = Some(now);
-                self.start_key_update(now, false)?;
-            }
+            // RFC 8446 §4.6.3: the receiver "MUST send a KeyUpdate of its
+            // own". It is owed until sent: deferred while a KeyUpdate of
+            // ours is unacknowledged (RFC 9147 §8) or while the last answer
+            // is younger than `key_update_answer_interval` (the rate
+            // limit). Several requests in that time get one answer.
+            self.answer_owed = true;
+            self.answer_if_due(now)?;
         }
         Ok(())
     }
 
+    /// When an owed answer to update_requested may go out.
+    fn answer_due_at(&self) -> Option<Instant> {
+        if !self.answer_owed || !self.key_update.is_empty() {
+            return None;
+        }
+        // without an earlier answer, `answer_if_due` answered at once
+        let last = self.last_key_update_answer?;
+        Some(
+            last.checked_add(self.config.key_update_answer_interval)
+                .unwrap_or(last),
+        )
+    }
+
+    /// Sends the owed answer to update_requested if nothing holds it back.
+    fn answer_if_due(&mut self, now: Instant) -> Result<(), Error> {
+        if !self.answer_owed || !self.key_update.is_empty() || self.state != State::Established {
+            return Ok(());
+        }
+        // RFC 9147 §8: a sender that would exceed the epoch limit "SHOULD
+        // instead ignore the "update_requested" flag" (also when no
+        // message_seq is left)
+        if !self.next_send_epoch_allowed() {
+            self.answer_owed = false;
+            return Ok(());
+        }
+        let answered_lately = self.last_key_update_answer.is_some_and(|t| {
+            now.saturating_duration_since(t) < self.config.key_update_answer_interval
+        });
+        if answered_lately {
+            return Ok(());
+        }
+        self.answer_owed = false;
+        self.last_key_update_answer = Some(now);
+        self.start_key_update(now, false)
+    }
+
+    /// Whether the server can send one more KeyUpdate: the next epoch
+    /// stays within `2^48 - 1` (RFC 9147 §8) and a `message_seq` is left
+    /// (erratum 8048: it must not wrap). Otherwise `key_update` is refused
+    /// and update_requested is ignored, as RFC 9147 §8 asks for the epoch
+    /// limit, instead of ending the connection.
     fn next_send_epoch_allowed(&self) -> bool {
-        self.record
-            .current_write_epoch()
-            .and_then(|e| e.checked_add(1))
-            .is_some_and(|e| e <= MAX_SEND_EPOCH)
+        self.send_seq.peek().is_some()
+            && self
+                .record
+                .current_write_epoch()
+                .and_then(|e| e.checked_add(1))
+                .is_some_and(|e| e <= MAX_SEND_EPOCH)
     }
 
     /// Starts a KeyUpdate of the server's sending keys (RFC 8446 §4.6.3):
@@ -1363,6 +1415,8 @@ impl ServerConnection {
             direction: KeyUpdateDirection::Sending,
             epoch,
         });
+        // an answer to update_requested held back by this update
+        self.answer_if_due(now)?;
         Ok(())
     }
 
@@ -1371,7 +1425,14 @@ impl ServerConnection {
     /// with update_requested when too many records failed authentication
     /// under the client's keys.
     fn maybe_key_update(&mut self, now: Instant) {
-        if self.state != State::Established || !self.key_update.is_empty() {
+        if self.state != State::Established {
+            return;
+        }
+        if let Err(e) = self.answer_if_due(now) {
+            self.fail(e);
+            return;
+        }
+        if !self.key_update.is_empty() {
             return;
         }
         let request = self.record.should_request_key_update();
@@ -1431,8 +1492,12 @@ impl ServerConnection {
         // acknowledged from a lower epoch: an ACK protected with
         // application keys may name any record (docs/DESIGN.md §3.12, "As
         // implemented (M8)"). An unprotected ACK never got here.
+        // The peer can only acknowledge records we sent, which are in our
+        // current write epoch or below: anything higher is still refused
+        // (illegal_parameter).
         let limit = if rn.epoch >= dtls13_keys::EPOCH_APPLICATION {
-            u64::MAX
+            rn.epoch
+                .max(self.record.current_write_epoch().unwrap_or(rn.epoch))
         } else {
             rn.epoch
         };
@@ -1553,6 +1618,7 @@ impl ServerConnection {
                 None
             },
             self.key_update_timer.deadline(),
+            self.answer_due_at(),
             self.retire_read_at.map(|(_, t)| t),
         ]
         .into_iter()
@@ -1598,6 +1664,12 @@ impl ServerConnection {
                 }
                 _ => {}
             }
+        }
+        if self.answer_due_at().is_some_and(|t| now >= t)
+            && let Err(e) = self.answer_if_due(now)
+        {
+            self.fail(e);
+            return;
         }
         if let Some((epoch, t)) = self.retire_read_at
             && now >= t
@@ -1803,6 +1875,23 @@ impl ServerConnection {
         let out = out
             .get_mut(..space)
             .ok_or(Error::BufferTooSmall { needed: space })?;
+        // The last KEY_UPDATE_RESERVE sequence numbers of an epoch are kept
+        // for the KeyUpdate's retransmissions and the ACKs owed while it is
+        // unacknowledged (RFC 9147 §8: the new keys wait for its ACK), so
+        // application data stops a little before the AEAD limit.
+        if let Some(u) = self.record.write_usage(epoch)
+            && u.max_sealed.saturating_sub(u.sealed) <= KEY_UPDATE_RESERVE
+        {
+            // new keys are needed now, whatever the advisory threshold
+            if self.key_update.is_empty()
+                && self.next_send_epoch_allowed()
+                && let Err(e) = self.start_key_update(now, false)
+            {
+                self.fail(e.clone());
+                return Err(e);
+            }
+            return Err(Error::KeysExhausted);
+        }
         match self
             .record
             .seal(epoch, ContentType::APPLICATION_DATA, data, &opts, out)
@@ -1897,7 +1986,12 @@ fn seal_flight(
                     sequence_number: s.seq,
                 });
             }
-            Err(e) if e.is_fatal() => return Err(Error::Record(e)),
+            // fatal, or the epoch's keys are used up even with the reserve
+            // (`send` stops before it): the connection cannot go on, and no
+            // alert can be sealed in this epoch either
+            Err(e) if e.is_fatal() || matches!(e, RecordError::KeyExhausted { .. }) => {
+                return Err(Error::Record(e));
+            }
             Err(_) => return Err(Error::Internal("sealing a flight record")),
         }
     }

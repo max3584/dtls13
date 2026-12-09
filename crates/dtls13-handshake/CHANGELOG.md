@@ -50,6 +50,10 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   most once per `key_update_answer_interval`, and by itself near the AEAD
   limits), each acknowledged before the new keys are used, retransmitted
   as its own flight; `Event::KeyUpdated`; the old read keys retired after
-  `old_epoch_linger`. After the handshake ACKs may name records of a
+  `old_epoch_linger`. Every update_requested is answered (deferred, not
+  dropped, by the rate limit or an update in flight); application data
+  leaves `KEY_UPDATE_RESERVE` sequence numbers of an epoch for the
+  KeyUpdate and ACKs. A mandatory client verifier is always asked for a
+  certificate. After the handshake ACKs may name records of a
   higher epoch than their own (RFC 9147 §7 restricts that during the
   handshake only).

@@ -302,7 +302,9 @@ fn the_server_updates_on_its_own_before_the_aead_limit() {
 
 #[test]
 fn update_requests_are_answered_at_most_once_per_interval() {
-    // docs/DESIGN.md §5.8: the peer's KeyUpdates are rate-limited; the
+    // docs/DESIGN.md §5.8: the peer's KeyUpdates are rate-limited, but RFC
+    // 8446 §4.6.3 says the receiver "MUST send a KeyUpdate of its own": a
+    // request within the interval is answered when the interval ends; the
     // client's own new keys are taken every time
     let mut p = connected(server_config(), ClientConfig::new());
     p.client.answer_key_updates = false;
@@ -316,11 +318,100 @@ fn update_requests_are_answered_at_most_once_per_interval() {
         vec![4],
         "one answer within 1 s"
     );
-    p.now += Duration::from_secs(2);
+    // the owed answer goes when the interval has passed
+    let t = p.conn().poll_timeout().unwrap();
+    assert!(t - p.now <= Duration::from_secs(1));
+    p.now = t;
+    let now = p.now;
+    p.conn().handle_timeout(now);
+    p.run();
+    assert_eq!(updates(&p, KeyUpdateDirection::Sending), vec![4, 5]);
+    // two requests within one interval get one answer
+    p.now += Duration::from_millis(100);
     assert!(p.client.key_update(p.now, true));
+    p.run();
+    assert!(p.client.key_update(p.now, true));
+    p.run();
+    p.now += Duration::from_secs(1);
+    p.advance(Duration::ZERO);
+    p.run();
+    assert_eq!(updates(&p, KeyUpdateDirection::Sending), vec![4, 5, 6]);
+    assert!(ping(&mut p, b"ok"));
+}
+
+#[test]
+fn a_request_during_our_own_update_is_answered_after_its_ack() {
+    // RFC 9147 §7.1: a KeyUpdate sent in response may cross an earlier one;
+    // the server's update in flight does not count as the answer, which
+    // follows once it is acknowledged (RFC 9147 §8: one at a time)
+    let mut p = connected(server_config(), ClientConfig::new());
+    p.client.answer_key_updates = false;
+    let now = p.now;
+    p.conn().key_update(now, false).unwrap();
+    let held = p.server_output();
+    assert!(p.client.key_update(p.now, true));
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    assert_eq!(updates(&p, KeyUpdateDirection::Receiving), vec![4]);
+    assert!(updates(&p, KeyUpdateDirection::Sending).is_empty());
+    for mut d in held {
+        p.client.handle_datagram(p.now, &mut d);
+    }
+    p.now += Duration::from_secs(2);
+    p.run();
+    p.advance(Duration::ZERO);
     p.run();
     assert_eq!(updates(&p, KeyUpdateDirection::Sending), vec![4, 5]);
     assert!(ping(&mut p, b"ok"));
+}
+
+#[test]
+fn sequence_numbers_are_kept_for_the_keyupdate_at_the_limit() {
+    // RFC 8446 §5.5 / RFC 9147 §4.5.3: sealing stops at the AEAD limit.
+    // Application data stops KEY_UPDATE_RESERVE records earlier, so the
+    // KeyUpdate (which may wait for its ACK) and the ACKs owed meanwhile
+    // can still be sealed in the old epoch (limits lowered here).
+    let config = Arc::new(
+        server_builder("server-p256")
+            .with_record_config(
+                RecordConfig::default()
+                    .with_key_update_after_sealed(1000)
+                    .with_max_sealed(60),
+            )
+            .build()
+            .unwrap(),
+    );
+    let mut p = connected(config, ClientConfig::new());
+    let now = p.now;
+    let mut out = vec![0u8; 256];
+    let mut sent = 0;
+    let err = loop {
+        match p.conn().send(now, b"x", &mut out) {
+            Ok(_) => sent += 1,
+            Err(e) => break e,
+        }
+        assert!(sent < 100);
+    };
+    assert_eq!(err, Error::KeysExhausted);
+    assert!(!err.is_fatal());
+    // the KeyUpdate started by itself; it is lost three times and still
+    // sealed each time, with ACKs of the client's data in between
+    for _ in 0..3 {
+        let _lost = p.server_output();
+        let mut d = vec![0u8; 256];
+        let n = p.client.send(b"c", &mut d).unwrap();
+        p.deliver(d[..n].to_vec());
+        let t = p.conn().poll_timeout().unwrap();
+        p.now = t;
+        let now = p.now;
+        p.conn().handle_timeout(now);
+    }
+    assert!(p.failed().is_none(), "{:?}", p.failed());
+    p.run();
+    assert_eq!(updates(&p, KeyUpdateDirection::Sending), vec![4]);
+    let now = p.now;
+    assert!(p.conn().send(now, b"new epoch", &mut out).is_ok());
 }
 
 #[test]
@@ -362,16 +453,52 @@ fn a_keyupdate_ahead_of_the_clients_epoch_is_acknowledged() {
 #[test]
 fn an_ack_in_the_new_epoch_for_the_keyupdate() {
     // RFC 9147 §7: ACK records are sent "with an epoch which is equal to or
-    // higher than the record which is being acknowledged": the client may
-    // acknowledge the server's epoch-3 KeyUpdate from its epoch 4
+    // higher than the record which is being acknowledged": the client in
+    // epoch 4 acknowledges the server's epoch-3 KeyUpdate from epoch 4
     let mut p = connected(server_config(), ClientConfig::new());
     assert!(p.client.key_update(p.now, false));
     p.run();
+    assert_eq!(p.client.write_epoch, 4);
     let now = p.now;
     p.conn().key_update(now, false).unwrap();
-    p.run();
+    let ku = p.server_output();
+    assert_eq!(ku.len(), 1);
+    assert_eq!(
+        ku[0][0] & 0xe3,
+        0x23,
+        "the KeyUpdate in epoch 3 (unified header)"
+    );
+    for mut d in ku {
+        p.client.handle_datagram(p.now, &mut d);
+    }
+    let ack = p.client_output();
+    assert_eq!(ack.len(), 1);
+    assert_eq!(ack[0][0] & 0xe3, 0x20, "the ACK in epoch 4 (epoch bits 00)");
+    for d in ack {
+        p.deliver(d);
+    }
     assert_eq!(updates(&p, KeyUpdateDirection::Sending), vec![4]);
-    // nothing is left in flight
-    assert!(p.server_output().is_empty());
-    let _ = ContentType::ACK;
+    assert!(p.server_output().is_empty(), "nothing left in flight");
+}
+
+#[test]
+fn an_ack_naming_an_epoch_the_server_never_sent_in_is_refused() {
+    // The relaxed ACK rule after the handshake still caps the epochs named
+    // at the server's current write epoch (erratum 8108's illegal_parameter
+    // above it)
+    let mut p = connected(server_config(), ClientConfig::new());
+    let ack = dtls13_codec::Ack {
+        record_numbers: dtls13_codec::List::from_items(&[dtls13_codec::RecordNumber {
+            epoch: 9,
+            sequence_number: 0,
+        }]),
+    };
+    let body = dtls13_codec::Encode::encode_to_vec(&ack).unwrap();
+    let mut out = vec![0u8; 256];
+    let n = p.client.seal_in(3, ContentType::ACK, &body, &mut out);
+    p.deliver(out[..n].to_vec());
+    assert_eq!(
+        p.failed().and_then(Error::alert),
+        Some(AlertDescription::ILLEGAL_PARAMETER)
+    );
 }

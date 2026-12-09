@@ -304,3 +304,58 @@ fn a_client_certificate_counts_against_memory_and_message_limits() {
     assert!(p.conn().memory_usage() >= chain_len);
     let _: Vec<CertificateDer<'static>> = p.conn().peer_certificates().unwrap().to_vec();
 }
+
+/// A verifier that does not "offer" client authentication but makes it
+/// mandatory.
+#[derive(Debug)]
+struct MandatoryNoOffer(Arc<dyn ClientCertVerifier>);
+
+impl ClientCertVerifier for MandatoryNoOffer {
+    fn offer_client_auth(&self) -> bool {
+        false
+    }
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+    fn root_hint_subjects(&self) -> &[dtls13_cert::DistinguishedNameBuf] {
+        self.0.root_hint_subjects()
+    }
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: dtls13_cert::pki_types::UnixTime,
+    ) -> Result<dtls13_cert::ClientCertVerified, CertError> {
+        self.0.verify_client_cert(end_entity, intermediates, now)
+    }
+    fn verify_signature(
+        &self,
+        version: dtls13_codec::DtlsVersion,
+        message: &[u8],
+        end_entity: &CertificateDer<'_>,
+        scheme: SignatureScheme,
+        signature: &[u8],
+    ) -> Result<(), CertError> {
+        self.0
+            .verify_signature(version, message, end_entity, scheme, signature)
+    }
+    fn supported_schemes(&self) -> &[SignatureScheme] {
+        self.0.supported_schemes()
+    }
+}
+
+#[test]
+fn a_mandatory_verifier_is_always_asked() {
+    // offer_client_auth() false with client_auth_mandatory() true must not
+    // let a client complete unauthenticated: the certificate is asked for
+    let v: Arc<dyn ClientCertVerifier> = Arc::new(MandatoryNoOffer(verifier(true)));
+    let mut p = handshake(config_with(v.clone()), client_with(None));
+    assert!(p.client.certificate_request.is_some());
+    assert_eq!(server_alert(&mut p), AlertDescription::CERTIFICATE_REQUIRED);
+    let mut p = handshake(
+        config_with(v),
+        client_with(Some(client_key("client-p256", &[]))),
+    );
+    assert!(p.complete());
+    assert!(p.conn().peer_certificates().is_some());
+}

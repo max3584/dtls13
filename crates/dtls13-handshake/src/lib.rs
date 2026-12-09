@@ -95,5 +95,6 @@ pub use config::{
 };
 pub use error::{Disposition, Error};
 pub use server::{
-    Event, Incoming, KeyUpdateDirection, MAX_INCOMING_RECORDS, Negotiated, ServerConnection, Stats,
+    Event, Incoming, KEY_UPDATE_RESERVE, KeyUpdateDirection, MAX_INCOMING_RECORDS, Negotiated,
+    ServerConnection, Stats,
 };
