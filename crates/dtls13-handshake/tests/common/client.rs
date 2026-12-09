@@ -96,6 +96,9 @@ pub struct Misbehave {
     pub skip_certificate_verify: bool,
     /// Send an empty Certificate even with a certificate.
     pub empty_certificate: bool,
+    /// Send these bytes as the key share of this group (in every
+    /// ClientHello that has a share for it).
+    pub share_bytes: Option<(NamedGroup, Vec<u8>)>,
 }
 
 impl ClientConfig {
@@ -193,6 +196,8 @@ pub struct TestClient {
     pub server_name_acked: bool,
     pub peer_record_size_limit: Option<u16>,
     pub hello_retry_requests: u32,
+    /// Records the record layer dropped (for debugging).
+    pub record_errors: Vec<String>,
     pub received: Vec<Vec<u8>>,
     pub alert_to_send: Option<AlertDescription>,
     pub retransmissions: u32,
@@ -266,6 +271,7 @@ impl TestClient {
             server_name_acked: false,
             peer_record_size_limit: None,
             hello_retry_requests: 0,
+            record_errors: Vec::new(),
             received: Vec::new(),
             alert_to_send: None,
             retransmissions: 0,
@@ -371,6 +377,22 @@ impl TestClient {
                 .collect()
         } else {
             shares
+        };
+        let shares: Vec<KeyShareEntry<'_>> = match &cfg.misbehave.share_bytes {
+            Some((g, bytes)) => shares
+                .into_iter()
+                .map(|s| {
+                    if s.group == *g {
+                        KeyShareEntry {
+                            group: s.group,
+                            key_exchange: bytes,
+                        }
+                    } else {
+                        s
+                    }
+                })
+                .collect(),
+            None => shares,
         };
         let host = cfg.server_name.as_deref().map(|n| ServerName {
             name_type: ServerName::HOST_NAME,
@@ -480,6 +502,7 @@ impl TestClient {
                         self.fail(format!("record layer: {e}"), e.alert());
                         return;
                     }
+                    self.record_errors.push(format!("{e:?}"));
                     // RFC 9147 §7.1: a record the client cannot decrypt yet
                     // (EncryptedExtensions before the ServerHello): an empty
                     // ACK shortcuts the server's timer

@@ -304,6 +304,10 @@ impl Server {
                 );
                 self.conns.insert(peer, conn);
             }
+            // a fragment of a ClientHello (for example one with an
+            // X25519MLKEM768 share on a 1500-byte path): the acceptor's
+            // bounded pool keeps it until the hello is whole
+            Accept::Pending => {}
             // not a usable ClientHello: dropped silently
             Accept::Drop(_) => {}
             _ => {}

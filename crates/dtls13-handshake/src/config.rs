@@ -270,11 +270,29 @@ pub const DEFAULT_CIPHER_SUITES: &[CipherSuite] = &[
 ];
 
 /// The default groups, in order of preference (docs/DESIGN.md §7.4):
-/// X25519, secp256r1, secp384r1. X25519MLKEM768 joins the default list
-/// with milestone M10 (the pool for fragmented ClientHellos it needs); it
-/// can be enabled by hand with
-/// [`with_groups`](ServerConfigBuilder::with_groups) for clients whose
-/// hybrid ClientHello fits one datagram.
+/// X25519MLKEM768 (with the `mlkem` feature, on by default), X25519,
+/// secp256r1, secp384r1; those the provider has.
+///
+/// The hybrid group comes first: with the default
+/// [`CookiePolicy::Always`](crate::CookiePolicy::Always) a client that
+/// lists it but sent only a classical share is asked for it in the
+/// cookie HelloRetryRequest, at no extra round trip (§7.3). Its
+/// ClientHello (about 1.4 KB) is often fragmented; the acceptor's pending
+/// ClientHello pool reassembles it (§7.2).
+#[cfg(feature = "mlkem")]
+pub const DEFAULT_GROUPS: &[NamedGroup] = &[
+    NamedGroup::X25519_MLKEM768,
+    NamedGroup::X25519,
+    NamedGroup::SECP256R1,
+    NamedGroup::SECP384R1,
+];
+
+/// The default groups, in order of preference (docs/DESIGN.md §7.4):
+/// X25519, secp256r1, secp384r1; those the provider has. The `mlkem`
+/// feature (on by default) puts X25519MLKEM768 first; without it the
+/// group can still be configured with
+/// [`with_groups`](ServerConfigBuilder::with_groups).
+#[cfg(not(feature = "mlkem"))]
 pub const DEFAULT_GROUPS: &[NamedGroup] = &[
     NamedGroup::X25519,
     NamedGroup::SECP256R1,

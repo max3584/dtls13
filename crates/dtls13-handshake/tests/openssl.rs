@@ -422,6 +422,7 @@ fn run(name: &str) {
             ),
         ],
         signatures: s.signatures.lock().unwrap().clone(),
+        encapsulations: s.encapsulations.lock().unwrap().clone(),
         ops: s.log.clone(),
     };
     // the recording replays to the same bytes
@@ -465,6 +466,13 @@ macro_rules! cases {
 
 cases!(
     defaults,
+    hybrid_mtu1500,
+    hybrid_mtu1500_server_1200,
+    hybrid_lost_fragments,
+    hybrid_loss,
+    hybrid_only,
+    hrr_to_hybrid,
+    hrr_from_hybrid,
     x25519_p256,
     secp256r1_p256,
     secp384r1_p384,
@@ -472,6 +480,7 @@ cases!(
     p384_aes256,
     hrr_group,
     no_cookie,
+    no_cookie_hybrid,
     no_cookie_small_hello,
     no_cookie_once_not_twice,
     client_auth_p256,

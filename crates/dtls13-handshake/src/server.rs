@@ -287,6 +287,10 @@ pub struct ServerConnection {
     server_name: Option<String>,
     alpn: Option<Vec<u8>>,
     client_random: [u8; 32],
+    /// The ClientHello this connection was made from (`message_seq` and
+    /// body), kept during the handshake to recognise a retransmission of
+    /// one of its later fragments (they do not carry the random).
+    own_client_hello: Option<(u16, Box<[u8]>)>,
     events: VecDeque<Event>,
     alert: Option<PendingAlert>,
     deadline: Option<Instant>,
@@ -695,6 +699,7 @@ impl ServerConnection {
             server_name: hello.server_name.map(str::to_owned),
             alpn: neg.alpn,
             client_random: hello.ch.random,
+            own_client_hello: Some((message_seq, client_hello.into())),
             events: VecDeque::new(),
             alert: None,
             deadline: now.checked_add(config.handshake_timeout),
@@ -798,6 +803,7 @@ impl ServerConnection {
                     .saturating_mul(core::mem::size_of::<Event>()),
             )
             .saturating_add(self.server_name.as_ref().map_or(0, String::len))
+            .saturating_add(self.own_client_hello.as_ref().map_or(0, |(_, b)| b.len()))
             .saturating_add(self.alpn.as_ref().map_or(0, Vec::len))
             .saturating_add(self.key_update.bytes())
             .saturating_add(chain_bytes(&self.client_chain))
@@ -977,9 +983,32 @@ impl ServerConnection {
         Incoming::new(datagram, items, len)
     }
 
+    /// Whether `frag` is a fragment of the ClientHello this connection was
+    /// made from. During the handshake, a fragment of the same
+    /// `message_seq` must have the same length and the same bytes, wherever
+    /// it starts: a ClientHello reassembled from the pool may have taken
+    /// bytes of another hello of the same length (unprotected fragments,
+    /// docs/DESIGN.md §7.2), and then the client's retransmission differs
+    /// and goes to the acceptor, whose validated connection replaces this
+    /// one. Otherwise (an earlier ClientHello, or after the handshake) a
+    /// first fragment with the connection's random.
+    pub(crate) fn owns_client_hello(&self, frag: &HandshakeFragment<'_>) -> bool {
+        if let Some((seq, body)) = &self.own_client_hello
+            && *seq == frag.message_seq
+        {
+            let start = frag.fragment_offset as usize;
+            return frag.length as usize == body.len()
+                && start
+                    .checked_add(frag.fragment.len())
+                    .and_then(|end| body.get(start..end))
+                    == Some(frag.fragment);
+        }
+        frag.fragment_offset == 0 && wire::client_hello_random(frag) == Some(self.client_random)
+    }
+
     /// A ClientHello reached this connection.
     fn on_client_hello(&mut self, now: Instant, frag: &HandshakeFragment<'_>) {
-        if wire::client_hello_random(frag) == Some(self.client_random) {
+        if self.owns_client_hello(frag) {
             // The client retransmitted its ClientHello: our flight may be
             // lost (RFC 9147 §5.8.1, case 3). Anyone can replay it, so the
             // resend is rate-limited (docs/DESIGN.md §5.5).
@@ -1312,6 +1341,7 @@ impl ServerConnection {
         self.record.refuse_unprotected();
         self.state = State::Established;
         self.budget = None;
+        self.own_client_hello = None;
         self.deadline = None;
         self.transcript = None;
         self.client_handshake = None;

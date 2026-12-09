@@ -44,6 +44,10 @@ name = "aws_lc_rs_kat"
 required-features = ["conformance", "aws-lc-rs"]
 
 [[test]]
+name = "hybrid_kat"
+required-features = ["conformance", "aws-lc-rs"]
+
+[[test]]
 name = "properties"
 required-features = ["aws-lc-rs"]
 

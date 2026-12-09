@@ -115,6 +115,9 @@
 //!                             conns.insert(peer, conn);
 //!                         }
 //!                     }
+//!                     // a fragment of a ClientHello, held in the acceptor's
+//!                     // bounded pool until the hello is whole
+//!                     Accept::Pending => {}
 //!                     _ => {} // dropped; nothing was kept
 //!                 }
 //!             }
@@ -159,14 +162,16 @@
 //! 1. **No connection for the address**: to
 //!    [`Acceptor::accept`][server::Acceptor::accept]. Whatever is not a
 //!    ClientHello is dropped there without an answer.
-//! 2. **A connection, and the datagram is not a ClientHello, or is a
-//!    ClientHello with the connection's own random**: to the connection.
+//! 2. **A connection, and the datagram is not a ClientHello, or is (a
+//!    fragment of) the connection's own ClientHello**: to the connection.
+//!    A first fragment is recognised by its random, a later fragment
+//!    (during the handshake) by its bytes.
 //!    A ClientHello with the same random is the client resending its
 //!    ClientHello because the server's flight was lost; the connection
 //!    resends its flight (rate-limited). Sending it to the acceptor
 //!    instead would make a second connection, with another ServerHello,
 //!    that the client would never answer.
-//! 3. **A connection, and a ClientHello with another random**: a new
+//! 3. **A connection, and another ClientHello (or a fragment of one)**: a new
 //!    association from the same address (RFC 9147 §5.11, for example a
 //!    client that restarted). To
 //!    [`Acceptor::accept_requiring_cookie`][server::Acceptor::accept_requiring_cookie],
@@ -193,11 +198,13 @@
 //! | `server` | yes | [`server`][server]: the DTLS 1.3 acceptor and server connection |
 //! | `aws-lc-rs` | yes | the default crypto provider, `crypto::aws_lc_rs`, and `ServerConfig::builder` |
 //! | `webpki` | yes | `cert::WebPkiClientVerifier`, the client certificate verifier built on rustls-webpki |
+//! | `mlkem` | yes | X25519MLKEM768 (RFC 10024) first in the server's default groups (`DEFAULT_GROUPS`) |
 //!
 //! Without `aws-lc-rs`, bring your own [`crypto::CryptoProvider`] and use
-//! `ServerConfig::builder_with_provider`. The features `client`, `dtls12`
-//! and `mlkem` of the design come with the client, DTLS 1.2 and the hybrid
-//! groups.
+//! `ServerConfig::builder_with_provider`. Without `mlkem`, the hybrid group
+//! can still be configured with `ServerConfigBuilder::with_groups`. The
+//! features `client` and `dtls12` of the design come with the client and
+//! DTLS 1.2.
 //!
 //! # The crates
 //!

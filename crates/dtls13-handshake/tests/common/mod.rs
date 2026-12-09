@@ -128,6 +128,8 @@ pub struct Pair {
     pub server_received: Vec<Vec<u8>>,
     pub replies: Vec<Vec<u8>>,
     pub drops: Vec<DropReason>,
+    /// ClientHello fragments the acceptor kept in its pool.
+    pub pending: usize,
     pub peer: ClientAddress,
 }
 
@@ -146,6 +148,7 @@ impl Pair {
             server_received: Vec::new(),
             replies: Vec::new(),
             drops: Vec::new(),
+            pending: 0,
             peer: client_address(),
         }
     }
@@ -181,6 +184,7 @@ impl Pair {
                         self.conn = Some(conn);
                     }
                 }
+                Accept::Pending => self.pending += 1,
                 Accept::Drop(r) => self.drops.push(r),
                 _ => {}
             }
@@ -321,6 +325,10 @@ pub struct ServerEndpoint {
     pub events: BTreeMap<usize, Vec<Event>>,
     pub received: BTreeMap<usize, Vec<Vec<u8>>>,
     pub drops: Vec<DropReason>,
+    /// ClientHello fragments the acceptor kept in its pool.
+    pub pending: usize,
+    /// Connections the acceptor made, and with which route.
+    pub made: Vec<(usize, Route)>,
     /// Echo every application datagram back.
     pub echo: bool,
     /// Datagrams sent per endpoint before its handshake completed.
@@ -338,6 +346,8 @@ impl ServerEndpoint {
             events: BTreeMap::new(),
             received: BTreeMap::new(),
             drops: Vec::new(),
+            pending: 0,
+            made: Vec::new(),
             echo: false,
             sent_before_validation: BTreeMap::new(),
             received_bytes: BTreeMap::new(),
@@ -403,6 +413,7 @@ impl Endpoint for ServerEndpoint {
                     self.replies.push_back((from, out));
                 }
                 Accept::New { mut conn, hello } => {
+                    self.made.push((from, route));
                     if let Some(m) = self.mtu {
                         conn.set_mtu(m);
                     }
@@ -413,6 +424,7 @@ impl Endpoint for ServerEndpoint {
                         self.conns.insert(from, conn);
                     }
                 }
+                Accept::Pending => self.pending += 1,
                 Accept::Drop(r) => self.drops.push(r),
                 _ => {}
             }
