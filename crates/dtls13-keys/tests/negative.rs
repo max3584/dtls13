@@ -266,7 +266,7 @@ fn write_keys_come_out_once() {
     // is `OpenKey`); they open what the write key sealed
     for seq in 6..9u64 {
         let r = app.client.read_keys().unwrap();
-        assert_eq!(r.epoch, 3);
+        assert_eq!(r.epoch(), 3);
         let mut ct = seal(k1.aead.as_ref(), seq, b"a", b"retransmission");
         assert_eq!(
             r.aead.open_in_place(seq, b"a", &mut ct).unwrap(),
@@ -275,7 +275,7 @@ fn write_keys_come_out_once() {
     }
     // after a KeyUpdate the new epoch has its own one sealing key
     let mut next = app.client.into_next().unwrap();
-    assert_eq!(next.write_keys().unwrap().epoch, 4);
+    assert_eq!(next.write_keys().unwrap().epoch(), 4);
     assert!(next.write_keys().is_err());
 }
 

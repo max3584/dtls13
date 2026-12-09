@@ -44,8 +44,8 @@ fn check_keys(suite: &'static Tls13Suite, secret: &mut TrafficSecret, v: &Record
     // keys open what the reference sealed
     let keys = secret.write_keys().unwrap();
     let read = secret.read_keys().unwrap();
-    assert_eq!(keys.epoch, secret.epoch());
-    assert_eq!(read.epoch, secret.epoch());
+    assert_eq!(keys.epoch(), secret.epoch());
+    assert_eq!(read.epoch(), secret.epoch());
     let reference = suite
         .aead()
         .new_key(&key, NonceMode::xor(&iv).unwrap())

@@ -24,6 +24,10 @@ dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", default-features
 # Key derivation and the transcript hash, needed by both versions of the
 # handshake, so always on and re-exported as `dtls13::keys`.
 dtls13-keys = { version = "0.0.0", path = "../dtls13-keys" }
+# The record layer (protection, epochs, replay window, AEAD limits), needed
+# by both versions of the handshake, so always on and re-exported as
+# `dtls13::record`.
+dtls13-record = { version = "0.0.0", path = "../dtls13-record" }
 
 [features]
 # The planned features (docs/DESIGN.md, "The facade crate"): server, client,

@@ -192,7 +192,7 @@ fn s3_simple_handshake_through_the_api() {
         hs.server.dangerous_secret().secret_bytes()
     );
     let server_hs_keys = hs.server.write_keys().unwrap();
-    assert_eq!(server_hs_keys.epoch, 2);
+    assert_eq!(server_hs_keys.epoch(), 2);
 
     t.add_message(&ee).unwrap();
     t.add_message(&cert).unwrap();

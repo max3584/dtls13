@@ -50,3 +50,9 @@ the rules in docs/DESIGN.md ("Library hygiene").
 - The feature `dangerous-keylog` (off by default): reading and injecting
   secret bytes (`dangerous_secret`, `dangerous_from_secret`) for key logs
   and tests.
+
+### Changed
+
+- `WriteKeys::epoch` and `ReadKeys::epoch` are read-only accessors instead
+  of public fields, so the epoch handed to the record layer is always the
+  traffic secret's.

@@ -158,7 +158,7 @@ proptest! {
                 TrafficSecret::dangerous_from_secret(suite, P, Secret::new(s).unwrap(), *epoch)
                     .unwrap();
             let k = t.write_keys().unwrap();
-            prop_assert_eq!(k.epoch, *epoch);
+            prop_assert_eq!(k.epoch(), *epoch);
             prop_assert!(sealed.insert(seal(k.aead.as_ref(), 0, b"", b"same plaintext")));
         }
     }
