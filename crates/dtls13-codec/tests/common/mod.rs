@@ -59,11 +59,28 @@ pub fn plus_one(bytes: &[u8]) -> Vec<u8> {
     v
 }
 
+/// Errors that carry a [`DecodeErrorKind`].
+pub trait Kind: core::fmt::Display {
+    fn kind(&self) -> DecodeErrorKind;
+}
+
+impl Kind for dtls13_codec::DecodeError {
+    fn kind(&self) -> DecodeErrorKind {
+        self.kind
+    }
+}
+
+impl Kind for dtls13_codec::RecordError {
+    fn kind(&self) -> DecodeErrorKind {
+        self.kind
+    }
+}
+
 /// Asserts that `r` failed with `kind`.
-pub fn fails<T: core::fmt::Debug>(r: Result<T, dtls13_codec::DecodeError>, kind: DecodeErrorKind) {
+pub fn fails<T: core::fmt::Debug, E: Kind>(r: Result<T, E>, kind: DecodeErrorKind) {
     match r {
         Ok(v) => panic!("expected {kind:?}, decoded {v:?}"),
-        Err(e) => assert_eq!(e.kind, kind, "{e}"),
+        Err(e) => assert_eq!(e.kind(), kind, "{e}"),
     }
 }
 

@@ -12,7 +12,7 @@ use dtls13_codec::*;
 
 /// Every record, fragment and complete epoch-0 handshake message of a
 /// datagram re-encodes to the same bytes. Returns the records.
-fn reencode_datagram(d: &[u8], version: Version) -> Vec<RawRecord<'_>> {
+fn reencode_datagram(d: &[u8], version: DtlsVersion) -> Vec<RawRecord<'_>> {
     let recs: Vec<_> = records(d).collect::<Result<_, _>>().expect("records");
     let mut out = Vec::new();
     for rec in &recs {
@@ -49,7 +49,7 @@ fn plaintext<'a>(r: &RawRecord<'a>) -> PlaintextRecord<'a> {
 
 fn only_message<'a>(
     rec: &PlaintextRecord<'a>,
-    version: Version,
+    version: DtlsVersion,
 ) -> (HandshakeFragment<'a>, HandshakeMessage<'a>) {
     let frags: Vec<_> = handshake_fragments(rec.fragment)
         .collect::<Result<_, _>>()
@@ -85,14 +85,14 @@ const TLS13_SUITES: [CipherSuite; 3] = [
 #[test]
 fn dimpl_dtls13_client_hello() {
     let d = vector("dimpl-0.9.0_dtls13_00_c2s.bin");
-    let recs = reencode_datagram(&d, Version::Dtls13);
+    let recs = reencode_datagram(&d, DtlsVersion::Dtls13);
     assert_eq!(recs.len(), 1);
     let p = plaintext(&recs[0]);
     assert_eq!(
         (p.content_type, p.version, p.epoch, p.sequence_number),
         (ContentType::HANDSHAKE, ProtocolVersion::DTLS1_2, 0, 0)
     );
-    let (f, m) = only_message(&p, Version::Dtls13);
+    let (f, m) = only_message(&p, DtlsVersion::Dtls13);
     assert_eq!(
         (f.msg_type, f.message_seq),
         (HandshakeType::CLIENT_HELLO, 0)
@@ -137,8 +137,8 @@ fn dimpl_dtls13_client_hello() {
 #[test]
 fn dimpl_dtls13_hello_retry_request_and_second_client_hello() {
     let hrr_d = vector("dimpl-0.9.0_dtls13_01_s2c.bin");
-    let recs = reencode_datagram(&hrr_d, Version::Dtls13);
-    let (_, m) = only_message(&plaintext(&recs[0]), Version::Dtls13);
+    let recs = reencode_datagram(&hrr_d, DtlsVersion::Dtls13);
+    let (_, m) = only_message(&plaintext(&recs[0]), DtlsVersion::Dtls13);
     let hrr = server_hello(m);
     assert!(hrr.is_hello_retry_request());
     assert_eq!(hrr.random, HELLO_RETRY_REQUEST_RANDOM);
@@ -149,10 +149,10 @@ fn dimpl_dtls13_hello_retry_request_and_second_client_hello() {
     };
 
     let ch2_d = vector("dimpl-0.9.0_dtls13_02_c2s.bin");
-    let recs = reencode_datagram(&ch2_d, Version::Dtls13);
+    let recs = reencode_datagram(&ch2_d, DtlsVersion::Dtls13);
     let p = plaintext(&recs[0]);
     assert_eq!(p.sequence_number, 1);
-    let (f, m) = only_message(&p, Version::Dtls13);
+    let (f, m) = only_message(&p, DtlsVersion::Dtls13);
     assert_eq!(f.message_seq, 1);
     let ch2 = client_hello(m);
     assert!(
@@ -168,9 +168,9 @@ fn dimpl_dtls13_hello_retry_request_and_second_client_hello() {
 #[test]
 fn dimpl_dtls13_server_flight_mixes_plaintext_and_unified_records() {
     let d = vector("dimpl-0.9.0_dtls13_03_s2c.bin");
-    let recs = reencode_datagram(&d, Version::Dtls13);
+    let recs = reencode_datagram(&d, DtlsVersion::Dtls13);
     assert_eq!(recs.len(), 6);
-    let (_, m) = only_message(&plaintext(&recs[0]), Version::Dtls13);
+    let (_, m) = only_message(&plaintext(&recs[0]), DtlsVersion::Dtls13);
     let sh = server_hello(m);
     assert!(!sh.is_hello_retry_request());
     assert_eq!(sh.selected_version(), Some(ProtocolVersion::DTLS1_3));
@@ -199,7 +199,7 @@ fn dimpl_dtls13_encrypted_flights() {
         ("dimpl-0.9.0_dtls13_05_s2c.bin", 1, 3),
     ] {
         let d = vector(name);
-        let recs = reencode_datagram(&d, Version::Dtls13);
+        let recs = reencode_datagram(&d, DtlsVersion::Dtls13);
         assert_eq!(recs.len(), n, "{name}");
         for r in recs {
             let RawRecord::Unified(u) = r else {
@@ -214,8 +214,8 @@ fn dimpl_dtls13_encrypted_flights() {
 fn dimpl_dtls12_flights() {
     // ClientHello, HelloVerifyRequest, ClientHello with cookie.
     let d = vector("dimpl-0.9.0_dtls12_00_c2s.bin");
-    let recs = reencode_datagram(&d, Version::Dtls12);
-    let ch1 = client_hello(only_message(&plaintext(&recs[0]), Version::Dtls12).1);
+    let recs = reencode_datagram(&d, DtlsVersion::Dtls12);
+    let ch1 = client_hello(only_message(&plaintext(&recs[0]), DtlsVersion::Dtls12).1);
     assert!(ch1.cookie.is_empty());
     assert!(!ch1.offers_dtls13());
     assert!(
@@ -228,9 +228,9 @@ fn dimpl_dtls12_flights() {
     );
 
     let d = vector("dimpl-0.9.0_dtls12_01_s2c.bin");
-    let recs = reencode_datagram(&d, Version::Dtls12);
+    let recs = reencode_datagram(&d, DtlsVersion::Dtls12);
     let HandshakeMessage::HelloVerifyRequest(hvr) =
-        only_message(&plaintext(&recs[0]), Version::Dtls12).1
+        only_message(&plaintext(&recs[0]), DtlsVersion::Dtls12).1
     else {
         panic!()
     };
@@ -238,17 +238,17 @@ fn dimpl_dtls12_flights() {
     assert_eq!(hvr.cookie.len(), 32);
 
     let d = vector("dimpl-0.9.0_dtls12_02_c2s.bin");
-    let recs = reencode_datagram(&d, Version::Dtls12);
-    let ch2 = client_hello(only_message(&plaintext(&recs[0]), Version::Dtls12).1);
+    let recs = reencode_datagram(&d, DtlsVersion::Dtls12);
+    let ch2 = client_hello(only_message(&plaintext(&recs[0]), DtlsVersion::Dtls12).1);
     assert_eq!(ch2.cookie, hvr.cookie);
     assert_eq!(ch2.random, ch1.random);
 
     // ServerHello, Certificate, ServerKeyExchange, CertificateRequest, ServerHelloDone.
     let d = vector("dimpl-0.9.0_dtls12_03_s2c.bin");
-    let recs = reencode_datagram(&d, Version::Dtls12);
+    let recs = reencode_datagram(&d, DtlsVersion::Dtls12);
     let msgs: Vec<_> = recs
         .iter()
-        .map(|r| only_message(&plaintext(r), Version::Dtls12).1)
+        .map(|r| only_message(&plaintext(r), DtlsVersion::Dtls12).1)
         .collect();
     assert_eq!(msgs.len(), 5);
     let sh = server_hello(msgs[0]);
@@ -291,10 +291,10 @@ fn dimpl_dtls12_flights() {
 
     // Certificate, ClientKeyExchange, CertificateVerify, ChangeCipherSpec, Finished (epoch 1).
     let d = vector("dimpl-0.9.0_dtls12_04_c2s.bin");
-    let recs = reencode_datagram(&d, Version::Dtls12);
+    let recs = reencode_datagram(&d, DtlsVersion::Dtls12);
     assert_eq!(recs.len(), 5);
     let HandshakeMessage::ClientKeyExchange(cke) =
-        only_message(&plaintext(&recs[1]), Version::Dtls12).1
+        only_message(&plaintext(&recs[1]), DtlsVersion::Dtls12).1
     else {
         panic!()
     };
@@ -311,14 +311,14 @@ fn dimpl_dtls12_flights() {
     );
 
     let d = vector("dimpl-0.9.0_dtls12_05_s2c.bin");
-    assert_eq!(reencode_datagram(&d, Version::Dtls12).len(), 2);
+    assert_eq!(reencode_datagram(&d, DtlsVersion::Dtls12).len(), 2);
 }
 
 #[test]
 fn dimpl_dual_version_client_hello() {
     let d = vector("dimpl-0.9.0_auto_00_c2s.bin");
-    let recs = reencode_datagram(&d, Version::Dtls13);
-    let ch = client_hello(only_message(&plaintext(&recs[0]), Version::Dtls13).1);
+    let recs = reencode_datagram(&d, DtlsVersion::Dtls13);
+    let ch = client_hello(only_message(&plaintext(&recs[0]), DtlsVersion::Dtls13).1);
     assert!(
         ch.supported_versions()
             .unwrap()
@@ -331,10 +331,10 @@ fn dimpl_dual_version_client_hello() {
         "dimpl-0.9.0_auto_02_c2s.bin",
         "dimpl-0.9.0_auto_03_s2c.bin",
     ] {
-        reencode_datagram(&vector(name), Version::Dtls12);
+        reencode_datagram(&vector(name), DtlsVersion::Dtls12);
     }
     for name in ["dimpl-0.9.0_auto_04_c2s.bin", "dimpl-0.9.0_auto_05_s2c.bin"] {
-        reencode_datagram(&vector(name), Version::Dtls12);
+        reencode_datagram(&vector(name), DtlsVersion::Dtls12);
     }
 }
 
@@ -348,14 +348,14 @@ fn alpn_names<'a>(ch: &ClientHello<'a>) -> Vec<&'a [u8]> {
 #[test]
 fn openssl_dtls12_client_hellos() {
     let d = vector("openssl-3.5.7_dtls12_clienthello1.bin");
-    let recs = reencode_datagram(&d, Version::Dtls12);
+    let recs = reencode_datagram(&d, DtlsVersion::Dtls12);
     let p = plaintext(&recs[0]);
     assert_eq!(
         p.version,
         ProtocolVersion::DTLS1_0,
         "OpenSSL uses DTLS 1.0 in the first record"
     );
-    let ch1 = client_hello(only_message(&p, Version::Dtls12).1);
+    let ch1 = client_hello(only_message(&p, DtlsVersion::Dtls12).1);
     assert_eq!(ch1.legacy_version, ProtocolVersion::DTLS1_2);
     assert!(ch1.cookie.is_empty());
     assert_eq!(ch1.server_name(), Some(&b"dtls.example"[..]));
@@ -386,17 +386,17 @@ fn openssl_dtls12_client_hellos() {
 
     // After the HelloVerifyRequest made by tools/hvr.py.
     let hvr_d = vector("script_dtls12_helloverifyrequest.bin");
-    let recs = reencode_datagram(&hvr_d, Version::Dtls12);
+    let recs = reencode_datagram(&hvr_d, DtlsVersion::Dtls12);
     let HandshakeMessage::HelloVerifyRequest(hvr) =
-        only_message(&plaintext(&recs[0]), Version::Dtls12).1
+        only_message(&plaintext(&recs[0]), DtlsVersion::Dtls12).1
     else {
         panic!()
     };
     let d = vector("openssl-3.5.7_dtls12_clienthello2_cookie.bin");
-    let recs = reencode_datagram(&d, Version::Dtls12);
+    let recs = reencode_datagram(&d, DtlsVersion::Dtls12);
     let p = plaintext(&recs[0]);
     assert_eq!(p.sequence_number, 1);
-    let (f, m) = only_message(&p, Version::Dtls12);
+    let (f, m) = only_message(&p, DtlsVersion::Dtls12);
     assert_eq!(f.message_seq, 1);
     let ch2 = client_hello(m);
     assert_eq!(ch2.cookie, hvr.cookie);
@@ -404,8 +404,8 @@ fn openssl_dtls12_client_hellos() {
     assert_eq!(ch2.cipher_suites, ch1.cipher_suites);
 
     let d = vector("openssl-3.5.7_dtls12_clienthello_alpn.bin");
-    let recs = reencode_datagram(&d, Version::Dtls12);
-    let ch = client_hello(only_message(&plaintext(&recs[0]), Version::Dtls12).1);
+    let recs = reencode_datagram(&d, DtlsVersion::Dtls12);
+    let ch = client_hello(only_message(&plaintext(&recs[0]), DtlsVersion::Dtls12).1);
     assert_eq!(ch.server_name(), Some(&b"example.com"[..]));
     assert_eq!(alpn_names(&ch), [&b"h2"[..], b"http/1.1"]);
 }
@@ -462,10 +462,12 @@ trait BlockBytes {
 impl BlockBytes for Extensions<'_> {
     fn encode_to_vec_block(&self) -> Vec<u8> {
         let mut w = Writer::counting();
-        self.encode(&mut w, 0, 0xffff).unwrap();
+        self.encode(&mut w, ExtensionContext::ClientHello, 0, 0xffff)
+            .unwrap();
         let mut out = vec![0; w.written()];
         let mut w = Writer::new(&mut out);
-        self.encode(&mut w, 0, 0xffff).unwrap();
+        self.encode(&mut w, ExtensionContext::ClientHello, 0, 0xffff)
+            .unwrap();
         out
     }
 }

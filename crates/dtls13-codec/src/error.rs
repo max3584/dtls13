@@ -69,9 +69,11 @@ impl DecodeError {
         Self { kind, offset }
     }
 
-    /// The alert to send for this error, or `None` if the record must be
-    /// dropped silently instead (RFC 9147 §4.1 and §4.5.2: a record that
-    /// cannot be demultiplexed is treated like one that failed deprotection).
+    /// The alert to send for this error.
+    ///
+    /// Errors in records are reported as [`RecordError`] instead, which never
+    /// maps to an alert. The two record kinds are listed here only for
+    /// completeness and map to `None`.
     pub fn alert(&self) -> Option<AlertDescription> {
         match self.kind {
             DecodeErrorKind::Truncated
@@ -113,6 +115,51 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
+/// A datagram could not be framed into records.
+///
+/// Kept apart from [`DecodeError`] because the response differs: an invalid
+/// record is silently discarded, never answered with an alert (RFC 9147
+/// §4.5.2, RFC 6347 §4.1.2.7). Over UDP a fatal alert for a malformed
+/// record would let one spoofed datagram end a connection. The kind says
+/// what was wrong (for logs and metrics), and [`RecordError::alert`] is
+/// always `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RecordError {
+    /// What was wrong.
+    pub kind: DecodeErrorKind,
+    /// Byte offset in the datagram.
+    pub offset: usize,
+}
+
+impl RecordError {
+    /// Always `None`: invalid records are dropped silently.
+    pub fn alert(&self) -> Option<AlertDescription> {
+        None
+    }
+}
+
+impl From<DecodeError> for RecordError {
+    fn from(e: DecodeError) -> Self {
+        Self {
+            kind: e.kind,
+            offset: e.offset,
+        }
+    }
+}
+
+impl fmt::Display for RecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid record: {}",
+            DecodeError::new(self.kind, self.offset)
+        )
+    }
+}
+
+impl std::error::Error for RecordError {}
+
 /// Why encoding failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -137,6 +184,14 @@ pub enum EncodeError {
     IllegalValue(&'static str),
     /// Two extensions of the same type in one block (RFC 8446 §4.2).
     DuplicateExtension(u16),
+    /// Two entries with the same key where the specification forbids it:
+    /// key shares for one group (RFC 8446 §4.2.8) or server names of one
+    /// type (RFC 6066 §3).
+    DuplicateEntry(u16),
+    /// An extension whose form does not belong in the message being encoded
+    /// (for example a ServerHello `key_share` in a HelloRetryRequest), or an
+    /// `Unknown` extension whose type has a typed form in that message.
+    WrongContext(u16),
 }
 
 impl fmt::Display for EncodeError {
@@ -148,6 +203,8 @@ impl fmt::Display for EncodeError {
             }
             Self::IllegalValue(field) => write!(f, "illegal value in {field}"),
             Self::DuplicateExtension(t) => write!(f, "duplicate extension {t}"),
+            Self::DuplicateEntry(k) => write!(f, "duplicate entry {k}"),
+            Self::WrongContext(t) => write!(f, "extension {t} does not belong in this message"),
         }
     }
 }

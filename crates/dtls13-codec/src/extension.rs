@@ -9,17 +9,26 @@
 //! [`Extension::Unknown`] with its raw bytes. Which extensions may appear
 //! in which message is protocol policy and left to the handshake layer (RFC
 //! 8446 §4.2 table).
+//!
+//! Encoding a block checks the same rules in reverse: every extension must
+//! have the form that decoding would produce in the block's context
+//! ([`Extension::belongs_in`]), so a block that encodes also decodes to the
+//! same values.
+//!
+//! Adding a typed variant in a later version changes what used to decode as
+//! [`Extension::Unknown`]; the changelog says so when it happens.
 
 use core::fmt;
 
 use crate::codepoints::{ExtensionType, NamedGroup, ProtocolVersion, SignatureScheme};
 use crate::error::{DecodeError, DecodeErrorKind, EncodeError};
 use crate::list::{DistinguishedName, List, ProtocolName};
-use crate::wire::{Decode, Encode, LenPrefix, Limits, Reader, Writer};
+use crate::wire::{Decode, Encode, LenPrefix, Reader, Seen16, Writer};
 
 /// The message an extension block belongs to (RFC 8446 §4.2 table: CH, SH,
 /// HRR, EE, CT, CR, NST).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ExtensionContext {
     /// ClientHello.
     ClientHello,
@@ -177,6 +186,64 @@ pub enum Extension<'a> {
     },
 }
 
+/// The typed forms, one per (type, context) pair in the table of
+/// [`form`]. Decoding and the encode-time context check both use it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    ServerName,
+    ServerNameAck,
+    SupportedGroups,
+    EcPointFormats,
+    SignatureAlgorithms,
+    SignatureAlgorithmsCert,
+    Alpn,
+    ExtendedMasterSecret,
+    RecordSizeLimit,
+    RenegotiationInfo,
+    SupportedVersions,
+    SelectedVersion,
+    Cookie,
+    CertificateAuthorities,
+    KeyShareClient,
+    KeyShareServer,
+    KeyShareHelloRetryRequest,
+}
+
+/// The typed form of extension `t` in context `ctx`, or `None` if it is kept
+/// raw there.
+fn form(t: ExtensionType, ctx: ExtensionContext) -> Option<Form> {
+    use ExtensionContext as C;
+    use ExtensionType as T;
+    Some(match (t, ctx) {
+        (T::SERVER_NAME, C::ClientHello) => Form::ServerName,
+        (T::SERVER_NAME, C::ServerHello | C::EncryptedExtensions) => Form::ServerNameAck,
+        (T::SUPPORTED_GROUPS, C::ClientHello | C::EncryptedExtensions) => Form::SupportedGroups,
+        (T::EC_POINT_FORMATS, C::ClientHello | C::ServerHello) => Form::EcPointFormats,
+        (T::SIGNATURE_ALGORITHMS, C::ClientHello | C::CertificateRequest) => {
+            Form::SignatureAlgorithms
+        }
+        (T::SIGNATURE_ALGORITHMS_CERT, C::ClientHello | C::CertificateRequest) => {
+            Form::SignatureAlgorithmsCert
+        }
+        (T::ALPN, C::ClientHello | C::ServerHello | C::EncryptedExtensions) => Form::Alpn,
+        (T::EXTENDED_MASTER_SECRET, C::ClientHello | C::ServerHello) => Form::ExtendedMasterSecret,
+        (T::RECORD_SIZE_LIMIT, C::ClientHello | C::ServerHello | C::EncryptedExtensions) => {
+            Form::RecordSizeLimit
+        }
+        (T::RENEGOTIATION_INFO, C::ClientHello | C::ServerHello) => Form::RenegotiationInfo,
+        (T::SUPPORTED_VERSIONS, C::ClientHello) => Form::SupportedVersions,
+        (T::SUPPORTED_VERSIONS, C::ServerHello | C::HelloRetryRequest) => Form::SelectedVersion,
+        (T::COOKIE, C::ClientHello | C::HelloRetryRequest) => Form::Cookie,
+        (T::CERTIFICATE_AUTHORITIES, C::ClientHello | C::CertificateRequest) => {
+            Form::CertificateAuthorities
+        }
+        (T::KEY_SHARE, C::ClientHello) => Form::KeyShareClient,
+        (T::KEY_SHARE, C::ServerHello) => Form::KeyShareServer,
+        (T::KEY_SHARE, C::HelloRetryRequest) => Form::KeyShareHelloRetryRequest,
+        _ => return None,
+    })
+}
+
 impl<'a> Extension<'a> {
     /// The extension's type.
     pub fn ext_type(&self) -> ExtensionType {
@@ -202,6 +269,37 @@ impl<'a> Extension<'a> {
         }
     }
 
+    fn form(&self) -> Option<Form> {
+        Some(match self {
+            Self::ServerName(_) => Form::ServerName,
+            Self::ServerNameAck => Form::ServerNameAck,
+            Self::SupportedGroups(_) => Form::SupportedGroups,
+            Self::EcPointFormats(_) => Form::EcPointFormats,
+            Self::SignatureAlgorithms(_) => Form::SignatureAlgorithms,
+            Self::SignatureAlgorithmsCert(_) => Form::SignatureAlgorithmsCert,
+            Self::Alpn(_) => Form::Alpn,
+            Self::ExtendedMasterSecret => Form::ExtendedMasterSecret,
+            Self::RecordSizeLimit(_) => Form::RecordSizeLimit,
+            Self::RenegotiationInfo(_) => Form::RenegotiationInfo,
+            Self::SupportedVersions(_) => Form::SupportedVersions,
+            Self::SelectedVersion(_) => Form::SelectedVersion,
+            Self::Cookie(_) => Form::Cookie,
+            Self::CertificateAuthorities(_) => Form::CertificateAuthorities,
+            Self::KeyShareClient(_) => Form::KeyShareClient,
+            Self::KeyShareServer(_) => Form::KeyShareServer,
+            Self::KeyShareHelloRetryRequest(_) => Form::KeyShareHelloRetryRequest,
+            Self::Unknown { .. } => return None,
+        })
+    }
+
+    /// True if decoding this extension in a message of context `ctx` gives
+    /// back this same form: a typed variant only where the table in this
+    /// module defines it, and `Unknown` only for types that have no typed
+    /// form there.
+    pub fn belongs_in(&self, ctx: ExtensionContext) -> bool {
+        form(self.ext_type(), ctx) == self.form()
+    }
+
     /// Decodes one `Extension` (type, then `extension_data<0..2^16-1>`).
     pub fn decode(r: &mut Reader<'a>, ctx: ExtensionContext) -> Result<Self, DecodeError> {
         let ext_type = ExtensionType::decode(r)?;
@@ -216,115 +314,119 @@ impl<'a> Extension<'a> {
         ctx: ExtensionContext,
         ext_type: ExtensionType,
     ) -> Result<Self, DecodeError> {
-        use ExtensionContext as C;
         use LenPrefix::{U8, U16};
-        Ok(match (ext_type, ctx) {
-            (ExtensionType::SERVER_NAME, C::ClientHello) => {
+        let Some(f) = form(ext_type, ctx) else {
+            return Ok(Self::Unknown {
+                ext_type,
+                data: r.rest(),
+            });
+        };
+        // Offset of the vector a duplicate is reported against.
+        let at = r.offset();
+        Ok(match f {
+            Form::ServerName => {
                 let list = List::<ServerName<'_>>::decode_vec(r, U16, 1, 0xffff)?;
-                let mut seen = [false; 256];
-                for name in list.iter() {
-                    match seen.get_mut(usize::from(name.name_type)) {
-                        Some(true) => {
-                            return Err(r.error(DecodeErrorKind::DuplicateEntry(u16::from(
-                                name.name_type,
-                            ))));
+                if !r.is_trusted() {
+                    let mut seen = [false; 256];
+                    for name in list.iter() {
+                        if let Some(slot) = seen.get_mut(usize::from(name.name_type)) {
+                            if *slot {
+                                let k = DecodeErrorKind::DuplicateEntry(u16::from(name.name_type));
+                                return Err(DecodeError::new(k, at));
+                            }
+                            *slot = true;
                         }
-                        Some(slot) => *slot = true,
-                        None => {}
                     }
                 }
                 Self::ServerName(list)
             }
-            (ExtensionType::SERVER_NAME, C::ServerHello | C::EncryptedExtensions) => {
-                Self::ServerNameAck
-            }
-            (ExtensionType::SUPPORTED_GROUPS, C::ClientHello | C::EncryptedExtensions) => {
-                Self::SupportedGroups(List::decode_vec(r, U16, 2, 0xffff)?)
-            }
-            (ExtensionType::EC_POINT_FORMATS, C::ClientHello | C::ServerHello) => {
-                Self::EcPointFormats(r.opaque(U8, 1, 0xff)?)
-            }
-            (ExtensionType::SIGNATURE_ALGORITHMS, C::ClientHello | C::CertificateRequest) => {
+            Form::ServerNameAck => Self::ServerNameAck,
+            Form::SupportedGroups => Self::SupportedGroups(List::decode_vec(r, U16, 2, 0xffff)?),
+            Form::EcPointFormats => Self::EcPointFormats(r.opaque(U8, 1, 0xff)?),
+            Form::SignatureAlgorithms => {
                 Self::SignatureAlgorithms(List::decode_vec(r, U16, 2, 0xfffe)?)
             }
-            (ExtensionType::SIGNATURE_ALGORITHMS_CERT, C::ClientHello | C::CertificateRequest) => {
+            Form::SignatureAlgorithmsCert => {
                 Self::SignatureAlgorithmsCert(List::decode_vec(r, U16, 2, 0xfffe)?)
             }
-            (ExtensionType::ALPN, C::ClientHello | C::ServerHello | C::EncryptedExtensions) => {
-                Self::Alpn(List::decode_vec(r, U16, 2, 0xffff)?)
-            }
-            (ExtensionType::EXTENDED_MASTER_SECRET, C::ClientHello | C::ServerHello) => {
-                Self::ExtendedMasterSecret
-            }
-            (
-                ExtensionType::RECORD_SIZE_LIMIT,
-                C::ClientHello | C::ServerHello | C::EncryptedExtensions,
-            ) => {
-                let at = r.offset();
+            Form::Alpn => Self::Alpn(List::decode_vec(r, U16, 2, 0xffff)?),
+            Form::ExtendedMasterSecret => Self::ExtendedMasterSecret,
+            Form::RecordSizeLimit => {
                 let v = r.u16()?;
                 if v < 64 {
-                    return Err(DecodeError::new(
-                        DecodeErrorKind::IllegalValue("record_size_limit"),
-                        at,
-                    ));
+                    let k = DecodeErrorKind::IllegalValue("record_size_limit");
+                    return Err(DecodeError::new(k, at));
                 }
                 Self::RecordSizeLimit(v)
             }
-            (ExtensionType::RENEGOTIATION_INFO, C::ClientHello | C::ServerHello) => {
-                Self::RenegotiationInfo(r.opaque(U8, 0, 0xff)?)
-            }
-            (ExtensionType::SUPPORTED_VERSIONS, C::ClientHello) => {
-                Self::SupportedVersions(List::decode_vec(r, U8, 2, 254)?)
-            }
-            (ExtensionType::SUPPORTED_VERSIONS, C::ServerHello | C::HelloRetryRequest) => {
-                Self::SelectedVersion(ProtocolVersion::decode(r)?)
-            }
-            (ExtensionType::COOKIE, C::ClientHello | C::HelloRetryRequest) => {
-                Self::Cookie(r.opaque(U16, 1, 0xffff)?)
-            }
-            (ExtensionType::CERTIFICATE_AUTHORITIES, C::ClientHello | C::CertificateRequest) => {
+            Form::RenegotiationInfo => Self::RenegotiationInfo(r.opaque(U8, 0, 0xff)?),
+            Form::SupportedVersions => Self::SupportedVersions(List::decode_vec(r, U8, 2, 254)?),
+            Form::SelectedVersion => Self::SelectedVersion(ProtocolVersion::decode(r)?),
+            Form::Cookie => Self::Cookie(r.opaque(U16, 1, 0xffff)?),
+            Form::CertificateAuthorities => {
                 Self::CertificateAuthorities(List::decode_vec(r, U16, 3, 0xffff)?)
             }
-            (ExtensionType::KEY_SHARE, C::ClientHello) => {
-                let at = r.offset();
+            Form::KeyShareClient => {
                 let list = List::<KeyShareEntry<'_>>::decode_vec(r, U16, 0, 0xffff)?;
-                let max = r.limits().max_key_shares;
-                let mut n = 0usize;
-                for (i, share) in list.iter().enumerate() {
-                    n = n.saturating_add(1);
-                    if n > max {
-                        return Err(DecodeError::new(
-                            DecodeErrorKind::LimitExceeded {
-                                limit: "max_key_shares",
-                                max,
-                            },
-                            at,
-                        ));
+                if !r.is_trusted() {
+                    let max = r.limits().max_key_shares;
+                    if list.len() > max {
+                        let k = DecodeErrorKind::LimitExceeded {
+                            limit: "max_key_shares",
+                            max,
+                        };
+                        return Err(DecodeError::new(k, at));
                     }
-                    if list.iter().take(i).any(|s| s.group == share.group) {
-                        return Err(DecodeError::new(
-                            DecodeErrorKind::DuplicateEntry(share.group.0),
-                            at,
-                        ));
+                    let mut seen = Seen16::new();
+                    for share in list.iter() {
+                        if !seen.insert(share.group.0) {
+                            let k = DecodeErrorKind::DuplicateEntry(share.group.0);
+                            return Err(DecodeError::new(k, at));
+                        }
                     }
                 }
                 Self::KeyShareClient(list)
             }
-            (ExtensionType::KEY_SHARE, C::ServerHello) => {
-                Self::KeyShareServer(KeyShareEntry::decode(r)?)
-            }
-            (ExtensionType::KEY_SHARE, C::HelloRetryRequest) => {
+            Form::KeyShareServer => Self::KeyShareServer(KeyShareEntry::decode(r)?),
+            Form::KeyShareHelloRetryRequest => {
                 Self::KeyShareHelloRetryRequest(NamedGroup::decode(r)?)
             }
-            _ => Self::Unknown {
-                ext_type,
-                data: r.rest(),
-            },
         })
+    }
+
+    /// The rules decoding enforces on the contents, checked before encoding.
+    fn check_entries(&self) -> Result<(), EncodeError> {
+        match self {
+            Self::ServerName(list) => {
+                let mut seen = [false; 256];
+                for name in list.iter() {
+                    if let Some(slot) = seen.get_mut(usize::from(name.name_type)) {
+                        if *slot {
+                            return Err(EncodeError::DuplicateEntry(u16::from(name.name_type)));
+                        }
+                        *slot = true;
+                    }
+                }
+            }
+            Self::KeyShareClient(list) => {
+                let mut seen = Seen16::new();
+                for share in list.iter() {
+                    if !seen.insert(share.group.0) {
+                        return Err(EncodeError::DuplicateEntry(share.group.0));
+                    }
+                }
+            }
+            Self::RecordSizeLimit(v) if *v < 64 => {
+                return Err(EncodeError::IllegalValue("record_size_limit"));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn encode_data(&self, w: &mut Writer<'_>) -> Result<(), EncodeError> {
         use LenPrefix::{U8, U16};
+        self.check_entries()?;
         match self {
             Self::ServerName(list) => list.encode_vec(w, "server_name_list", U16, 1, 0xffff),
             Self::ServerNameAck | Self::ExtendedMasterSecret => Ok(()),
@@ -334,12 +436,7 @@ impl<'a> Extension<'a> {
                 list.encode_vec(w, "supported_signature_algorithms", U16, 2, 0xfffe)
             }
             Self::Alpn(list) => list.encode_vec(w, "protocol_name_list", U16, 2, 0xffff),
-            Self::RecordSizeLimit(v) => {
-                if *v < 64 {
-                    return Err(EncodeError::IllegalValue("record_size_limit"));
-                }
-                w.u16(*v)
-            }
+            Self::RecordSizeLimit(v) => w.u16(*v),
             Self::RenegotiationInfo(v) => w.opaque("renegotiated_connection", U8, 0, 0xff, v),
             Self::SupportedVersions(list) => list.encode_vec(w, "versions", U8, 2, 254),
             Self::SelectedVersion(v) => v.encode(w),
@@ -354,6 +451,10 @@ impl<'a> Extension<'a> {
 }
 
 impl Encode for Extension<'_> {
+    /// Writes one extension. The rules on its contents are checked
+    /// (duplicate key share groups or server name types, the minimum record
+    /// size limit); whether it belongs in a message is checked by
+    /// [`Extensions::encode`], which knows the context.
     fn encode(&self, w: &mut Writer<'_>) -> Result<(), EncodeError> {
         self.ext_type().encode(w)?;
         w.sub("extension_data", LenPrefix::U16, 0, 0xffff, |w| {
@@ -374,6 +475,7 @@ enum Repr<'a> {
     Wire {
         bytes: &'a [u8],
         ctx: ExtensionContext,
+        count: usize,
     },
     Items(&'a [Extension<'a>]),
 }
@@ -385,7 +487,7 @@ impl<'a> Extensions<'a> {
     };
 
     /// A block of caller-supplied extensions, for encoding.
-    pub fn new(items: &'a [Extension<'a>]) -> Self {
+    pub const fn new(items: &'a [Extension<'a>]) -> Self {
         Self {
             repr: Repr::Items(items),
         }
@@ -393,7 +495,8 @@ impl<'a> Extensions<'a> {
 
     /// Reads `Extension extensions<lo..hi>` with a two-byte length, decoding
     /// every extension in context `ctx`, rejecting duplicates and enforcing
-    /// [`Limits::max_extensions`].
+    /// [`Limits::max_extensions`](crate::Limits::max_extensions). A
+    /// duplicate is reported at the offset of the block.
     pub fn decode(
         r: &mut Reader<'a>,
         ctx: ExtensionContext,
@@ -404,45 +507,56 @@ impl<'a> Extensions<'a> {
         let mut sub = r.sub(LenPrefix::U16, lo, hi)?;
         let bytes = sub.clone().rest();
         let max = r.limits().max_extensions;
-        let mut n = 0usize;
+        let check = !r.is_trusted();
+        let mut seen = check.then(Seen16::new);
+        let mut count = 0usize;
         while !sub.is_empty() {
-            n = n.saturating_add(1);
-            if n > max {
-                return Err(DecodeError::new(
-                    DecodeErrorKind::LimitExceeded {
-                        limit: "max_extensions",
-                        max,
-                    },
-                    at,
-                ));
+            count = count.saturating_add(1);
+            if check && count > max {
+                let k = DecodeErrorKind::LimitExceeded {
+                    limit: "max_extensions",
+                    max,
+                };
+                return Err(DecodeError::new(k, at));
             }
-            Extension::decode(&mut sub, ctx)?;
-        }
-        let types = || RawTypes(Reader::with_limits(bytes, Limits::NONE));
-        for (i, t) in types().enumerate() {
-            if types().take(i).any(|u| u == t) {
-                return Err(DecodeError::new(DecodeErrorKind::DuplicateExtension(t), at));
+            let ext = Extension::decode(&mut sub, ctx)?;
+            if seen.as_mut().is_some_and(|s| !s.insert(ext.ext_type().0)) {
+                let k = DecodeErrorKind::DuplicateExtension(ext.ext_type().0);
+                return Err(DecodeError::new(k, at));
             }
         }
         Ok(Self {
-            repr: Repr::Wire { bytes, ctx },
+            repr: Repr::Wire { bytes, ctx, count },
         })
     }
 
-    /// Writes the block with a two-byte length checked against `lo..=hi`.
-    /// Fails on duplicate types.
-    pub fn encode(&self, w: &mut Writer<'_>, lo: usize, hi: usize) -> Result<(), EncodeError> {
+    /// Writes the block for a message of context `ctx`, with a two-byte
+    /// length checked against `lo..=hi`. Fails on duplicate types and on
+    /// extensions that do not [belong](Extension::belongs_in) in `ctx`.
+    pub fn encode(
+        &self,
+        w: &mut Writer<'_>,
+        ctx: ExtensionContext,
+        lo: usize,
+        hi: usize,
+    ) -> Result<(), EncodeError> {
         match self.repr {
-            Repr::Wire { bytes, .. } => w.opaque("extensions", LenPrefix::U16, lo, hi, bytes),
-            Repr::Items(items) => {
-                for (i, e) in items.iter().enumerate() {
-                    let t = e.ext_type();
-                    if items.iter().take(i).any(|p| p.ext_type() == t) {
-                        return Err(EncodeError::DuplicateExtension(t.0));
+            Repr::Wire { bytes, ctx: c, .. } if c == ctx => {
+                w.opaque("extensions", LenPrefix::U16, lo, hi, bytes)
+            }
+            _ => {
+                let mut seen = Seen16::new();
+                for e in self.iter() {
+                    let t = e.ext_type().0;
+                    if !seen.insert(t) {
+                        return Err(EncodeError::DuplicateExtension(t));
+                    }
+                    if !e.belongs_in(ctx) {
+                        return Err(EncodeError::WrongContext(t));
                     }
                 }
                 w.sub("extensions", LenPrefix::U16, lo, hi, |w| {
-                    items.iter().try_for_each(|e| e.encode(w))
+                    self.iter().try_for_each(|e| e.encode(w))
                 })
             }
         }
@@ -451,17 +565,31 @@ impl<'a> Extensions<'a> {
     /// The extensions, in order.
     pub fn iter(&self) -> ExtensionsIter<'a> {
         match self.repr {
-            Repr::Wire { bytes, ctx } => ExtensionsIter(IterRepr::Wire(
-                Reader::with_limits(bytes, Limits::NONE),
-                ctx,
-            )),
+            Repr::Wire { bytes, ctx, .. } => {
+                ExtensionsIter(IterRepr::Wire(Reader::trusted(bytes), ctx))
+            }
             Repr::Items(items) => ExtensionsIter(IterRepr::Items(items.iter())),
         }
     }
 
-    /// The extension of type `t`, if present.
+    /// The extension of type `t`, if present. Only that extension is
+    /// decoded.
     pub fn get(&self, t: ExtensionType) -> Option<Extension<'a>> {
-        self.iter().find(|e| e.ext_type() == t)
+        match self.repr {
+            Repr::Wire { bytes, ctx, .. } => {
+                let mut r = Reader::trusted(bytes);
+                while !r.is_empty() {
+                    let mut at = r.clone();
+                    let this = r.u16().ok()?;
+                    r.opaque(LenPrefix::U16, 0, 0xffff).ok()?;
+                    if this == t.0 {
+                        return Extension::decode(&mut at, ctx).ok();
+                    }
+                }
+                None
+            }
+            Repr::Items(items) => items.iter().find(|e| e.ext_type() == t).copied(),
+        }
     }
 
     /// True if an extension of type `t` is present.
@@ -471,15 +599,15 @@ impl<'a> Extensions<'a> {
 
     /// Number of extensions.
     pub fn len(&self) -> usize {
-        self.iter().count()
+        match self.repr {
+            Repr::Wire { count, .. } => count,
+            Repr::Items(items) => items.len(),
+        }
     }
 
     /// True if the block is empty.
     pub fn is_empty(&self) -> bool {
-        match self.repr {
-            Repr::Wire { bytes, .. } => bytes.is_empty(),
-            Repr::Items(items) => items.is_empty(),
-        }
+        self.len() == 0
     }
 }
 
@@ -517,21 +645,5 @@ impl<'a> Iterator for ExtensionsIter<'a> {
             IterRepr::Wire(..) => None,
             IterRepr::Items(it) => it.next().copied(),
         }
-    }
-}
-
-/// Walks the raw extension types of a validated block.
-struct RawTypes<'a>(Reader<'a>);
-
-impl Iterator for RawTypes<'_> {
-    type Item = u16;
-
-    fn next(&mut self) -> Option<u16> {
-        if self.0.is_empty() {
-            return None;
-        }
-        let t = self.0.u16().ok()?;
-        self.0.opaque(LenPrefix::U16, 0, 0xffff).ok()?;
-        Some(t)
     }
 }

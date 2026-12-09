@@ -17,7 +17,7 @@ fuzz_target!(|data: &[u8]| {
                         let Ok(f) = f else { break };
                         assert!(f.fragment_end() <= u64::from(f.length));
                         if f.is_complete() {
-                            for v in [Version::Dtls12, Version::Dtls13] {
+                            for v in [DtlsVersion::Dtls12, DtlsVersion::Dtls13] {
                                 let _ = HandshakeMessage::decode(v, f.msg_type, f.fragment, Limits::default());
                             }
                         }

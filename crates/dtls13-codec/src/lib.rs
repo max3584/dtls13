@@ -10,8 +10,15 @@
 //! # Safety against hostile input
 //!
 //! Every length is checked against the remaining input, the bounds of the
-//! specification, and the caps in [`Limits`]. Errors are typed
-//! ([`DecodeError`]), say which alert they map to, and never panic.
+//! specification, and the caps in [`Limits`]. Decoding is linear in the
+//! input. Errors are typed and never panic: [`DecodeError`] says which
+//! alert a malformed message maps to, and [`RecordError`] (from framing a
+//! datagram) never maps to one, because invalid records are dropped
+//! silently (RFC 9147 §4.5.2).
+//!
+//! Encoding refuses what decoding refuses: the bounds of the
+//! specification, duplicates, and extensions that do not belong in their
+//! message. It does not apply the receiver's [`Limits`].
 //!
 //! # Layout
 //!
@@ -22,7 +29,7 @@
 //!   DTLS 1.3 record into content and type.
 //! - Handshake: [`handshake_fragments`] yields the [`HandshakeFragment`]s of a
 //!   record (RFC 9147 §5.2). [`HandshakeMessage::decode`] decodes a
-//!   reassembled body by type and [`Version`].
+//!   reassembled body by type and [`DtlsVersion`].
 //! - Messages: [`ClientHello`], [`ServerHello`] (also HelloRetryRequest),
 //!   [`HelloVerifyRequest`], [`EncryptedExtensions`], [`Certificate`],
 //!   [`CertificateRequest`], [`CertificateVerify`], [`Finished`],
@@ -39,7 +46,10 @@
 //!
 //! # fn f(datagram: &[u8]) -> Result<(), dtls13_codec::DecodeError> {
 //! for record in records(datagram) {
-//!     if let RawRecord::Plaintext(rec) = record? {
+//!     // A record that cannot be framed is dropped silently (RecordError
+//!     // never maps to an alert); so is the rest of the datagram.
+//!     let Ok(record) = record else { break };
+//!     if let RawRecord::Plaintext(rec) = record {
 //!         for frag in handshake_fragments(rec.fragment) {
 //!             let frag = frag?;
 //!             if frag.msg_type == HandshakeType::CLIENT_HELLO && frag.is_complete() {
@@ -83,12 +93,12 @@ pub use codepoints::{
     AlertDescription, AlertLevel, CipherSuite, ContentType, ExtensionType, HandshakeType,
     NamedGroup, ProtocolVersion, SignatureScheme, is_grease,
 };
-pub use error::{DecodeError, DecodeErrorKind, EncodeError};
+pub use error::{DecodeError, DecodeErrorKind, EncodeError, RecordError};
 pub use extension::{
     Extension, ExtensionContext, Extensions, ExtensionsIter, KeyShareEntry, ServerName,
 };
 pub use handshake::{
-    HandshakeFragment, HandshakeFragments, HandshakeMessage, Version, handshake_fragments,
+    DtlsVersion, HandshakeFragment, HandshakeFragments, HandshakeMessage, handshake_fragments,
 };
 pub use hello::{
     ClientHello, DOWNGRADE_SENTINEL_DTLS12, HELLO_RETRY_REQUEST_RANDOM, HelloVerifyRequest,

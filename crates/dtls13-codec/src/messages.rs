@@ -23,7 +23,8 @@ impl<'a> Decode<'a> for EncryptedExtensions<'a> {
 
 impl Encode for EncryptedExtensions<'_> {
     fn encode(&self, w: &mut Writer<'_>) -> Result<(), EncodeError> {
-        self.extensions.encode(w, 0, 0xffff)
+        self.extensions
+            .encode(w, ExtensionContext::EncryptedExtensions, 0, 0xffff)
     }
 }
 
@@ -50,7 +51,8 @@ impl<'a> Decode<'a> for CertificateEntry<'a> {
 impl Encode for CertificateEntry<'_> {
     fn encode(&self, w: &mut Writer<'_>) -> Result<(), EncodeError> {
         w.opaque("cert_data", LenPrefix::U24, 1, 0xff_ffff, self.cert_data)?;
-        self.extensions.encode(w, 0, 0xffff)
+        self.extensions
+            .encode(w, ExtensionContext::Certificate, 0, 0xffff)
     }
 }
 
@@ -108,12 +110,17 @@ impl Encode for Certificate12<'_> {
     }
 }
 
-/// CertificateRequest, DTLS 1.3 (RFC 8446 §4.3.2).
+/// CertificateRequest, DTLS 1.3 (RFC 8446 §4.3.2, RFC 9846 §4.4.2).
+///
+/// RFC 8446 bounds `extensions` as `<2..2^16-1>`; RFC 9846, which obsoletes
+/// it, relaxed that to `<0..2^16-1>`. This crate follows RFC 9846 for both
+/// decoding and encoding (the design follows RFC 9846 where the two differ).
+/// The handshake layer still requires `signature_algorithms`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CertificateRequest<'a> {
     /// `certificate_request_context<0..2^8-1>`.
     pub certificate_request_context: &'a [u8],
-    /// `extensions<2..2^16-1>`.
+    /// `extensions<0..2^16-1>` (RFC 9846).
     pub extensions: Extensions<'a>,
 }
 
@@ -121,7 +128,7 @@ impl<'a> Decode<'a> for CertificateRequest<'a> {
     fn decode(r: &mut Reader<'a>) -> Result<Self, DecodeError> {
         Ok(Self {
             certificate_request_context: r.opaque(LenPrefix::U8, 0, 0xff)?,
-            extensions: Extensions::decode(r, ExtensionContext::CertificateRequest, 2, 0xffff)?,
+            extensions: Extensions::decode(r, ExtensionContext::CertificateRequest, 0, 0xffff)?,
         })
     }
 }
@@ -135,7 +142,8 @@ impl Encode for CertificateRequest<'_> {
             0xff,
             self.certificate_request_context,
         )?;
-        self.extensions.encode(w, 2, 0xffff)
+        self.extensions
+            .encode(w, ExtensionContext::CertificateRequest, 0, 0xffff)
     }
 }
 
@@ -238,6 +246,7 @@ impl Encode for Finished<'_> {
 
 /// `KeyUpdateRequest` (RFC 8446 §4.6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum KeyUpdateRequest {
     /// `update_not_requested(0)`.
     NotRequested,
@@ -279,7 +288,8 @@ impl Encode for KeyUpdate {
     }
 }
 
-/// NewSessionTicket, DTLS 1.3 (RFC 8446 §4.6.1). Decoded in full so a
+/// NewSessionTicket, DTLS 1.3 (RFC 8446 §4.6.1). The `extensions` bound is
+/// `<0..2^16-1>` as in RFC 9846 §4.7.1 (RFC 8446 had `<0..2^16-2>`). Decoded in full so a
 /// client can skip it; resumption is not implemented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NewSessionTicket<'a> {
@@ -291,7 +301,7 @@ pub struct NewSessionTicket<'a> {
     pub ticket_nonce: &'a [u8],
     /// `ticket<1..2^16-1>`.
     pub ticket: &'a [u8],
-    /// `extensions<0..2^16-2>`.
+    /// `extensions<0..2^16-1>` (RFC 9846).
     pub extensions: Extensions<'a>,
 }
 
@@ -302,7 +312,7 @@ impl<'a> Decode<'a> for NewSessionTicket<'a> {
             ticket_age_add: r.u32()?,
             ticket_nonce: r.opaque(LenPrefix::U8, 0, 0xff)?,
             ticket: r.opaque(LenPrefix::U16, 1, 0xffff)?,
-            extensions: Extensions::decode(r, ExtensionContext::NewSessionTicket, 0, 0xfffe)?,
+            extensions: Extensions::decode(r, ExtensionContext::NewSessionTicket, 0, 0xffff)?,
         })
     }
 }
@@ -313,7 +323,8 @@ impl Encode for NewSessionTicket<'_> {
         w.u32(self.ticket_age_add)?;
         w.opaque("ticket_nonce", LenPrefix::U8, 0, 0xff, self.ticket_nonce)?;
         w.opaque("ticket", LenPrefix::U16, 1, 0xffff, self.ticket)?;
-        self.extensions.encode(w, 0, 0xfffe)
+        self.extensions
+            .encode(w, ExtensionContext::NewSessionTicket, 0, 0xffff)
     }
 }
 

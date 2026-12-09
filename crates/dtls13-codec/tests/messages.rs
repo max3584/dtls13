@@ -89,9 +89,9 @@ fn handshake_fragment_past_message_length() {
     assert_eq!(
         e.kind,
         DecodeErrorKind::LengthOutOfRange {
-            len: 400,
+            len: 1001,
             lo: 0,
-            hi: 399
+            hi: 1000
         }
     );
     assert_eq!(e.offset, 9, "points at fragment_length");
@@ -341,7 +341,7 @@ fn client_hello_encode_checks_bounds() {
         random: RANDOM,
         legacy_session_id: &[0; 33],
         cookie: &[],
-        cipher_suites: List::Items(&[CipherSuite::TLS_AES_128_GCM_SHA256]),
+        cipher_suites: List::from_items(&[CipherSuite::TLS_AES_128_GCM_SHA256]),
         compression_methods: &[0],
         extensions: None,
     };
@@ -354,7 +354,7 @@ fn client_hello_encode_checks_bounds() {
     ));
     let ch = ClientHello {
         legacy_session_id: &[],
-        cipher_suites: List::Items(&[]),
+        cipher_suites: List::from_items(&[]),
         ..ch
     };
     assert!(matches!(
@@ -587,15 +587,10 @@ fn certificate_request_dtls13() {
     };
     assert_eq!(cas.iter().next().unwrap().0, &[0x30, 0]);
     truncations::<CertificateRequest>(&b, &[]);
-    // extensions<2..2^16-1>.
-    fails(
-        CertificateRequest::decode_exact(&[0, 0, 0]),
-        DecodeErrorKind::LengthOutOfRange {
-            len: 0,
-            lo: 2,
-            hi: 0xffff,
-        },
-    );
+    // extensions<0..2^16-1>: RFC 9846 §4.4.2 relaxed RFC 8446's lower
+    // bound of 2; the crate follows RFC 9846.
+    let empty: CertificateRequest = roundtrip(&[0, 0, 0]);
+    assert!(empty.extensions.is_empty());
 }
 
 #[test]
@@ -694,18 +689,12 @@ fn new_session_ticket() {
             hi: 0xffff,
         },
     );
-    // extensions<0..2^16-2>.
+    // extensions<0..2^16-1> (RFC 9846 §4.7.1; RFC 8446 had 2^16-2): a
+    // full block of 0xffff bytes is accepted.
     let big = ext(0x1234, &vec![0; 0xffff - 4]);
     assert_eq!(big.len(), 0xffff);
     let b = cat(&[&[0; 8], &v8(&[]), &v16(&[1]), &v16(&big)]);
-    fails(
-        NewSessionTicket::decode_exact(&b),
-        DecodeErrorKind::LengthOutOfRange {
-            len: 0xffff,
-            lo: 0,
-            hi: 0xfffe,
-        },
-    );
+    let _: NewSessionTicket = roundtrip(&b);
 }
 
 // ---------------------------------------------------------------------------
@@ -802,7 +791,7 @@ fn ack() {
         },
     );
     let built = Ack {
-        record_numbers: List::Items(&nums),
+        record_numbers: List::from_items(&nums),
     };
     assert_eq!(built.encode_to_vec().unwrap(), b);
 }
@@ -824,85 +813,105 @@ fn handshake_message_dispatch() {
     let cr12 = cat(&[&v8(&[64]), &v16(&[4, 3]), &v16(&[])]);
     let cv = [4u8, 3, 0, 0];
     let cke = v8(&[1]);
-    let cases: Vec<(T, Version, &[u8], &str)> = vec![
-        (T::HELLO_REQUEST, Version::Dtls12, &[], "HelloRequest"),
-        (T::CLIENT_HELLO, Version::Dtls12, &ch, "ClientHello"),
-        (T::CLIENT_HELLO, Version::Dtls13, &ch, "ClientHello"),
-        (T::SERVER_HELLO, Version::Dtls12, &sh, "ServerHello"),
-        (T::SERVER_HELLO, Version::Dtls13, &sh, "ServerHello"),
+    let cases: Vec<(T, DtlsVersion, &[u8], &str)> = vec![
+        (T::HELLO_REQUEST, DtlsVersion::Dtls12, &[], "HelloRequest"),
+        (T::CLIENT_HELLO, DtlsVersion::Dtls12, &ch, "ClientHello"),
+        (T::CLIENT_HELLO, DtlsVersion::Dtls13, &ch, "ClientHello"),
+        (T::SERVER_HELLO, DtlsVersion::Dtls12, &sh, "ServerHello"),
+        (T::SERVER_HELLO, DtlsVersion::Dtls13, &sh, "ServerHello"),
         (
             T::HELLO_VERIFY_REQUEST,
-            Version::Dtls12,
+            DtlsVersion::Dtls12,
             &hvr,
             "HelloVerifyRequest",
         ),
-        (T::HELLO_VERIFY_REQUEST, Version::Dtls13, &hvr, "Unknown"),
+        (
+            T::HELLO_VERIFY_REQUEST,
+            DtlsVersion::Dtls13,
+            &hvr,
+            "Unknown",
+        ),
         (
             T::NEW_SESSION_TICKET,
-            Version::Dtls13,
+            DtlsVersion::Dtls13,
             &nst,
             "NewSessionTicket",
         ),
-        (T::NEW_SESSION_TICKET, Version::Dtls12, &nst, "Unknown"),
-        (T::END_OF_EARLY_DATA, Version::Dtls13, &[], "Unknown"),
+        (T::NEW_SESSION_TICKET, DtlsVersion::Dtls12, &nst, "Unknown"),
+        (T::END_OF_EARLY_DATA, DtlsVersion::Dtls13, &[], "Unknown"),
         (
             T::ENCRYPTED_EXTENSIONS,
-            Version::Dtls13,
+            DtlsVersion::Dtls13,
             &[0, 0],
             "EncryptedExtensions",
         ),
-        (T::REQUEST_CONNECTION_ID, Version::Dtls13, &[1], "Unknown"),
-        (T::NEW_CONNECTION_ID, Version::Dtls13, &[0, 0, 0], "Unknown"),
-        (T::CERTIFICATE, Version::Dtls13, &cert13, "Certificate"),
-        (T::CERTIFICATE, Version::Dtls12, &cert12, "Certificate12"),
+        (
+            T::REQUEST_CONNECTION_ID,
+            DtlsVersion::Dtls13,
+            &[1],
+            "Unknown",
+        ),
+        (
+            T::NEW_CONNECTION_ID,
+            DtlsVersion::Dtls13,
+            &[0, 0, 0],
+            "Unknown",
+        ),
+        (T::CERTIFICATE, DtlsVersion::Dtls13, &cert13, "Certificate"),
+        (
+            T::CERTIFICATE,
+            DtlsVersion::Dtls12,
+            &cert12,
+            "Certificate12",
+        ),
         (
             T::SERVER_KEY_EXCHANGE,
-            Version::Dtls12,
+            DtlsVersion::Dtls12,
             &ske,
             "ServerKeyExchange",
         ),
         (
             T::CERTIFICATE_REQUEST,
-            Version::Dtls13,
+            DtlsVersion::Dtls13,
             &cr13,
             "CertificateRequest",
         ),
         (
             T::CERTIFICATE_REQUEST,
-            Version::Dtls12,
+            DtlsVersion::Dtls12,
             &cr12,
             "CertificateRequest12",
         ),
         (
             T::SERVER_HELLO_DONE,
-            Version::Dtls12,
+            DtlsVersion::Dtls12,
             &[],
             "ServerHelloDone",
         ),
         (
             T::CERTIFICATE_VERIFY,
-            Version::Dtls13,
+            DtlsVersion::Dtls13,
             &cv,
             "CertificateVerify",
         ),
         (
             T::CERTIFICATE_VERIFY,
-            Version::Dtls12,
+            DtlsVersion::Dtls12,
             &cv,
             "CertificateVerify",
         ),
         (
             T::CLIENT_KEY_EXCHANGE,
-            Version::Dtls12,
+            DtlsVersion::Dtls12,
             &cke,
             "ClientKeyExchange",
         ),
-        (T::FINISHED, Version::Dtls13, &[1; 32], "Finished"),
-        (T::FINISHED, Version::Dtls12, &[1; 12], "Finished"),
-        (T::KEY_UPDATE, Version::Dtls13, &[1], "KeyUpdate"),
-        (T::KEY_UPDATE, Version::Dtls12, &[1], "Unknown"),
-        (T::MESSAGE_HASH, Version::Dtls13, &[0; 32], "Unknown"),
-        (HandshakeType(200), Version::Dtls13, &[1, 2], "Unknown"),
+        (T::FINISHED, DtlsVersion::Dtls13, &[1; 32], "Finished"),
+        (T::FINISHED, DtlsVersion::Dtls12, &[1; 12], "Finished"),
+        (T::KEY_UPDATE, DtlsVersion::Dtls13, &[1], "KeyUpdate"),
+        (T::KEY_UPDATE, DtlsVersion::Dtls12, &[1], "Unknown"),
+        (T::MESSAGE_HASH, DtlsVersion::Dtls13, &[0; 32], "Unknown"),
+        (HandshakeType(200), DtlsVersion::Dtls13, &[1, 2], "Unknown"),
     ];
     for (t, v, body, name) in cases {
         let m = HandshakeMessage::decode(v, t, body, Limits::default())
@@ -914,7 +923,7 @@ fn handshake_message_dispatch() {
     // Empty messages with a body, and trailing bytes after any body.
     fails(
         HandshakeMessage::decode(
-            Version::Dtls12,
+            DtlsVersion::Dtls12,
             T::SERVER_HELLO_DONE,
             &[0],
             Limits::default(),
@@ -922,16 +931,26 @@ fn handshake_message_dispatch() {
         DecodeErrorKind::TrailingBytes,
     );
     fails(
-        HandshakeMessage::decode(Version::Dtls12, T::HELLO_REQUEST, &[0], Limits::default()),
-        DecodeErrorKind::TrailingBytes,
-    );
-    fails(
-        HandshakeMessage::decode(Version::Dtls13, T::KEY_UPDATE, &[0, 0], Limits::default()),
+        HandshakeMessage::decode(
+            DtlsVersion::Dtls12,
+            T::HELLO_REQUEST,
+            &[0],
+            Limits::default(),
+        ),
         DecodeErrorKind::TrailingBytes,
     );
     fails(
         HandshakeMessage::decode(
-            Version::Dtls13,
+            DtlsVersion::Dtls13,
+            T::KEY_UPDATE,
+            &[0, 0],
+            Limits::default(),
+        ),
+        DecodeErrorKind::TrailingBytes,
+    );
+    fails(
+        HandshakeMessage::decode(
+            DtlsVersion::Dtls13,
             T::CERTIFICATE_VERIFY,
             &[4, 3, 0, 0, 9],
             Limits::default(),

@@ -14,6 +14,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+# arena for the rebuilt item slices in codec_rebuild
+bumpalo = "3"
 dtls13-codec = { path = "../crates/dtls13-codec" }
 
 [workspace]
@@ -43,6 +45,13 @@ bench = false
 [[bin]]
 name = "codec_roundtrip"
 path = "fuzz_targets/codec_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_rebuild"
+path = "fuzz_targets/codec_rebuild.rs"
 test = false
 doc = false
 bench = false

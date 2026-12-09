@@ -13,8 +13,14 @@ fn leak<T>(v: Vec<T>) -> &'static [T] {
     Box::leak(v.into_boxed_slice())
 }
 
+/// Bytes of a length in `lo..=hi`, with the two ends chosen often: the
+/// boundaries of each vector are covered on every run (design §9.1).
 fn bytes(lo: usize, hi: usize) -> impl Strategy<Value = &'static [u8]> {
-    vec(any::<u8>(), lo..=hi).prop_map(leak)
+    let len = prop_oneof![1 => Just(lo), 1 => Just(hi), 4 => lo..=hi];
+    (len, any::<u8>())
+        .prop_map(|(n, b)| leak(vec![b; n]))
+        .boxed()
+        .prop_union(vec(any::<u8>(), lo..=hi).prop_map(leak).boxed())
 }
 
 fn list<T: Copy + core::fmt::Debug + Decode<'static> + 'static>(
@@ -22,7 +28,7 @@ fn list<T: Copy + core::fmt::Debug + Decode<'static> + 'static>(
     lo: usize,
     hi: usize,
 ) -> impl Strategy<Value = List<'static, T>> {
-    vec(s, lo..=hi).prop_map(|v| List::Items(leak(v)))
+    vec(s, lo..=hi).prop_map(|v| List::from_items(leak(v)))
 }
 
 /// Round trip: encode, decode the bytes exactly, compare, re-encode.
@@ -64,7 +70,7 @@ fn key_share_entry() -> impl Strategy<Value = KeyShareEntry<'static>> {
 }
 
 fn protocol_name() -> impl Strategy<Value = ProtocolName<'static>> {
-    bytes(1, 12).prop_map(ProtocolName)
+    bytes(1, 255).prop_map(ProtocolName)
 }
 
 fn dn() -> impl Strategy<Value = DistinguishedName<'static>> {
@@ -83,7 +89,7 @@ fn unknown_type() -> impl Strategy<Value = ExtensionType> {
 }
 
 fn unknown_ext() -> impl Strategy<Value = Extension<'static>> {
-    (unknown_type(), bytes(0, 30))
+    (unknown_type(), bytes(0, 2000))
         .prop_map(|(ext_type, data)| Extension::Unknown { ext_type, data })
 }
 
@@ -98,7 +104,7 @@ fn server_names() -> impl Strategy<Value = Extension<'static>> {
                 .zip(names)
                 .map(|(name_type, name)| ServerName { name_type, name })
                 .collect();
-            Extension::ServerName(List::Items(leak(v)))
+            Extension::ServerName(List::from_items(leak(v)))
         })
 }
 
@@ -114,7 +120,7 @@ fn key_shares() -> impl Strategy<Value = Extension<'static>> {
                 }
             })
             .collect();
-        Extension::KeyShareClient(List::Items(leak(v)))
+        Extension::KeyShareClient(List::from_items(leak(v)))
     })
 }
 
@@ -128,9 +134,9 @@ fn ext_for(ctx: ExtensionContext) -> BoxedStrategy<Extension<'static>> {
     let alpn = list(protocol_name(), 1, 4).prop_map(Extension::Alpn);
     let groups = list(group(), 1, 8).prop_map(Extension::SupportedGroups);
     let ems = Just(Extension::ExtendedMasterSecret);
-    let reneg = bytes(0, 24).prop_map(Extension::RenegotiationInfo);
-    let pf = bytes(1, 3).prop_map(Extension::EcPointFormats);
-    let cookie = bytes(1, 40).prop_map(Extension::Cookie);
+    let reneg = bytes(0, 255).prop_map(Extension::RenegotiationInfo);
+    let pf = bytes(1, 255).prop_map(Extension::EcPointFormats);
+    let cookie = bytes(1, 2000).prop_map(Extension::Cookie);
     let cas = list(dn(), 1, 3).prop_map(Extension::CertificateAuthorities);
     let selected = any::<u16>().prop_map(|v| Extension::SelectedVersion(ProtocolVersion(v)));
     match ctx {
@@ -235,7 +241,7 @@ fn client_hello() -> impl Strategy<Value = ClientHello<'static>> {
         any::<u16>(),
         any::<[u8; 32]>(),
         bytes(0, 32),
-        bytes(0, 40),
+        bytes(0, 255),
         list(any::<u16>().prop_map(CipherSuite), 1, 20),
         bytes(1, 3),
         opt_exts(ExtensionContext::ClientHello),
@@ -308,7 +314,7 @@ fn new_session_ticket() -> impl Strategy<Value = NewSessionTicket<'static>> {
     (
         any::<u32>(),
         any::<u32>(),
-        bytes(0, 8),
+        bytes(0, 255),
         bytes(1, 60),
         exts(ExtensionContext::NewSessionTicket),
     )
@@ -340,13 +346,13 @@ fn record_number() -> impl Strategy<Value = RecordNumber> {
 }
 
 /// Any handshake message with the version it belongs to.
-fn handshake_message() -> impl Strategy<Value = (Version, HandshakeMessage<'static>)> {
+fn handshake_message() -> impl Strategy<Value = (DtlsVersion, HandshakeMessage<'static>)> {
+    use DtlsVersion::{Dtls12, Dtls13};
     use HandshakeMessage as M;
-    use Version::{Dtls12, Dtls13};
     prop_oneof![
         client_hello().prop_map(|m| (Dtls13, M::ClientHello(m))),
         server_hello().prop_map(|m| (Dtls12, M::ServerHello(m))),
-        (any::<u16>(), bytes(0, 40)).prop_map(|(v, cookie)| (
+        (any::<u16>(), bytes(0, 255)).prop_map(|(v, cookie)| (
             Dtls12,
             M::HelloVerifyRequest(HelloVerifyRequest {
                 server_version: ProtocolVersion(v),
@@ -365,7 +371,7 @@ fn handshake_message() -> impl Strategy<Value = (Version, HandshakeMessage<'stat
                 certificate_list: l
             })
         )),
-        (group(), bytes(1, 97), certificate_verify()).prop_map(
+        (group(), bytes(1, 255), certificate_verify()).prop_map(
             |(named_curve, public, signed_params)| (
                 Dtls12,
                 M::ServerKeyExchange(ServerKeyExchange {
@@ -378,7 +384,7 @@ fn handshake_message() -> impl Strategy<Value = (Version, HandshakeMessage<'stat
             )
         ),
         certificate_request().prop_map(|m| (Dtls13, M::CertificateRequest(m))),
-        (bytes(1, 4), sig_list(), list(dn(), 0, 3)).prop_map(|(t, s, c)| (
+        (bytes(1, 255), sig_list(), list(dn(), 0, 3)).prop_map(|(t, s, c)| (
             Dtls12,
             M::CertificateRequest12(CertificateRequest12 {
                 certificate_types: t,
@@ -389,7 +395,7 @@ fn handshake_message() -> impl Strategy<Value = (Version, HandshakeMessage<'stat
         Just((Dtls12, M::ServerHelloDone)),
         Just((Dtls12, M::HelloRequest)),
         certificate_verify().prop_map(|m| (Dtls13, M::CertificateVerify(m))),
-        bytes(1, 97).prop_map(|p| (
+        bytes(1, 255).prop_map(|p| (
             Dtls12,
             M::ClientKeyExchange(ClientKeyExchange { public: p })
         )),
@@ -489,7 +495,7 @@ fn decode_everything(data: &[u8]) {
         let _ = f;
     }
     if let Some((&t, body)) = data.split_first() {
-        for v in [Version::Dtls12, Version::Dtls13] {
+        for v in [DtlsVersion::Dtls12, DtlsVersion::Dtls13] {
             if let Ok(m) = HandshakeMessage::decode(v, HandshakeType(t), body, Limits::default()) {
                 // Whatever decodes must re-encode to the same bytes.
                 assert_eq!(m.encode_to_vec().unwrap(), body);
@@ -603,7 +609,7 @@ proptest! {
     fn alert_and_ack_roundtrip(level in any::<u8>(), desc in any::<u8>(), nums in vec(record_number(), 0..20)) {
         let a = Alert { level: AlertLevel(level), description: AlertDescription(desc) };
         check(&a, Alert::decode_exact)?;
-        let ack = Ack { record_numbers: List::Items(leak(nums)) };
+        let ack = Ack { record_numbers: List::from_items(leak(nums)) };
         check(&ack, Ack::decode_exact)?;
     }
 
@@ -637,7 +643,7 @@ proptest! {
         let no_ext = match m.extensions {
             Some(e) => {
                 let mut w = Writer::counting();
-                e.encode(&mut w, 0, 0xffff).unwrap();
+                e.encode(&mut w, ExtensionContext::ClientHello, 0, 0xffff).unwrap();
                 b.len() - w.written()
             }
             None => b.len(),
@@ -662,9 +668,9 @@ proptest! {
         let enc = |items: &[Extension<'static>]| {
             let e = Extensions::new(leak(items.to_vec()));
             let mut w = Writer::counting();
-            e.encode(&mut w, 0, 0xffff).unwrap();
+            e.encode(&mut w, ExtensionContext::ClientHello, 0, 0xffff).unwrap();
             let mut out = vec![0; w.written()];
-            e.encode(&mut Writer::new(&mut out), 0, 0xffff).unwrap();
+            e.encode(&mut Writer::new(&mut out), ExtensionContext::ClientHello, 0, 0xffff).unwrap();
             leak(out)
         };
         let a = Extensions::decode(&mut Reader::new(enc(&v)), ExtensionContext::ClientHello, 0, 0xffff).unwrap();
@@ -688,5 +694,32 @@ proptest! {
         b.extend(raw);
         let e = Extensions::decode(&mut Reader::new(&b), ExtensionContext::ClientHello, 0, 0xffff).unwrap_err();
         prop_assert_eq!(e.kind, DecodeErrorKind::DuplicateExtension(dup.ext_type().0));
+    }
+
+    #[test]
+    fn caps_at_the_boundary(n in prop_oneof![Just(0usize), Just(1), Just(15), Just(16), Just(17)],
+                            m in prop_oneof![Just(1usize), Just(2), Just(63), Just(64), Just(65)]) {
+        // n key shares and m extensions (the key_share one included).
+        let ks: Vec<_> = (0..n).map(|g| KeyShareEntry { group: NamedGroup(g as u16 + 1), key_exchange: &[1] }).collect();
+        let ks = leak(ks);
+        let mut e: Vec<_> = (1..m).map(|t| Extension::Unknown { ext_type: ExtensionType(0x1000 + t as u16), data: &[] }).collect();
+        e.push(Extension::KeyShareClient(List::from_items(ks)));
+        let c = ClientHello {
+            legacy_version: ProtocolVersion::DTLS1_2,
+            random: [0; 32],
+            legacy_session_id: &[],
+            cookie: &[],
+            cipher_suites: List::from_items(&[CipherSuite::TLS_AES_128_GCM_SHA256]),
+            compression_methods: &[0],
+            extensions: Some(Extensions::new(leak(e))),
+        };
+        let b = c.encode_to_vec().unwrap();
+        let r = ClientHello::decode_exact(&b);
+        match (n > 16, m > 64) {
+            (_, true) => prop_assert_eq!(r.unwrap_err().kind, DecodeErrorKind::LimitExceeded { limit: "max_extensions", max: 64 }),
+            (true, false) => prop_assert_eq!(r.unwrap_err().kind, DecodeErrorKind::LimitExceeded { limit: "max_key_shares", max: 16 }),
+            (false, false) => prop_assert_eq!(r.unwrap(), c),
+        }
+        prop_assert_eq!(ClientHello::decode_exact_with(&b, Limits::NONE).unwrap(), c);
     }
 }

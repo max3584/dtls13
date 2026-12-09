@@ -128,7 +128,7 @@ impl Encode for ClientHello<'_> {
             self.compression_methods,
         )?;
         match &self.extensions {
-            Some(e) => e.encode(w, 0, 0xffff),
+            Some(e) => e.encode(w, ExtensionContext::ClientHello, 0, 0xffff),
             None => Ok(()),
         }
     }
@@ -158,6 +158,16 @@ impl<'a> ServerHello<'a> {
     /// True if this is a HelloRetryRequest.
     pub fn is_hello_retry_request(&self) -> bool {
         self.random == HELLO_RETRY_REQUEST_RANDOM
+    }
+
+    /// The context its extensions are read and written in: HelloRetryRequest
+    /// or ServerHello, by the random.
+    pub fn extension_context(&self) -> ExtensionContext {
+        if self.is_hello_retry_request() {
+            ExtensionContext::HelloRetryRequest
+        } else {
+            ExtensionContext::ServerHello
+        }
     }
 
     /// The extension block, empty if absent.
@@ -212,7 +222,7 @@ impl Encode for ServerHello<'_> {
         self.cipher_suite.encode(w)?;
         w.u8(self.legacy_compression_method)?;
         match &self.extensions {
-            Some(e) => e.encode(w, 0, 0xffff),
+            Some(e) => e.encode(w, self.extension_context(), 0, 0xffff),
             None => Ok(()),
         }
     }

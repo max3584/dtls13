@@ -9,11 +9,12 @@
 //! §4.2.3).
 
 use crate::codepoints::{ContentType, ProtocolVersion};
-use crate::error::{DecodeError, DecodeErrorKind, EncodeError};
+use crate::error::{DecodeError, DecodeErrorKind, EncodeError, RecordError};
 use crate::wire::{Encode, LenPrefix, Reader, Writer};
 
 /// How a record must be read, from its first byte (RFC 9147 §4.1, Figure 5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RecordFormat {
     /// The DTLSPlaintext header layout: content type, version, epoch,
     /// 48-bit sequence number, length. Content types 20 to 24 and 26. In
@@ -253,43 +254,67 @@ impl<'a> UnifiedRecord<'a> {
     }
 }
 
-impl Encode for UnifiedRecord<'_> {
-    fn encode(&self, w: &mut Writer<'_>) -> Result<(), EncodeError> {
-        let h = &self.header;
-        if h.epoch_low > UnifiedHeader::EPOCH_MASK {
+impl UnifiedHeader<'_> {
+    /// Writes the header of a record whose body has `body_len` bytes (the
+    /// length field, if present, is `body_len`).
+    ///
+    /// This is also how the record layer builds the AEAD additional data
+    /// (RFC 9147 §4): the header as sent, but with the decrypted sequence
+    /// number. Set [`sequence`](Self::sequence) to the decrypted value and
+    /// call this, or [`aad`](Self::aad).
+    pub fn encode(&self, body_len: usize, w: &mut Writer<'_>) -> Result<(), EncodeError> {
+        if self.epoch_low > Self::EPOCH_MASK {
             return Err(EncodeError::IllegalValue("unified_hdr.epoch"));
         }
-        if !h.sequence_16bit && h.sequence > 0xff {
+        if !self.sequence_16bit && self.sequence > 0xff {
             return Err(EncodeError::IllegalValue("unified_hdr.sequence_number"));
         }
-        if h.cid.is_some_and(<[u8]>::is_empty) {
+        if self.cid.is_some_and(<[u8]>::is_empty) {
             return Err(EncodeError::IllegalValue("unified_hdr.connection_id"));
         }
-        w.u8(h.first_byte())?;
-        if let Some(cid) = h.cid {
+        w.u8(self.first_byte())?;
+        if let Some(cid) = self.cid {
             w.put(cid)?;
         }
-        if h.sequence_16bit {
-            w.u16(h.sequence)?;
-        } else {
-            w.u8(h.sequence.to_be_bytes()[1])?;
+        let [seq_hi, seq_lo] = self.sequence.to_be_bytes();
+        if self.sequence_16bit {
+            w.u8(seq_hi)?;
         }
-        if h.length_present {
-            w.opaque(
-                "DTLSCiphertext.encrypted_record",
-                LenPrefix::U16,
-                0,
-                0xffff,
-                self.body,
-            )
-        } else {
-            w.put(self.body)
+        w.u8(seq_lo)?;
+        if self.length_present {
+            let len = u16::try_from(body_len).map_err(|_| EncodeError::LengthOutOfRange {
+                field: "DTLSCiphertext.length",
+                len: body_len,
+                lo: 0,
+                hi: 0xffff,
+            })?;
+            w.u16(len)?;
         }
+        Ok(())
+    }
+
+    /// The header bytes for a body of `body_len` bytes, written into `out`:
+    /// the AEAD additional data once [`sequence`](Self::sequence) holds the
+    /// decrypted sequence number (RFC 9147 §4).
+    pub fn aad<'b>(&self, body_len: usize, out: &'b mut [u8]) -> Result<&'b [u8], EncodeError> {
+        let mut w = Writer::new(out);
+        self.encode(body_len, &mut w)?;
+        let n = w.written();
+        out.get(..n)
+            .ok_or(EncodeError::BufferTooSmall { needed: n })
+    }
+}
+
+impl Encode for UnifiedRecord<'_> {
+    fn encode(&self, w: &mut Writer<'_>) -> Result<(), EncodeError> {
+        self.header.encode(self.body.len(), w)?;
+        w.put(self.body)
     }
 }
 
 /// One record of a datagram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RawRecord<'a> {
     /// The DTLSPlaintext layout.
     Plaintext(PlaintextRecord<'a>),
@@ -302,14 +327,21 @@ pub enum RawRecord<'a> {
 impl<'a> RawRecord<'a> {
     /// Decodes one record. `cid_len` is the negotiated connection ID length
     /// for incoming records, 0 if none.
-    pub fn decode(r: &mut Reader<'a>, cid_len: usize) -> Result<Self, DecodeError> {
+    ///
+    /// Only the framing is checked. Left to the record layer: a plaintext
+    /// length above 2^14 (record_overflow), and a record without a
+    /// connection ID (C bit clear, or a content type other than 25) when one
+    /// was negotiated; the record layer knows which epochs require it.
+    pub fn decode(r: &mut Reader<'a>, cid_len: usize) -> Result<Self, RecordError> {
         let first = r.clone().u8()?;
-        match RecordFormat::of(first) {
-            RecordFormat::Plaintext => PlaintextRecord::decode(r).map(Self::Plaintext),
-            RecordFormat::Tls12Cid => Tls12CidRecord::decode(r, cid_len).map(Self::Tls12Cid),
-            RecordFormat::Unified => UnifiedRecord::decode(r, cid_len).map(Self::Unified),
-            RecordFormat::Invalid => Err(r.error(DecodeErrorKind::UnknownRecordType(first))),
-        }
+        Ok(match RecordFormat::of(first) {
+            RecordFormat::Plaintext => Self::Plaintext(PlaintextRecord::decode(r)?),
+            RecordFormat::Tls12Cid => Self::Tls12Cid(Tls12CidRecord::decode(r, cid_len)?),
+            RecordFormat::Unified => Self::Unified(UnifiedRecord::decode(r, cid_len)?),
+            RecordFormat::Invalid => {
+                return Err(r.error(DecodeErrorKind::UnknownRecordType(first)).into());
+            }
+        })
     }
 
     /// The record's size on the wire.
@@ -337,7 +369,8 @@ impl Encode for RawRecord<'_> {
 /// The records of one datagram, in order (RFC 9147 §4.1, RFC 6347 §4.1.1).
 ///
 /// After the first error the iterator ends: the rest of the datagram cannot
-/// be framed.
+/// be framed. Errors are [`RecordError`]s, which never map to an alert:
+/// the records are dropped silently (RFC 9147 §4.5.2).
 #[derive(Clone, Debug)]
 pub struct Records<'a> {
     r: Reader<'a>,
@@ -368,7 +401,7 @@ impl<'a> Records<'a> {
 }
 
 impl<'a> Iterator for Records<'a> {
-    type Item = Result<RawRecord<'a>, DecodeError>;
+    type Item = Result<RawRecord<'a>, RecordError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.done || self.r.is_empty() {
@@ -416,19 +449,36 @@ impl<'a> InnerPlaintext<'a> {
     }
 }
 
+impl InnerPlaintext<'_> {
+    /// The largest DTLSInnerPlaintext, content type and padding included:
+    /// 2^14 + 1 bytes (RFC 8446 §5.4).
+    pub const MAX_LEN: usize = (1 << 14) + 1;
+}
+
 impl Encode for InnerPlaintext<'_> {
+    /// Fails if content, type and padding together exceed
+    /// [`InnerPlaintext::MAX_LEN`]. Decoding does not check that bound: a
+    /// longer received record is the record layer's record_overflow.
     fn encode(&self, w: &mut Writer<'_>) -> Result<(), EncodeError> {
         if self.content_type.0 == 0 {
             return Err(EncodeError::IllegalValue("DTLSInnerPlaintext.type"));
         }
+        let len = self
+            .content
+            .len()
+            .saturating_add(1)
+            .saturating_add(self.padding);
+        if len > Self::MAX_LEN {
+            return Err(EncodeError::LengthOutOfRange {
+                field: "DTLSInnerPlaintext",
+                len,
+                lo: 1,
+                hi: Self::MAX_LEN,
+            });
+        }
         w.put(self.content)?;
         w.u8(self.content_type.0)?;
-        let mut left = self.padding;
-        while left > 0 {
-            let n = left.min(64);
-            w.put([0u8; 64].get(..n).unwrap_or_default())?;
-            left = left.saturating_sub(n);
-        }
+        w.zeros(self.padding)?;
         Ok(())
     }
 }

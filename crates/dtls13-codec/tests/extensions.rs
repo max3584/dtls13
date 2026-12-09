@@ -553,7 +553,7 @@ fn duplicate_extensions_are_refused() {
     ];
     let mut w = Writer::counting();
     assert_eq!(
-        Extensions::new(&items).encode(&mut w, 0, 0xffff),
+        Extensions::new(&items).encode(&mut w, ExtensionContext::ClientHello, 0, 0xffff),
         Err(EncodeError::DuplicateExtension(23))
     );
 }
@@ -629,9 +629,9 @@ fn built_and_decoded_blocks_compare_equal() {
         key_exchange: &ks_data,
     }];
     let items = [
-        Extension::Alpn(List::Items(&names)),
-        Extension::SupportedGroups(List::Items(&groups)),
-        Extension::KeyShareClient(List::Items(&shares)),
+        Extension::Alpn(List::from_items(&names)),
+        Extension::SupportedGroups(List::from_items(&groups)),
+        Extension::KeyShareClient(List::from_items(&shares)),
         Extension::Unknown {
             ext_type: ExtensionType(0x5a5a),
             data: &[],
@@ -639,9 +639,18 @@ fn built_and_decoded_blocks_compare_equal() {
     ];
     let built = Extensions::new(&items);
     let mut w = Writer::counting();
-    built.encode(&mut w, 0, 0xffff).unwrap();
+    built
+        .encode(&mut w, ExtensionContext::ClientHello, 0, 0xffff)
+        .unwrap();
     let mut out = vec![0; w.written()];
-    built.encode(&mut Writer::new(&mut out), 0, 0xffff).unwrap();
+    built
+        .encode(
+            &mut Writer::new(&mut out),
+            ExtensionContext::ClientHello,
+            0,
+            0xffff,
+        )
+        .unwrap();
     let decoded = block(C::ClientHello, &out).unwrap();
     assert_eq!(decoded, built);
     assert!(decoded.contains(ExtensionType::KEY_SHARE));

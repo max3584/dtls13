@@ -74,14 +74,17 @@ impl<'a> Decode<'a> for HandshakeFragment<'a> {
         let fragment_offset = r.u24()?;
         let at = r.offset();
         let fragment_length = r.u24()?;
+        // fragment_offset + fragment_length must not pass the end of the
+        // message. Reported as the fragment end (`len`) against the message
+        // length (`hi`).
         let end = u64::from(fragment_offset).saturating_add(u64::from(fragment_length));
         if end > u64::from(length) {
-            let hi = (length as usize).saturating_sub(fragment_offset as usize);
-            let len = fragment_length as usize;
-            return Err(DecodeError::new(
-                DecodeErrorKind::LengthOutOfRange { len, lo: 0, hi },
-                at,
-            ));
+            let k = DecodeErrorKind::LengthOutOfRange {
+                len: end as usize,
+                lo: 0,
+                hi: length as usize,
+            };
+            return Err(DecodeError::new(k, at));
         }
         Ok(Self {
             msg_type,
@@ -155,7 +158,8 @@ pub fn handshake_fragments(record_body: &[u8]) -> HandshakeFragments<'_> {
 /// CertificateRequest differ between the versions, and some message types
 /// exist in only one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Version {
+#[non_exhaustive]
+pub enum DtlsVersion {
     /// DTLS 1.2 (RFC 6347).
     Dtls12,
     /// DTLS 1.3 (RFC 9147).
@@ -212,13 +216,13 @@ impl<'a> HandshakeMessage<'a> {
     /// Decodes a complete (reassembled) message body of type `msg_type`. The
     /// body must be consumed exactly.
     pub fn decode(
-        version: Version,
+        version: DtlsVersion,
         msg_type: HandshakeType,
         body: &'a [u8],
         limits: Limits,
     ) -> Result<Self, DecodeError> {
+        use DtlsVersion::{Dtls12, Dtls13};
         use HandshakeType as T;
-        use Version::{Dtls12, Dtls13};
         let mut r = Reader::with_limits(body, limits);
         let r = &mut r;
         let msg = match (msg_type, version) {

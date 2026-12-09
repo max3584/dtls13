@@ -6,7 +6,7 @@ mod common;
 use common::fails;
 use dtls13_codec::*;
 
-fn one(d: &[u8]) -> Result<RawRecord<'_>, DecodeError> {
+fn one(d: &[u8]) -> Result<RawRecord<'_>, RecordError> {
     let mut it = records(d);
     let r = it.next().expect("one record");
     if r.is_ok() {

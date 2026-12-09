@@ -3,12 +3,15 @@
 use crate::error::{DecodeError, DecodeErrorKind, EncodeError};
 
 /// Caps on peer-controlled counts and lengths, on top of the bounds the
-/// specifications give.
+/// specifications give. They apply to decoding only.
 ///
-/// The codec never allocates, so these caps bound CPU work (duplicate checks
-/// are quadratic in the number of entries) and let a user refuse oversized
-/// input before anything else looks at it. Per-message-type size limits
-/// belong to the reassembly layer (`dtls13-fragment`).
+/// The caps are policy, not protection: decoding is linear in the input
+/// whatever they are set to (duplicate checks use a bitset), and the codec
+/// never allocates. They let a receiver refuse input that no sensible peer
+/// sends before anything else looks at it. Encoding checks the bounds and
+/// rules of the specifications but not these caps, because a sender cannot
+/// know the peer's policy. Per-message-type size limits belong to the
+/// reassembly layer (`dtls13-fragment`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
@@ -30,13 +33,34 @@ impl Limits {
         max_handshake_len: 65536,
     };
 
-    /// No caps beyond the specifications. Used internally to walk lists that
-    /// were already validated under the caller's caps.
-    pub(crate) const NONE: Self = Self {
+    /// No caps beyond the specifications.
+    pub const NONE: Self = Self {
         max_extensions: usize::MAX,
         max_key_shares: usize::MAX,
         max_handshake_len: usize::MAX,
     };
+}
+
+/// A set of `u16` values (8 KiB), so duplicate checks stay linear.
+pub(crate) struct Seen16([u64; 1024]);
+
+impl Seen16 {
+    pub(crate) fn new() -> Self {
+        Self([0; 1024])
+    }
+
+    /// Adds `v`; returns false if it was already there.
+    pub(crate) fn insert(&mut self, v: u16) -> bool {
+        let bit = 1u64 << (v & 63);
+        match self.0.get_mut(usize::from(v >> 6)) {
+            Some(word) if *word & bit != 0 => false,
+            Some(word) => {
+                *word |= bit;
+                true
+            }
+            None => true,
+        }
+    }
 }
 
 impl Default for Limits {
@@ -84,6 +108,9 @@ pub struct Reader<'a> {
     pos: usize,
     base: usize,
     limits: Limits,
+    // Set when walking bytes this crate already validated: duplicate checks
+    // and caps are skipped.
+    trusted: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -99,7 +126,21 @@ impl<'a> Reader<'a> {
             pos: 0,
             base: 0,
             limits,
+            trusted: false,
         }
+    }
+
+    /// A reader over bytes that were validated when they were decoded.
+    pub(crate) fn trusted(buf: &'a [u8]) -> Self {
+        Self {
+            trusted: true,
+            ..Self::with_limits(buf, Limits::NONE)
+        }
+    }
+
+    /// True when walking already validated bytes.
+    pub(crate) fn is_trusted(&self) -> bool {
+        self.trusted
     }
 
     /// The limits this reader (and its sub-readers) enforce.
@@ -242,6 +283,7 @@ impl<'a> Reader<'a> {
             pos: 0,
             base,
             limits: self.limits,
+            trusted: self.trusted,
         })
     }
 
@@ -293,6 +335,21 @@ impl<'a> Writer<'a> {
             out.get_mut(self.pos..end)
                 .ok_or(EncodeError::BufferTooSmall { needed: end })?
                 .copy_from_slice(bytes);
+        }
+        self.pos = end;
+        Ok(())
+    }
+
+    /// Writes `n` zero bytes; a counting writer only counts them.
+    pub fn zeros(&mut self, n: usize) -> Result<(), EncodeError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(EncodeError::BufferTooSmall { needed: usize::MAX })?;
+        if let Some(out) = self.out.as_deref_mut() {
+            out.get_mut(self.pos..end)
+                .ok_or(EncodeError::BufferTooSmall { needed: end })?
+                .fill(0);
         }
         self.pos = end;
         Ok(())
@@ -361,7 +418,7 @@ impl<'a> Writer<'a> {
         F: FnOnce(&mut Writer<'a>) -> Result<(), EncodeError>,
     {
         let start = self.pos;
-        self.put([0u8; 3].get(..prefix.size()).unwrap_or_default())?;
+        self.zeros(prefix.size())?;
         let body = self.pos;
         f(self)?;
         let len = self.pos.saturating_sub(body);
