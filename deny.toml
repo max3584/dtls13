@@ -38,7 +38,8 @@ allow = [
     # Attribution and no-endorsement only. aws-lc-sys (jitterentropy).
     "BSD-3-Clause",
     # Functionally the same terms as MIT (keep the notice). aws-lc-rs and
-    # aws-lc-sys (BoringSSL-derived code).
+    # aws-lc-sys (BoringSSL-derived code), rustls-webpki and untrusted
+    # (dtls13-cert).
     "ISC",
     "MIT",
     "Unicode-3.0",

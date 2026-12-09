@@ -36,14 +36,20 @@ dtls13-fragment = { version = "0.0.0", path = "../dtls13-fragment" }
 # acceptor of both versions, so always on and re-exported as
 # `dtls13::cookie`.
 dtls13-cookie = { version = "0.0.0", path = "../dtls13-cookie" }
+# Certificate selection, handshake signatures and client certificate
+# verification, re-exported as `dtls13::cert`; the `webpki` feature builds
+# its rustls-webpki verifier.
+dtls13-cert = { version = "0.0.0", path = "../dtls13-cert", default-features = false }
 
 [features]
 # The planned features (docs/DESIGN.md, "The facade crate"): server, client,
 # dtls12, mlkem, aws-lc-rs, webpki. They are added together with the crates
 # they turn on, so that no feature is a no-op.
-default = ["aws-lc-rs"]
+default = ["aws-lc-rs", "webpki"]
 # The default crypto provider, `dtls13::crypto::aws_lc_rs`.
 aws-lc-rs = ["dtls13-crypto/aws-lc-rs"]
+# The default client certificate verifier, `dtls13::cert::WebPkiClientVerifier`.
+webpki = ["dtls13-cert/webpki"]
 
 [package.metadata.docs.rs]
 all-features = true

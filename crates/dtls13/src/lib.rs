@@ -6,9 +6,10 @@
 //! [`codec`], the crypto provider traits, [`crypto`] (with the aws-lc-rs
 //! provider behind the default feature `aws-lc-rs`), key derivation,
 //! [`keys`], the record layer, [`record`], handshake fragmentation,
-//! flights and retransmission, [`fragment`], and stateless cookies,
-//! [`cookie`]; the handshake and the rest
-//! follow (see
+//! flights and retransmission, [`fragment`], stateless cookies, [`cookie`],
+//! and certificates, [`cert`] (with the rustls-webpki client certificate
+//! verifier behind the default feature `webpki`); the handshake and the
+//! rest follow (see
 //! [docs/DESIGN.md](https://github.com/max3584/dtls13/blob/main/docs/DESIGN.md),
 //! "Milestones").
 //!
@@ -45,3 +46,7 @@ pub use dtls13_fragment as fragment;
 /// HelloVerifyRequest (the [`dtls13-cookie`](https://docs.rs/dtls13-cookie)
 /// crate).
 pub use dtls13_cookie as cookie;
+
+/// Certificate selection, handshake signatures and client certificate
+/// verification (the [`dtls13-cert`](https://docs.rs/dtls13-cert) crate).
+pub use dtls13_cert as cert;

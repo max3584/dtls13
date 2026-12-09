@@ -18,6 +18,10 @@ the rules in docs/DESIGN.md ("Library hygiene").
   (`Kem`, `KemDecapsulationKey`); signatures (`SignatureVerifier`,
   `SigningKey`) for ECDSA P-256/SHA-256, ECDSA P-384/SHA-384 and Ed25519;
   random numbers and constant-time comparison.
+- `SignatureVerifier::verify_dtls12` (default: `verify`): DTLS 1.2 ECDSA
+  code points name the hash only, so the curve comes from the key (RFC 8446
+  §4.2.3, RFC 5246 §7.4.1.4.1); the aws-lc-rs provider verifies P-256 and
+  P-384 keys with SHA-256 and SHA-384 either way. `ecdsa_scheme_of_key`.
 - `Tls13Suite` and `Tls12Suite`, which bundle the primitives of a cipher
   suite and check them against the code point.
 - `X25519MlKem768`, the RFC 10024 hybrid group built from any provider's

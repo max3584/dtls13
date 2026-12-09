@@ -51,6 +51,46 @@ pub trait SignatureVerifier: Send + Sync + Debug {
         message: &[u8],
         signature: &[u8],
     ) -> Result<(), CryptoError>;
+
+    /// Verifies a DTLS 1.2 signature (ServerKeyExchange, CertificateVerify).
+    ///
+    /// In DTLS 1.2 the ECDSA code points are hash/signature pairs that do not
+    /// name a curve (RFC 5246 §7.4.1.4.1; RFC 8446 §4.2.3: "the old semantics
+    /// did not constrain the signing curve. If TLS 1.2 is negotiated,
+    /// implementations MUST be prepared to accept a signature that uses any
+    /// curve that they advertised"). So `ecdsa_secp256r1_sha256` (0x0403,
+    /// {sha256, ecdsa}) and `ecdsa_secp384r1_sha384` (0x0503, {sha384,
+    /// ecdsa}) take the hash from the scheme and the curve from
+    /// `public_key`: a P-384 key under 0x0403 is ECDSA P-384 with SHA-256.
+    /// Other schemes are checked as by [`SignatureVerifier::verify`].
+    ///
+    /// The default implementation is [`SignatureVerifier::verify`], which
+    /// binds the curve; a provider that can verify the other pairs
+    /// overrides it, as the aws-lc-rs provider does.
+    ///
+    /// # Errors
+    ///
+    /// As [`SignatureVerifier::verify`].
+    fn verify_dtls12(
+        &self,
+        scheme: SignatureScheme,
+        public_key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), CryptoError> {
+        self.verify(scheme, public_key, message, signature)
+    }
+}
+
+/// The TLS 1.3 ECDSA scheme of an uncompressed public key, by its length:
+/// 65 bytes is P-256, 97 is P-384. For [`SignatureVerifier::verify_dtls12`],
+/// which takes the curve from the key.
+pub fn ecdsa_scheme_of_key(public_key: &[u8]) -> Option<SignatureScheme> {
+    match public_key.len() {
+        65 => Some(SignatureScheme::ECDSA_SECP256R1_SHA256),
+        97 => Some(SignatureScheme::ECDSA_SECP384R1_SHA384),
+        _ => None,
+    }
 }
 
 /// Checks a signature public key against this crate's policy, before the
