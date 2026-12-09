@@ -50,6 +50,8 @@ pub struct ClientConfig {
     pub timer: TimerConfig,
     /// Extensions appended to every ClientHello, raw.
     pub extra_extensions: Vec<(u16, Vec<u8>)>,
+    /// The client's certificate and key, sent when asked for.
+    pub client_cert: Option<Arc<dtls13_cert::CertifiedKey>>,
     pub misbehave: Misbehave,
 }
 
@@ -82,6 +84,18 @@ pub struct Misbehave {
     /// Do not retransmit the final flight (to test the server's ACK on
     /// its own).
     pub no_final_retransmit: bool,
+    /// Flip a bit of the CertificateVerify signature.
+    pub bad_certificate_verify: bool,
+    /// Sign the CertificateVerify with this scheme's code point instead.
+    pub certificate_verify_scheme: Option<SignatureScheme>,
+    /// The certificate_request_context of the client's Certificate.
+    pub certificate_context: Option<Vec<u8>>,
+    /// When asked for a certificate, send none at all (just Finished).
+    pub skip_certificate: bool,
+    /// Send the Certificate but no CertificateVerify.
+    pub skip_certificate_verify: bool,
+    /// Send an empty Certificate even with a certificate.
+    pub empty_certificate: bool,
 }
 
 impl ClientConfig {
@@ -109,6 +123,7 @@ impl ClientConfig {
             mtu: 1200,
             timer: TimerConfig::default(),
             extra_extensions: Vec::new(),
+            client_cert: None,
             misbehave: Misbehave::default(),
         }
     }
@@ -119,6 +134,10 @@ impl Default for ClientConfig {
         Self::new()
     }
 }
+
+/// What the client saw of a CertificateRequest: the context, the signature
+/// schemes and the CA names.
+pub type CertificateRequestSeen = (Vec<u8>, Vec<SignatureScheme>, Vec<Vec<u8>>);
 
 /// Where the client is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,6 +202,17 @@ pub struct TestClient {
     pub negotiated_group: Option<NamedGroup>,
     pub negotiated_suite: Option<CipherSuite>,
     pub server_scheme: Option<SignatureScheme>,
+    /// The CertificateRequest: its context, signature schemes and CA names.
+    pub certificate_request: Option<CertificateRequestSeen>,
+    key_update_flight: Flight,
+    key_update_timer: RetransmitTimer,
+    key_update_needs_arm: bool,
+    /// The epochs the client reads and writes now.
+    pub read_epoch: u64,
+    pub write_epoch: u64,
+    /// Answer update_requested with a KeyUpdate.
+    pub answer_key_updates: bool,
+    pub key_updates_received: u32,
     started: bool,
     scratch: Vec<u8>,
 }
@@ -245,6 +275,14 @@ impl TestClient {
             negotiated_group: None,
             negotiated_suite: None,
             server_scheme: None,
+            certificate_request: None,
+            key_update_flight: Flight::new(FlightConfig::dtls13()).unwrap(),
+            key_update_timer: RetransmitTimer::new(timer).unwrap(),
+            key_update_needs_arm: false,
+            read_epoch: 0,
+            write_epoch: 0,
+            answer_key_updates: true,
+            key_updates_received: 0,
             started: false,
             scratch: vec![0; 70_000],
             state: ClientState::WaitServerHello,
@@ -414,9 +452,15 @@ impl TestClient {
     }
 
     fn new_flight(&mut self, now: Instant, epoch: u64, t: HandshakeType, body: Vec<u8>) {
+        self.new_flight_of(now, epoch, vec![(t, body)]);
+    }
+
+    fn new_flight_of(&mut self, now: Instant, epoch: u64, messages: Vec<(HandshakeType, Vec<u8>)>) {
         self.flight.clear();
-        let seq = self.send_seq.next().unwrap();
-        self.flight.push(epoch, t, seq, body.into()).unwrap();
+        for (t, body) in messages {
+            let seq = self.send_seq.next().unwrap();
+            self.flight.push(epoch, t, seq, body.into()).unwrap();
+        }
         self.flight.begin_transmission(now);
         self.flight_needs_arm = true;
     }
@@ -528,9 +572,9 @@ impl TestClient {
                 self.retransmissions += 1;
             }
         }
-        if protected && buffered {
+        if protected && (buffered || (old && self.state == ClientState::Connected)) {
             self.acks.record(rn);
-            if out_of_order {
+            if out_of_order || self.state == ClientState::Connected {
                 self.ack_now = true;
             } else if self.acks.deadline().is_none() {
                 self.acks.schedule(now + self.timer.ack_delay());
@@ -573,6 +617,33 @@ impl TestClient {
             }
             (ClientState::WaitEncryptedExtensions, HandshakeMessage::EncryptedExtensions(ee)) => {
                 self.on_encrypted_extensions(&ee, &msg.body)
+            }
+            (ClientState::WaitCertificate, HandshakeMessage::CertificateRequest(cr))
+                if self.certificate_request.is_none() =>
+            {
+                let schemes = match cr.extensions.get(ExtensionType::SIGNATURE_ALGORITHMS) {
+                    Some(Extension::SignatureAlgorithms(l)) => l.iter().collect(),
+                    _ => {
+                        return Err((
+                            "CertificateRequest without signature_algorithms".into(),
+                            AlertDescription::MISSING_EXTENSION,
+                        ));
+                    }
+                };
+                let cas = match cr.extensions.get(ExtensionType::CERTIFICATE_AUTHORITIES) {
+                    Some(Extension::CertificateAuthorities(l)) => {
+                        l.iter().map(|d| d.0.to_vec()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                self.certificate_request =
+                    Some((cr.certificate_request_context.to_vec(), schemes, cas));
+                self.add(HandshakeType::CERTIFICATE_REQUEST, &msg.body);
+                Ok(())
+            }
+            (ClientState::Connected | ClientState::WaitAck, HandshakeMessage::KeyUpdate(ku)) => {
+                self.on_key_update(now, ku);
+                Ok(())
             }
             (ClientState::WaitCertificate, HandshakeMessage::Certificate(c)) => {
                 if !c.certificate_request_context.is_empty() {
@@ -873,6 +944,55 @@ impl TestClient {
             .unwrap();
         let (client_app, server_app) = app.into_write_read(Side::Client);
         self.exporter = Some(exporter);
+        let mut messages = Vec::new();
+        let mb = self.config.misbehave.clone();
+        if let Some((context, schemes, _)) = self.certificate_request.clone()
+            && !mb.skip_certificate
+        {
+            let chain: Vec<Vec<u8>> = match (&self.config.client_cert, mb.empty_certificate) {
+                (Some(k), false) => k.chain().iter().map(|c| c.as_ref().to_vec()).collect(),
+                _ => Vec::new(),
+            };
+            let entries: Vec<dtls13_codec::CertificateEntry<'_>> = chain
+                .iter()
+                .map(|c| dtls13_codec::CertificateEntry {
+                    cert_data: c,
+                    extensions: Extensions::EMPTY,
+                })
+                .collect();
+            let ctx = mb.certificate_context.clone().unwrap_or(context);
+            let cert = dtls13_codec::Certificate {
+                certificate_request_context: &ctx,
+                certificate_list: List::from_items(&entries),
+            }
+            .encode_to_vec()
+            .unwrap();
+            self.add(HandshakeType::CERTIFICATE, &cert);
+            messages.push((HandshakeType::CERTIFICATE, cert));
+            if let (Some(key), false, false) = (
+                &self.config.client_cert,
+                chain.is_empty(),
+                mb.skip_certificate_verify,
+            ) {
+                let hash = self.transcript.as_ref().unwrap().current();
+                let (scheme, mut sig) = key
+                    .sign_certificate_verify(CertSide::Client, hash.as_bytes())
+                    .unwrap();
+                assert!(schemes.contains(&scheme) || mb.certificate_verify_scheme.is_some());
+                if mb.bad_certificate_verify {
+                    let n = sig.len() / 2;
+                    sig[n] ^= 0x01;
+                }
+                let cv = dtls13_codec::CertificateVerify {
+                    algorithm: mb.certificate_verify_scheme.unwrap_or(scheme),
+                    signature: &sig,
+                }
+                .encode_to_vec()
+                .unwrap();
+                self.add(HandshakeType::CERTIFICATE_VERIFY, &cv);
+                messages.push((HandshakeType::CERTIFICATE_VERIFY, cv));
+            }
+        }
         // our Finished
         let mut verify = self
             .client_hs
@@ -891,7 +1011,8 @@ impl TestClient {
         .encode_to_vec()
         .unwrap();
         self.add(HandshakeType::FINISHED, &finished);
-        self.new_flight(now, EPOCH_HANDSHAKE, HandshakeType::FINISHED, finished);
+        messages.push((HandshakeType::FINISHED, finished));
+        self.new_flight_of(now, EPOCH_HANDSHAKE, messages);
         // the server's flight is acknowledged by ours; our pending ACK of it
         // is moot
         self.acks.clear();
@@ -902,8 +1023,57 @@ impl TestClient {
             .unwrap();
         self.client_app = Some(client_app);
         self.server_app = Some(server_app);
+        self.read_epoch = EPOCH_APPLICATION;
+        self.write_epoch = EPOCH_HANDSHAKE;
         self.state = ClientState::WaitAck;
         Ok(())
+    }
+
+    // ---------------------------------------------------------- KeyUpdate
+
+    /// The server's KeyUpdate: take its next keys; answer update_requested.
+    fn on_key_update(&mut self, now: Instant, ku: dtls13_codec::KeyUpdate) {
+        self.key_updates_received += 1;
+        let next = self.server_app.take().unwrap().into_next().unwrap();
+        self.record.install_read(next.read_keys().unwrap()).unwrap();
+        self.read_epoch = next.epoch();
+        self.server_app = Some(next);
+        if ku.request_update == dtls13_codec::KeyUpdateRequest::Requested
+            && self.answer_key_updates
+            && self.key_update_flight.is_empty()
+            && self.state == ClientState::Connected
+        {
+            self.key_update(now, false);
+        }
+    }
+
+    /// Starts a KeyUpdate of the client's keys; returns false if one is in
+    /// flight or the client is not connected.
+    pub fn key_update(&mut self, now: Instant, request: bool) -> bool {
+        if self.state != ClientState::Connected || !self.key_update_flight.is_empty() {
+            return false;
+        }
+        let body = dtls13_codec::KeyUpdate {
+            request_update: if request {
+                dtls13_codec::KeyUpdateRequest::Requested
+            } else {
+                dtls13_codec::KeyUpdateRequest::NotRequested
+            },
+        }
+        .encode_to_vec()
+        .unwrap();
+        let seq = self.send_seq.next().unwrap();
+        let epoch = self.record.current_write_epoch().unwrap();
+        self.key_update_flight
+            .push(epoch, HandshakeType::KEY_UPDATE, seq, body.into())
+            .unwrap();
+        self.key_update_flight.begin_transmission(now);
+        self.key_update_needs_arm = true;
+        true
+    }
+
+    pub fn key_update_pending(&self) -> bool {
+        !self.key_update_flight.is_empty()
     }
 
     fn on_ack(&mut self, now: Instant, rn: RecordNumber, protected: bool, body: &[u8]) {
@@ -915,7 +1085,35 @@ impl TestClient {
             return;
         };
         self.acks_received += 1;
-        match self.flight.on_ack(now, rn.epoch, ack.record_numbers.iter()) {
+        let limit = if rn.epoch >= EPOCH_APPLICATION {
+            u64::MAX
+        } else {
+            rn.epoch
+        };
+        if !self.key_update_flight.is_empty() {
+            match self
+                .key_update_flight
+                .on_ack(now, limit, ack.record_numbers.iter())
+            {
+                Ok(o) if o.complete => {
+                    self.key_update_flight.clear();
+                    self.key_update_timer.disarm(now);
+                    let next = self.client_app.take().unwrap().into_next().unwrap();
+                    let mut next = next;
+                    self.record
+                        .install_write(next.write_keys().unwrap())
+                        .unwrap();
+                    self.write_epoch = next.epoch();
+                    self.client_app = Some(next);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.fail(format!("ACK: {e}"), e.alert());
+                    return;
+                }
+            }
+        }
+        match self.flight.on_ack(now, limit, ack.record_numbers.iter()) {
             Ok(outcome) => {
                 if outcome.complete {
                     self.timer.disarm(now);
@@ -938,6 +1136,7 @@ impl TestClient {
             .unwrap();
         self.client_app = Some(app);
         self.record.refuse_unprotected();
+        self.write_epoch = EPOCH_APPLICATION;
         self.state = ClientState::Connected;
     }
 
@@ -947,13 +1146,24 @@ impl TestClient {
         if matches!(self.state, ClientState::Failed { .. } | ClientState::Closed) {
             return None;
         }
-        [self.timer.deadline(), self.acks.deadline()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.timer.deadline(),
+            self.acks.deadline(),
+            self.key_update_timer.deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     pub fn handle_timeout(&mut self, now: Instant) {
+        if self.key_update_timer.deadline().is_some_and(|d| now >= d) {
+            match self.key_update_timer.on_timeout(now) {
+                TimerAction::Retransmit => self.key_update_flight.begin_transmission(now),
+                TimerAction::GiveUp => self.state = fail_state("KeyUpdate gave up", None, false),
+                _ => {}
+            }
+        }
         if self.timer.deadline().is_some_and(|d| now >= d) {
             match self.timer.on_timeout(now) {
                 TimerAction::Retransmit => {
@@ -993,7 +1203,14 @@ impl TestClient {
             self.ack_now = false;
             let epoch = self.record.current_write_epoch().unwrap_or(0);
             let mut buf = [0u8; 2 + 16 * 64];
-            let n = self.acks.write_ack(epoch, &mut buf).unwrap();
+            // after the handshake an ACK may name a higher epoch (the
+            // server's KeyUpdates may be ahead), as the server does
+            let names = if self.state == ClientState::Connected {
+                u64::MAX
+            } else {
+                epoch
+            };
+            let n = self.acks.write_ack(names, &mut buf).unwrap();
             pos += self.seal(ContentType::ACK, &buf[..n], &mut out[pos..]);
         }
         let opts = SealOptions::default();
@@ -1037,6 +1254,31 @@ impl TestClient {
         if pos > 0 && self.flight_needs_arm && !self.flight.has_pending() {
             self.timer.arm(now);
             self.flight_needs_arm = false;
+        }
+        let before = pos;
+        loop {
+            let room = out.len().saturating_sub(pos);
+            if room < overhead + 13 || self.key_update_flight.is_empty() {
+                break;
+            }
+            let max = (room - overhead).min(self.record.max_payload(&opts));
+            let Ok(Some(p)) = self.key_update_flight.next_record(&mut self.scratch[..max]) else {
+                break;
+            };
+            let payload = self.scratch[..p.len].to_vec();
+            let s = self
+                .record
+                .seal(p.epoch, p.content_type, &payload, &opts, &mut out[pos..])
+                .unwrap();
+            pos += s.len;
+            self.key_update_flight.record_sent(RecordNumber {
+                epoch: s.epoch,
+                sequence_number: s.seq,
+            });
+        }
+        if pos > before && self.key_update_needs_arm && !self.key_update_flight.has_pending() {
+            self.key_update_timer.arm(now);
+            self.key_update_needs_arm = false;
         }
         (pos > 0).then_some(pos)
     }

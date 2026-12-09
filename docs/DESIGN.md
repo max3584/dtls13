@@ -1655,9 +1655,9 @@ A record that fails deprotection, a replay or a datagram from the wrong epoch is
 **not** an error: it is dropped and counted (`Connection::stats()`), as RFC 9147
 §4.5.2 recommends.
 
-**As implemented (M8, first part: the acceptor and the server without
-client certificates and KeyUpdate).** Differences from §4 and the sketch
-above, and why. The rules were checked against the RFC texts (RFC 9147
+**As implemented (M8).** Differences from §4 and the sketch above, and
+why. (M8 came in two pull requests: the acceptor and the server, then
+client certificates and KeyUpdate.) The rules were checked against the RFC texts (RFC 9147
 §5 to §8; RFC 8446 §4, §5.1, §6; RFC 9846 §4.2; RFC 6066 §3; RFC 7301
 §3.2; RFC 8449 §4; fetched 2026-12-09) and RFC 9147's errata (as in §3.7).
 
@@ -1829,8 +1829,9 @@ above, and why. The rules were checked against the RFC texts (RFC 9147
   `NoCommonParameters`); a fatal alert is queued once (RFC 9147 §5.10).
   After a failure the connection takes nothing more, so the "new alert if
   the offending record is received again" of RFC 9147 §5.10 is left to
-  the application, which drops a failed connection. `Event` has no
-  `KeyUpdated` yet.
+  the application, which drops a failed connection. Also
+  `KeyUpdateTimeout`, `KeyUpdateInProgress`, `EpochsExhausted`;
+  `Event::KeyUpdated { direction, epoch }`.
 - **Close.** `close()` queues close_notify and ends the connection in
   both directions (no half-close); a received close_notify gives
   `Event::PeerClosed` and is answered with one (RFC 8446 §6.1); records
@@ -1841,12 +1842,84 @@ above, and why. The rules were checked against the RFC texts (RFC 9147
   (`ServerConnection::set_mtu` for path MTU changes: retransmissions use
   smaller, overlapping fragments); `TimeProvider` returns the time since
   the Unix epoch.
-- **Not yet** (second part of M8): client certificates
-  (CertificateRequest, the client's Certificate and CertificateVerify,
-  `peer_certificates`) and KeyUpdate (`key_update`, the peer's
-  KeyUpdate, automatic updates at the AEAD limits, `Event::KeyUpdated`).
-  Until then a client KeyUpdate ends the connection with
-  unexpected_message.
+- **Client certificates** (the TODO list of §3.11). With a
+  `ClientCertVerifier` that offers client authentication or makes it
+  mandatory (`ServerConfigBuilder::with_client_cert_verifier`; a
+  mandatory verifier is always asked, whatever `offer_client_auth` says,
+  so no client completes unauthenticated against it), the flight has a
+  CertificateRequest after EncryptedExtensions: an empty context, the
+  verifier's `supported_schemes` as signature_algorithms (RFC 8446
+  §4.3.2: "MUST be specified") and its `root_hint_subjects` as
+  certificate_authorities (left out when there are none). The client's
+  Certificate must have the empty context (illegal_parameter); its
+  CertificateEntry extensions are ignored. An empty Certificate ends the
+  handshake with certificate_required when authentication is mandatory
+  and goes on unauthenticated otherwise (RFC 8446 §4.4.2.4); a chain that
+  `verify_client_cert` refuses, at the time of the configuration's
+  `TimeProvider`, ends it with the verifier's alert when mandatory and
+  leaves the client unauthenticated otherwise. The CertificateVerify is
+  always checked (`verify_signature`, the content of
+  `tls13_signed_content(Client, ..)`), also after a refused chain, and
+  any failure ends the handshake (decrypt_error, or illegal_parameter for
+  a scheme that was not offered; RFC 8446 §4.4.3). `peer_certificates()`
+  returns the chain only when it was accepted and its CertificateVerify
+  verified. A client that skips the Certificate or the CertificateVerify
+  gets unexpected_message. Post-handshake authentication stays out (§2).
+- **KeyUpdate** (RFC 8446 §4.6.3, RFC 9147 §8). The client's KeyUpdate
+  must be completed by a record of the client's current epoch, and no read
+  epoch may be waiting (an earlier KeyUpdate whose keys the client has not
+  used): otherwise unexpected_message (RFC 9147 §8 forbids a new
+  KeyUpdate before the previous one is acknowledged, and the client moves
+  only after the ACK). The server then installs the client's next read
+  keys at once (the record layer keeps the old ones until the new ones are
+  used, §8) and reports `Event::KeyUpdated { direction: Receiving, .. }`.
+  The old read epoch is retired `old_epoch_linger` (120 s, one MSL,
+  §4.2.1) after the client's first record in the new one. The server's own
+  KeyUpdate (`key_update(now, request_peer)`; the sketch had no `now`) is
+  its own flight and retransmission timer (§5.8.4) in the current epoch,
+  with the next `message_seq` (§5.2: not reset); the server moves to the
+  next epoch only once it is acknowledged (§8 and erratum 8047), reports
+  `KeyUpdated { direction: Sending, .. }`, and refuses a second update
+  meanwhile (`Error::KeyUpdateInProgress`). Unacknowledged after the
+  retransmission limit: `Error::KeyUpdateTimeout`. update_requested is
+  always answered (RFC 8446 §4.6.3, MUST), but the answer is owed rather
+  than sent at once while a KeyUpdate of the server is unacknowledged
+  (it follows the ACK) or while the last answer is younger than
+  `key_update_answer_interval` (1 s; §5.8, the rate limit on the peer's
+  KeyUpdates); several requests in that time get one answer, and the
+  client's own new keys are taken every time. It is ignored, as §8 says
+  for the epoch limit ("SHOULD instead ignore the "update_requested"
+  flag"), when the next epoch would pass `2^48 - 1` or no `message_seq`
+  is left (erratum 8048: it must not wrap; `key_update` is refused then,
+  with `Error::EpochsExhausted`). Application data stops
+  `KEY_UPDATE_RESERVE` (32) records before an epoch's AEAD limit
+  (`Error::KeysExhausted`, refused, and a KeyUpdate starts), so the
+  KeyUpdate's retransmissions and the ACKs owed while it waits for its
+  ACK can still be sealed in the old epoch; if even the reserve runs out
+  the connection fails with the record layer's `KeyExhausted` (no alert
+  can be sealed in that epoch).
+  The server starts a KeyUpdate by itself when the record layer advises
+  one (`needs_key_update` at 2^23 records sealed,
+  `should_request_key_update`, with update_requested, at half the
+  integrity limit; §4.5.3). `Error::EpochsExhausted` past `2^48 - 1`.
+- **ACK epochs after the handshake** (a deviation from erratum 8108 as
+  worded). RFC 9147 §7 restricts the ACK's epoch "During the handshake";
+  after it, the two directions change epochs independently, so a client
+  that updated less often than the server can only acknowledge the
+  server's KeyUpdate from a lower epoch (and the other way round). The
+  reported erratum 8108 would forbid that and deadlock such updates. So
+  an ACK protected with application keys (epoch 3 and up) may name
+  records up to the server's current write epoch (the peer can only
+  acknowledge what the server sent; above that, still illegal_parameter),
+  and the server's ACKs after the handshake name every recorded record
+  (`AckTracker::write_ack` with no epoch bound). Note for interop: a peer
+  that applies erratum 8108 literally after the handshake would refuse
+  such an ACK when the client's epoch is ahead of the server's; dimpl
+  0.9 does not.
+  During the handshake, and for epoch-2 ACKs, the rule stays strict
+  (`AckEpochTooHigh`, illegal_parameter). The erratum's aim (an
+  unprotected ACK must not touch encrypted epochs) is kept: unprotected
+  ACKs are never applied.
 - **The simulator** (`dtls13-sim`, §9.2) has no dependencies: an
   `Endpoint` returns each datagram with the index of the endpoint it goes
   to, so one server endpoint (the acceptor and its connections) can serve
@@ -2652,9 +2725,10 @@ Uses:
   forged unprotected datagrams in half the seeds, each run ending in a
   complete handshake and an echo; Figure 12, the partial ACK of the first
   flight, a flight that never arrives (HandshakeTimeout) and eight clients
-  at once as scripted runs. KeyUpdate under loss comes with the second part
-  of M8. The nightly rotating set is not set up yet (no nightly workflow
-  exists).
+  at once as scripted runs; 200 more seeds (2,000 passed locally) of
+  KeyUpdates in both directions to epoch 8 under loss up to 30 %,
+  duplication and jitter, half of them with a client certificate. The
+  nightly rotating set is not set up yet (no nightly workflow exists).
 
 ### 9.3 Fuzzing (cargo-fuzz)
 
@@ -2674,7 +2748,7 @@ captures:
 | `fragment_flight` | Pushes, transmissions with chosen record sizes and ACKs of chosen records on a `Flight`, against a model of the acknowledged bytes: nothing acknowledged is sent again, the record cap holds (M6) |
 | `cookie_verify` | Arbitrary cookies and addresses into `verify` (must never accept); genuine cookies under arbitrary masks, addresses, ages and rotations, accepted exactly when untouched, from their address, fresh and under a held key (M7) |
 | `acceptor` | Datagrams into `Acceptor::accept` (checks no allocation outside the pool, reply size). M8: arbitrary bytes and masked genuine ClientHello1 and ClientHello2 of the test client; replies within three times the datagram and one unprotected record; no connection without a valid cookie (the allocation check is the counting-allocator test) |
-| `server_handshake` | A structured sequence of datagrams and timer events into a `ServerConnection`, starting from a valid validated ClientHello, with the client side's keys known so the fuzzer can produce encrypted records. M8: the test client's genuine, replayed and masked datagrams, protected records of any handshake payload and content type, arbitrary bytes, time and application data; datagrams within the MTU, memory bounded, an alert sent at most once |
+| `server_handshake` | A structured sequence of datagrams and timer events into a `ServerConnection`, starting from a valid validated ClientHello, with the client side's keys known so the fuzzer can produce encrypted records. M8: the test client's genuine, replayed and masked datagrams, protected records of any handshake payload and content type, arbitrary bytes, KeyUpdates on either side, time and application data; datagrams within the MTU, memory bounded, an alert sent at most once |
 | `client_handshake` | Same for the client (later) |
 | `cert_parse` | Arbitrary bytes into dtls13-cert's DER reader and, as a one-certificate chain, into `CertifiedKey::new` with a fixed key: what is read lies inside the input, only the key's own certificate is accepted (M7) |
 | `cert_verify` | Arbitrary client chains and CertificateVerify signatures into `WebPkiClientVerifier` with the test PKI: only the valid fixtures are accepted, a signature only under a scheme that fits the key (M7) |
