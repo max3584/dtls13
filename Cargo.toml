@@ -7,6 +7,6 @@ members = ["crates/*"]
 version = "0.0.0"
 edition = "2024"
 # MSRV: tested by the `msrv` job in .github/workflows/ci.yml; see docs/DESIGN.md
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/max3584/dtls13"
