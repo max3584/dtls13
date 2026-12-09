@@ -19,7 +19,10 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   is answered, and replies stay within three times the datagram.
   `CookiePolicy::Always` and `CookiePolicy::WhenNeeded`; `ChooseConfig`
   picks the configuration per ClientHello; `Acceptor::is_client_hello` and
-  `Acceptor::client_hello_random` route datagrams cheaply.
+  `Acceptor::client_hello_random` route datagrams cheaply;
+  `Acceptor::accept_requiring_cookie` and
+  `AcceptedHello::may_replace_existing` keep a live association from
+  being replaced by an unvalidated ClientHello (RFC 9147 §5.11).
 - `ServerConnection`: the DTLS 1.3 server state machine. ServerHello,
   EncryptedExtensions (server_name, ALPN, record_size_limit), Certificate,
   CertificateVerify and Finished; retransmission on timeout, on a partial
