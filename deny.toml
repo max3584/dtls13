@@ -1,0 +1,41 @@
+# cargo-deny configuration, checked by the `deny` job in .github/workflows/ci.yml.
+# To accept an advisory that cannot be fixed yet, add it to `advisories.ignore`
+# with the reason and the condition for removing it.
+
+[graph]
+# every optional part (crypto providers, client, DTLS 1.2, ML-KEM) is checked
+all-features = true
+
+[advisories]
+# vulnerable, unmaintained and unsound crates and yanked versions all fail
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Permissive licenses compatible with MIT. Add a license only when a dependency
+# needs it, with the dependency named in a comment.
+# Expected later: aws-lc-sys declares "ISC AND (Apache-2.0 OR ISC) AND OpenSSL"
+# (to verify when aws-lc-rs is added); "OpenSSL" would then be added here.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# the workspace crates depend on each other by path (with a version as well,
+# so that they can be published)
+allow-wildcard-paths = true
+
+[sources]
+# crates.io only: no other registries and no git dependencies
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

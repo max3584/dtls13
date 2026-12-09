@@ -2,8 +2,8 @@
 
 A DTLS implementation in Rust, written from the specifications: DTLS 1.3
 ([RFC 9147]) first, DTLS 1.2 ([RFC 6347]) for compatibility, and the hybrid
-post-quantum key exchange X25519MLKEM768 ([draft-ietf-tls-ecdhe-mlkem]) on top
-of DTLS 1.3.
+post-quantum key exchange X25519MLKEM768 ([RFC 10024], formerly
+draft-ietf-tls-ecdhe-mlkem) on top of DTLS 1.3.
 
 **Status: design phase. Nothing here is usable yet.**
 
@@ -42,24 +42,38 @@ forwarding rules, but the crates are meant to be usable on their own.
 
 ## Planned crates
 
+The crates are meant to be ordinary dependencies for any project, published on
+crates.io (nothing is published yet). Most users depend on the facade crate
+`dtls13` and pick parts with cargo features; a user who needs one part, such as
+the codec for a sniffer or a proxy, can depend on that crate alone.
+
 | Crate | Scope |
 |---|---|
-| `dtls-codec` | Encoding and decoding of records and handshake messages (pure functions) |
-| `dtls-record` | Record layer: protection, epochs, the replay window |
-| `dtls-fragment` | Handshake message fragmentation, reassembly and retransmission |
-| `dtls-cookie` | Stateless cookies (HelloVerifyRequest in 1.2, HelloRetryRequest in 1.3) |
-| `dtls-keys` | Key derivation: the DTLS 1.2 PRF and the DTLS 1.3 key schedule |
-| `dtls-handshake` | The sans-I/O handshake state machine |
+| `dtls13` | Facade: re-exports the crates below behind the features `server`, `client`, `dtls12`, `mlkem`, `aws-lc-rs`, `webpki` |
+| `dtls13-codec` | Encoding and decoding of records and handshake messages (pure functions) |
+| `dtls13-crypto` | The crypto provider traits, with aws-lc-rs as the default provider |
+| `dtls13-record` | Record layer: protection, epochs, the replay window |
+| `dtls13-fragment` | Handshake message fragmentation, reassembly and retransmission |
+| `dtls13-cookie` | Stateless cookies (HelloVerifyRequest in 1.2, HelloRetryRequest in 1.3) |
+| `dtls13-keys` | Key derivation: the DTLS 1.2 PRF and the DTLS 1.3 key schedule |
+| `dtls13-cert` | Certificate selection and verification traits, with a webpki verifier |
+| `dtls13-handshake` | The sans-I/O handshake state machines and the stateless acceptor |
 
-The design document (crate boundaries, APIs, the RFC section each part covers,
-and the test plan) comes next.
+The core crates have no async runtime dependency; the crypto provider and the
+certificate verifier are traits that can be replaced.
+
+The design (crate boundaries, APIs, the RFC section each part covers, the
+security rules and the test plan) is in [docs/DESIGN.md](docs/DESIGN.md).
+How to contribute, including which implementations may be read, is in
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## References and licensing
 
 This project is MIT-licensed. When other implementations are used as
 references, only ones under licenses compatible with MIT are read: OpenSSL
 (Apache-2.0), BoringSSL (ISC/OpenSSL), pion/dtls (MIT), rustls
-(Apache-2.0/MIT/ISC) and dimpl (MIT/Apache-2.0). GPL-licensed implementations
+(Apache-2.0/MIT/ISC), dimpl (MIT/Apache-2.0) and webrtc-rs `dtls` / `rtc-dtls`
+(MIT/Apache-2.0). GPL-licensed implementations
 such as wolfSSL are not read. They may be run as interoperability peers in CI.
 
 ## License
@@ -69,6 +83,6 @@ MIT. See [LICENSE](LICENSE).
 [RFC 9147]: https://www.rfc-editor.org/rfc/rfc9147
 [RFC 6347]: https://www.rfc-editor.org/rfc/rfc6347
 [RFC 8448]: https://www.rfc-editor.org/rfc/rfc8448
-[draft-ietf-tls-ecdhe-mlkem]: https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/
+[RFC 10024]: https://www.rfc-editor.org/rfc/rfc10024
 [aws-lc-rs]: https://github.com/aws/aws-lc-rs
 [rproxy-api]: https://github.com/max3584/rproxy-api
