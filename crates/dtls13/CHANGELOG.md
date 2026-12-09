@@ -1,0 +1,11 @@
+# Changelog
+
+All notable changes to `dtls13` are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+the rules in docs/DESIGN.md ("Library hygiene").
+
+## Unreleased
+
+### Added
+
+- `dtls13::codec`, a re-export of `dtls13-codec`.

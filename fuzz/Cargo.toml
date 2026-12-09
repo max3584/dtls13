@@ -1,0 +1,48 @@
+# Fuzz targets for the dtls13 crates (cargo-fuzz). This is its own workspace:
+# cargo-fuzz needs a nightly toolchain, separate from the MSRV.
+#
+#   cargo +nightly fuzz run codec_records
+[package]
+name = "dtls13-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+dtls13-codec = { path = "../crates/dtls13-codec" }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "codec_records"
+path = "fuzz_targets/codec_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_handshake"
+path = "fuzz_targets/codec_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_client_hello"
+path = "fuzz_targets/codec_client_hello.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_roundtrip"
+path = "fuzz_targets/codec_roundtrip.rs"
+test = false
+doc = false
+bench = false

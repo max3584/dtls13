@@ -13,6 +13,11 @@ categories = ["cryptography", "network-programming"]
 # exist (docs/DESIGN.md, "Milestones"). Remove this line for the first release.
 publish = false
 
+[dependencies]
+# The codec is level 0 of the crate graph and needed by every feature, so it
+# is always on and re-exported as `dtls13::codec` (docs/DESIGN.md §3.13).
+dtls13-codec = { version = "0.0.0", path = "../dtls13-codec" }
+
 [features]
 # The planned features (docs/DESIGN.md, "The facade crate"): server, client,
 # dtls12, mlkem, aws-lc-rs, webpki. They are added together with the crates

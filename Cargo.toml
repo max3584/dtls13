@@ -2,6 +2,8 @@
 # resolver 3 picks dependency versions that support `rust-version` (the MSRV)
 resolver = "3"
 members = ["crates/*"]
+# the fuzz targets are their own workspace (cargo-fuzz needs nightly)
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.0.0"

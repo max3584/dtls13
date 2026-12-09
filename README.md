@@ -5,7 +5,8 @@ A DTLS implementation in Rust, written from the specifications: DTLS 1.3
 post-quantum key exchange X25519MLKEM768 ([RFC 10024], formerly
 draft-ietf-tls-ecdhe-mlkem) on top of DTLS 1.3.
 
-**Status: design phase. Nothing here is usable yet.**
+**Status: in development. Only the wire codec (`dtls13-codec`) exists so far;
+nothing here can run a handshake yet.**
 
 ## Why
 
