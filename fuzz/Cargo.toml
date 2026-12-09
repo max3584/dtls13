@@ -23,6 +23,7 @@ dtls13-record = { path = "../crates/dtls13-record" }
 dtls13-fragment = { path = "../crates/dtls13-fragment" }
 dtls13-cookie = { path = "../crates/dtls13-cookie" }
 dtls13-cert = { path = "../crates/dtls13-cert" }
+dtls13-handshake = { path = "../crates/dtls13-handshake" }
 # to compare with AWS-LC's own ML-KEM key check directly
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 
@@ -123,6 +124,20 @@ bench = false
 [[bin]]
 name = "cert_verify"
 path = "fuzz_targets/cert_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "acceptor"
+path = "fuzz_targets/acceptor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server_handshake"
+path = "fuzz_targets/server_handshake.rs"
 test = false
 doc = false
 bench = false

@@ -1,0 +1,38 @@
+[package]
+name = "dtls13-handshake"
+description = "The sans-I/O DTLS 1.3 (RFC 9147) server: a stateless acceptor with HelloRetryRequest cookies and the server connection state machine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["dtls", "tls", "handshake", "server", "sans-io"]
+categories = ["cryptography", "network-programming"]
+# Nothing is published before the first release (docs/DESIGN.md, "Library hygiene").
+publish = false
+
+[dependencies]
+dtls13-codec = { version = "0.0.0", path = "../dtls13-codec" }
+# Only the traits; the `aws-lc-rs` feature of this crate turns the default
+# provider on (`ServerConfig::builder`).
+dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", default-features = false }
+dtls13-keys = { version = "0.0.0", path = "../dtls13-keys" }
+dtls13-record = { version = "0.0.0", path = "../dtls13-record" }
+dtls13-fragment = { version = "0.0.0", path = "../dtls13-fragment" }
+dtls13-cookie = { version = "0.0.0", path = "../dtls13-cookie" }
+dtls13-cert = { version = "0.0.0", path = "../dtls13-cert", default-features = false }
+
+[features]
+default = ["aws-lc-rs"]
+# The default crypto provider: `ServerConfig::builder` uses it.
+aws-lc-rs = ["dtls13-crypto/aws-lc-rs"]
+
+[dev-dependencies]
+dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", features = ["aws-lc-rs"] }
+dtls13-cert = { version = "0.0.0", path = "../dtls13-cert", features = ["webpki"] }
+dtls13-sim = { version = "0.0.0", path = "../dtls13-sim" }
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

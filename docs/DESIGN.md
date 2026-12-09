@@ -195,6 +195,7 @@ Arrows point from a crate to the workspace crates it depends on.
 dtls13 (facade) ──> dtls13-handshake
 dtls13-handshake ─> dtls13-codec, dtls13-crypto, dtls13-record, dtls13-fragment,
                     dtls13-cookie, dtls13-keys, dtls13-cert
+dtls13-sim ───────> (nothing; a dev-dependency of dtls13-handshake)   (M8)
 dtls13-record ────> dtls13-codec, dtls13-crypto, dtls13-keys   (M5: see §3.7)
 dtls13-keys ──────> dtls13-codec, dtls13-crypto
 dtls13-cert ──────> dtls13-codec, dtls13-crypto       (+ optional rustls-webpki)
@@ -1654,6 +1655,183 @@ A record that fails deprotection, a replay or a datagram from the wrong epoch is
 **not** an error: it is dropped and counted (`Connection::stats()`), as RFC 9147
 §4.5.2 recommends.
 
+**As implemented (M8, first part: the acceptor and the server without
+client certificates and KeyUpdate).** Differences from §4 and the sketch
+above, and why. The rules were checked against the RFC texts (RFC 9147
+§5 to §8; RFC 8446 §4, §5.1, §6; RFC 9846 §4.2; RFC 6066 §3; RFC 7301
+§3.2; RFC 8449 §4; fetched 2026-12-09) and RFC 9147's errata (as in §3.7).
+
+- **Acceptor API.** `Acceptor::new(chooser, policy)` cannot fail;
+  `Acceptor::with_config(Arc<ServerConfig>, policy)` for one
+  configuration (`ChooseConfig` is implemented for `Arc<ServerConfig>`),
+  `with_time_provider` for its own wall clock (cookie timestamps).
+  `accept(&mut self, now, &ClientAddress, &[u8], out) -> Accept`: the
+  peer is dtls13-cookie's `ClientAddress` (IP and port, Q10), the datagram
+  is not changed. `&mut self` because the acceptor keeps a 16 KiB scratch
+  buffer and refreshes its cookie keys (`CookieKeys::refresh`) on every
+  call; one acceptor per receive loop, as §4.3 shows. `ChooseConfig` sees
+  dtls13-cert's `ClientHelloInfo`.
+- **`CookiePolicy::{Always, WhenNeeded}`**, not `Never`: a server that
+  skips the cookie exchange still needs a HelloRetryRequest when the
+  client sent no acceptable key share, and only a cookie keeps that
+  stateless, so both variants hold `CookieKeys`. With `WhenNeeded` and an
+  acceptable share the connection starts at once, with the anti-
+  amplification budget of §5.2 until its handshake completes (its timer
+  is not armed while the budget holds its flight back; the client's
+  datagrams, ACKs included, extend the budget).
+- **`Accept::{Reply(n), New { conn, hello }, Drop(DropReason)}`**;
+  `Pending` comes with the pool of milestone M10. Until then a fragmented
+  ClientHello (or one over 16 KiB) is dropped (`DropReason::Fragmented`),
+  and X25519MLKEM768 is not in the default groups (`DEFAULT_GROUPS`:
+  X25519, secp256r1, secp384r1); it can be configured for hellos that fit
+  one datagram. `AcceptedHello` carries the server name, the negotiated
+  ALPN and whether the cookie validated the address.
+- **Routing a retransmitted ClientHello2.** §4.3 sends every ClientHello
+  datagram to the acceptor. A ClientHello2 retransmitted after the
+  connection exists carries a valid cookie, so the acceptor would make a
+  second connection with another ServerHello, and the client, which
+  answers only the first, would hang. So `Acceptor::client_hello_random`
+  (cheap, no allocation) and `ServerConnection::client_random` tell the
+  router whether a ClientHello belongs to an existing connection: same
+  random, to the connection (which resends its flight, rate-limited:
+  RFC 9147 §5.8.1 case 3, and anyone can replay the hello); another
+  random, to the acceptor (RFC 9147 §5.11, a new association; the
+  connection also reports `Event::NewAssociationRequested` once if it
+  gets one). The tests' router (`tests/common`) does exactly this.
+- **What is answered before validation.** Only a HelloRetryRequest and
+  the illegal_parameter of an invalid cookie (§5.7). A ClientHello that
+  breaks a rule (legacy_cookie not empty, compression, missing
+  extensions, pre_shared_key not last, a share for an unlisted group, a
+  bad host name) still gets a HelloRetryRequest if a suite can be chosen;
+  ClientHello2 repeats the fault and gets its alert once the address is
+  validated. So the MUST-abort alerts of RFC 9147 §5.3 and RFC 8446
+  §4.1.2, §4.2.11 and §9.2 are sent, and never towards an unvalidated
+  address. Without a common suite there is nothing to put in a
+  HelloRetryRequest: dropped (`DropReason::NoCommonParameters`). A hello
+  that does not decode cannot show its cookie, so even a ClientHello2 is
+  dropped then (the codec itself refuses duplicate key shares and a
+  record_size_limit below 64).
+- **The HelloRetryRequest is a function of the cookie.** `legacy_version`
+  DTLS 1.2, an empty `legacy_session_id_echo` (RFC 9147 §5), the suite,
+  then supported_versions, key_share (only when a group is requested) and
+  cookie, in that order; ClientHello2 echoes the cookie, so the server
+  rebuilds the same bytes for `Transcript::after_hello_retry`. The group:
+  the server's most preferred group the client lists; a key_share
+  request only if the client sent no share for it (§7.3; RFC 8446 §4.1.4
+  forbids asking for a group that has a share). The cookie's `extra` is a
+  16-byte digest (the suite's hash) of what ClientHello2 must repeat (RFC
+  8446 §4.1.2: everything but key_share, early_data, cookie,
+  pre_shared_key and padding): a ClientHello2 that changes its random,
+  suites or any other extension gets illegal_parameter. RFC 8446 §4.1.2
+  makes this the client's MUST; checking it statelessly costs 16 bytes
+  of cookie.
+- **Sequence numbers after a stateless HelloRetryRequest** (§5.1 and §12
+  said "to verify"). RFC 9147 has no rule. The HelloRetryRequest is
+  `message_seq` 0 (RFC 9147 §5.2: "The first message each side transmits
+  in each association always has message_seq = 0") and the ServerHello
+  `message_seq` 1, as in the dimpl capture. Its record reuses
+  ClientHello1's record sequence number and the ServerHello's record
+  ClientHello2's (`advance_write_seq(0, ..)`), as RFC 6347 §4.2.1 asks of
+  DTLS 1.2; any number is valid for the client, and this keeps the
+  server's epoch-0 numbers unique without state. The OpenSSL 4.1 check
+  stays for M9.
+- **Reply sizes.** For every realistic hello (with a key share, the
+  dimpl capture) the HelloRetryRequest is smaller than the ClientHello.
+  A hello without any key share gets a HelloRetryRequest with a
+  key_share request that can be a few bytes longer than a minimal hello,
+  so the rule enforced is RFC 9147 §5.1's: at most three times the
+  datagram (`DropReason::Amplification` otherwise); the tests check both.
+- **No allocation before a valid cookie**: the hello's lists are read
+  into fixed arrays (the first 64 signature schemes, 32 groups, 16 key
+  shares, 32 ALPN names, 32 CA names; the rest of a longer list is
+  ignored), `Hash(ClientHello1)` and the binding digest are one-shot
+  hashes over the scratch buffer, and the cookie is minted on the stack.
+  A counting-allocator test checks the HelloRetryRequest, alert and drop
+  paths.
+- **The server's flight** (RFC 9147 §5.7): ServerHello (epoch 0), then
+  EncryptedExtensions (an empty server_name when the client sent one, RFC
+  6066 §3; the selected ALPN protocol, the server's first that the client
+  offers, RFC 7301 §3.2; record_size_limit when the client sent one, RFC
+  8449 §4), Certificate (the `CertifiedKey`'s shared `Arc` body),
+  CertificateVerify and Finished in epoch 2, with `FlightConfig::dtls13`.
+  The application traffic secrets are derived at once; the epoch-3 keys
+  are installed when the client's Finished verifies (read keys then,
+  dtls13-record: only once the client's epoch-2 records are in use; write
+  keys then too, so no 0.5-RTT data). Cipher suite and group follow the
+  server's preference (§7.4).
+- **Fragment and record rules of §3.7 and §3.8, as applied.** Fragments
+  carry their `Protection`. The reassembler refuses unprotected fragments
+  from the start (the connection is made from the last ClientHello), so
+  `Push::Old` of an epoch-0 fragment can only be a retransmitted
+  ClientHello. The implicit acknowledgement of the server's flight comes
+  from `has_started` (protected fragments only). A protected record is
+  acknowledged only when none of its fragments was dropped; an
+  out-of-order fragment, every post-handshake record and the client's
+  final flight are acknowledged at once, anything else after a quarter of
+  the timer (§7.1). ACKs go in the highest write epoch (§7), so the final
+  ACK is in epoch 3 and names epoch-2 records. `refuse_unprotected` is
+  called on the record layer when the client's Finished verifies. The
+  client's epoch-2 keys are retired (`retire_read`) after
+  `final_flight_linger` (240 s: twice the MSL, RFC 9147 §5.8.1); until
+  then a retransmitted final flight is acknowledged again. Epoch 1 (early
+  data) is never installed, so 0-RTT records are dropped as unknown
+  epoch; application data of epoch 3 before the client's Finished is
+  dropped the same way (RFC 9147 §5.8.1: "discard or buffer").
+- **Unprotected input is never trusted.** An epoch-0 ACK's contents are
+  never applied; it only counts as a hint to resend (rate-limited with
+  `on_peer_retransmit`), which is what a client that sees
+  EncryptedExtensions before the ServerHello sends (RFC 9147 §7.1, the
+  empty ACK; the simulator's Figure 12 test takes this path). An epoch-0
+  alert is ignored and counted (`Stats::unprotected_ignored`): anyone who
+  knows the addresses could send one. The cost: a client that fails on
+  the ServerHello itself (before it has keys) is noticed only at the
+  handshake deadline.
+- **Checks left by the codec (§3.12 TODO)**, done here: pre_shared_key
+  last (illegal_parameter), an empty legacy_cookie, supported_groups and
+  key_share both present (missing_extension), shares only for listed
+  groups, signature_algorithms present (missing_extension), a host name
+  in server_name (ASCII letters, digits, '-', '.', '_', no trailing dot,
+  one per list). Finished must end its record (RFC 8446 §5.1:
+  unexpected_message), checked per record.
+- **Errors and events.** `Error` as sketched plus `Record` (a fatal
+  record error), `Internal`, `Crypto`, the refused local calls
+  (`Closed`, `NotEstablished`, `PayloadTooLarge`, `BufferTooSmall`,
+  `KeysExhausted`, `Config`), with `Disposition::{Fatal, Refused}` and
+  `alert()`. Peer errors carry their alert (`PeerMisbehaved`,
+  `NoCommonParameters`); a fatal alert is queued once (RFC 9147 §5.10).
+  After a failure the connection takes nothing more, so the "new alert if
+  the offending record is received again" of RFC 9147 §5.10 is left to
+  the application, which drops a failed connection. `Event` has no
+  `KeyUpdated` yet.
+- **Close.** `close()` queues close_notify and ends the connection in
+  both directions (no half-close); a received close_notify gives
+  `Event::PeerClosed` and is answered with one (RFC 8446 §6.1); records
+  of the same datagram numbered after it are dropped (RFC 9147 §5.10);
+  user_canceled is ignored; every other alert is fatal (RFC 8446 §6).
+- **Configuration.** `ServerConfig::builder()` (feature `aws-lc-rs`,
+  default) or `builder_with_provider`; MTU 1200 by default
+  (`ServerConnection::set_mtu` for path MTU changes: retransmissions use
+  smaller, overlapping fragments); `TimeProvider` returns the time since
+  the Unix epoch.
+- **Not yet** (second part of M8): client certificates
+  (CertificateRequest, the client's Certificate and CertificateVerify,
+  `peer_certificates`) and KeyUpdate (`key_update`, the peer's
+  KeyUpdate, automatic updates at the AEAD limits, `Event::KeyUpdated`).
+  Until then a client KeyUpdate ends the connection with
+  unexpected_message.
+- **The simulator** (`dtls13-sim`, §9.2) has no dependencies: an
+  `Endpoint` returns each datagram with the index of the endpoint it goes
+  to, so one server endpoint (the acceptor and its connections) can serve
+  many clients; per link loss, a drop list, duplication, delay and jitter,
+  an MTU that changes over time and corruption; an `Interceptor` for
+  forgeries; a `Trace` with a digest. ECDSA signatures differ in length
+  between runs (DER), so a seed replays to the same trace only with an
+  Ed25519 server key; the tests check that.
+- **Interop.** dimpl 0.9.0's DTLS 1.3 client completes handshakes with
+  this server (checked by hand, `tests/README.md`); the OpenSSL 4.1 test
+  is written but ignored until M9 builds OpenSSL 4.1 (no distribution
+  ships it yet, and none was available here).
+
 ### 3.13 `dtls13` (facade)
 
 Re-exports the pieces so a user can depend on `dtls13` alone. Users who only
@@ -1875,8 +2053,8 @@ also the smallest test that the public API is usable without tokio.
   Both replies are smaller than the ClientHello that caused them.
 - Record sequence numbers: in 1.2, the HVR and the first ServerHello reuse the
   ClientHello's record sequence number (RFC 6347 §4.2.1). For 1.3 after a
-  stateless HRR, the equivalent rule is **to verify** (it matters for interop;
-  check RFC 9147 text and OpenSSL 4.1 behaviour).
+  stateless HRR, RFC 9147 has no rule; M8 does the same as 1.2 (§3.12, "As
+  implemented (M8)"); OpenSSL 4.1's behaviour is to check in M9.
 - The HRR also carries the group choice (§7): if the client did not send a share
   for our preferred common group, the cookie round trip asks for it at no extra
   cost.
@@ -2422,6 +2600,15 @@ Uses:
 - Thousands of seeds per CI run (a fixed set for reproducibility plus a rotating
   set in a nightly job). A failing seed is printed and becomes a regression
   test.
+- As done in M8: 1000 fixed seeds per run of `dtls13-handshake`'s
+  `simulation.rs` (`SIM_SEEDS` raises it; 10,000 passed locally): loss up
+  to 50 %, duplication, jitter, three MTUs, a path MTU that changes, and
+  forged unprotected datagrams in half the seeds, each run ending in a
+  complete handshake and an echo; Figure 12, the partial ACK of the first
+  flight, a flight that never arrives (HandshakeTimeout) and eight clients
+  at once as scripted runs. KeyUpdate under loss comes with the second part
+  of M8. The nightly rotating set is not set up yet (no nightly workflow
+  exists).
 
 ### 9.3 Fuzzing (cargo-fuzz)
 
@@ -2440,8 +2627,8 @@ captures:
 | `fragment_reassembly` | A sequence of fragments into a `Reassembler` with small limits; checks the memory bound; honest protected fragments (any order, duplicates, overlaps) mixed with forged unprotected ones must give the original messages in order; an unprotected fragment is never fatal (M6) |
 | `fragment_flight` | Pushes, transmissions with chosen record sizes and ACKs of chosen records on a `Flight`, against a model of the acknowledged bytes: nothing acknowledged is sent again, the record cap holds (M6) |
 | `cookie_verify` | Arbitrary cookies and addresses into `verify` (must never accept); genuine cookies under arbitrary masks, addresses, ages and rotations, accepted exactly when untouched, from their address, fresh and under a held key (M7) |
-| `acceptor` | Datagrams into `Acceptor::accept` (checks no allocation outside the pool, reply size) |
-| `server_handshake` | A structured sequence of datagrams and timer events into a `ServerConnection`, starting from a valid validated ClientHello, with the client side's keys known so the fuzzer can produce encrypted records |
+| `acceptor` | Datagrams into `Acceptor::accept` (checks no allocation outside the pool, reply size). M8: arbitrary bytes and masked genuine ClientHello1 and ClientHello2 of the test client; replies within three times the datagram and one unprotected record; no connection without a valid cookie (the allocation check is the counting-allocator test) |
+| `server_handshake` | A structured sequence of datagrams and timer events into a `ServerConnection`, starting from a valid validated ClientHello, with the client side's keys known so the fuzzer can produce encrypted records. M8: the test client's genuine, replayed and masked datagrams, protected records of any handshake payload and content type, arbitrary bytes, time and application data; datagrams within the MTU, memory bounded, an alert sent at most once |
 | `client_handshake` | Same for the client (later) |
 | `cert_parse` | Arbitrary bytes into dtls13-cert's DER reader and, as a one-certificate chain, into `CertifiedKey::new` with a fixed key: what is read lies inside the input, only the key's own certificate is accepted (M7) |
 | `cert_verify` | Arbitrary client chains and CertificateVerify signatures into `WebPkiClientVerifier` with the test PKI: only the valid fixtures are accepted, a signature only under a scheme that fits the key (M7) |
@@ -2603,8 +2790,9 @@ draft).
 
 ## 12. Things not verified
 
-- The rule for record sequence numbers of the ServerHello after a stateless
-  HRR in DTLS 1.3 (§5.1 above).
+- ~~The rule for record sequence numbers of the ServerHello after a stateless
+  HRR in DTLS 1.3~~: checked in M8, RFC 9147 has none (§3.12, "As
+  implemented (M8)"); OpenSSL 4.1's behaviour remains for M9.
 - ~~RFC 9846 §9.3's exact new requirements for TLS 1.2~~: checked in M4.
   §9.3 is "Protocol Invariants" (rules for extensible fields that apply to
   every version) and does not mention extended master secret; RFC 9325

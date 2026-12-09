@@ -8,8 +8,9 @@
 //! [`keys`], the record layer, [`record`], handshake fragmentation,
 //! flights and retransmission, [`fragment`], stateless cookies, [`cookie`],
 //! and certificates, [`cert`] (with the rustls-webpki client certificate
-//! verifier behind the default feature `webpki`); the handshake and the
-//! rest follow (see
+//! verifier behind the default feature `webpki`), and the DTLS 1.3 server,
+//! [`handshake`] (the stateless acceptor and the server connection); DTLS
+//! 1.2, the client and the rest follow (see
 //! [docs/DESIGN.md](https://github.com/max3584/dtls13/blob/main/docs/DESIGN.md),
 //! "Milestones").
 //!
@@ -50,3 +51,8 @@ pub use dtls13_cookie as cookie;
 /// Certificate selection, handshake signatures and client certificate
 /// verification (the [`dtls13-cert`](https://docs.rs/dtls13-cert) crate).
 pub use dtls13_cert as cert;
+
+/// The DTLS 1.3 server: the stateless acceptor with HelloRetryRequest
+/// cookies and the server connection (the
+/// [`dtls13-handshake`](https://docs.rs/dtls13-handshake) crate).
+pub use dtls13_handshake as handshake;
