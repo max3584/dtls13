@@ -865,7 +865,9 @@ rules were checked against the RFC texts (RFC 9147 §4.2.1, §5.2, §5.5,
   full buffer is not the peer's fault; the peer sends the fragment again,
   and the handshake deadline (§5.5) ends a handshake that never fits.
   `Refused`: `SequenceExhausted`, `FlightFull`, `BufferTooSmall`,
-  `InvalidConfig`. Every error leaves the state as it was.
+  `InvalidConfig`. Every error leaves the state as it was (checked by the
+  fuzz target): a fragment replaces or evicts messages only once every
+  check passed.
 - **`Reassembler::push(frag, Protection)` knows whether the record was
   authenticated** (added after the review of the M6 pull request).
   `Protection::Unprotected` is for records anyone on the path can forge:
@@ -886,10 +888,15 @@ rules were checked against the RFC texts (RFC 9147 §4.2.1, §5.2, §5.5,
     and a protected fragment replaces a message whose bytes are all
     unprotected;
   - when unprotected fragments disagree with each other, either may be the
-    forgery, so the message is discarded and the peer's retransmissions
-    refill it;
-  - a protected message that does not fit evicts unprotected messages,
-    the farthest ahead first (all or nothing);
+    forgery: the newer one replaces the message (last writer wins), so a
+    genuine copy always displaces an earlier forgery and a message sent in
+    one fragment completes as soon as one genuine copy arrives (an earlier
+    version discarded both, which let a forgery sent before every copy
+    block the message for good);
+  - to find room, a protected message evicts any unprotected messages and
+    an unprotected message evicts unprotected messages farther ahead than
+    itself, the farthest first (all or nothing), so forged messages far
+    ahead cannot hold the ahead budget against genuine closer ones;
   - `has_started` counts protected messages only;
   - `refuse_unprotected` (one way) refuses unprotected fragments from the
     point where every message the peer may still send is protected, and
@@ -897,13 +904,18 @@ rules were checked against the RFC texts (RFC 9147 §4.2.1, §5.2, §5.5,
     unprotected message that completes first is never delivered in place
     of the genuine protected one.
 
-  Residual risk: while a flight is unprotected (DTLS 1.2 up to
-  ChangeCipherSpec; the DTLS 1.3 ServerHello), an attacker who can race
-  every retransmission with a conflicting forgery can keep a message from
-  completing until the handshake deadline, and a forged message that
-  completes before the genuine one starts is delivered (the handshake
-  then fails on it, as with any unauthenticated DTLS 1.2 message). Neither
-  ends the connection by itself nor costs more than the limits.
+  Residual risk, while a flight is unprotected (DTLS 1.2 up to
+  ChangeCipherSpec; the DTLS 1.3 ServerHello and HelloRetryRequest): an
+  attacker who slips a conflicting forgery between two genuine fragments
+  of a multi-fragment message, every time, keeps it from completing until
+  the handshake deadline; forged messages held at sequence numbers closer
+  to the next one keep the ahead budget from later genuine messages until
+  the genuine copies of those closer messages replace them; a forged
+  message that completes before the genuine one, or a forged fragment of
+  the right type and length that fills the missing range of a genuine
+  partial message with garbage, is delivered (the handshake then fails on
+  it, as with any unauthenticated DTLS 1.2 message). None of these ends
+  the connection by itself or costs more than the limits.
 - **`Reassembler::push` returns `Push`**: `Old { message_seq }` (below
   `next_receive_seq`, discarded, §5.2 "MUST be discarded") or
   `Buffered { new_bytes, complete, out_of_order }`. `out_of_order` is the
@@ -1342,8 +1354,12 @@ implemented (M6)"): pass each fragment's `Protection` (unprotected for
 DTLS 1.3 epoch 0 and DTLS 1.2 epoch 0); call
 `Reassembler::refuse_unprotected` as soon as every message the peer may
 still send is protected (a DTLS 1.3 server once it has the last
-ClientHello, a DTLS 1.3 client once ServerHello was delivered, a DTLS 1.2
-endpoint once the peer's ChangeCipherSpec arrived); take the implicit
+ClientHello; a DTLS 1.3 client once a ServerHello that is not a
+HelloRetryRequest was delivered; a DTLS 1.2 endpoint once its state
+machine accepts the peer's ChangeCipherSpec, that is after every earlier
+message of the peer's flight was popped, never on the mere arrival of a
+ChangeCipherSpec record, which is unprotected and may be forged or
+reordered); take the implicit
 acknowledgement of our flight from `has_started` (protected fragments)
 or, for an unprotected peer flight, from the first message `pop`
 delivers, never from an unprotected fragment alone; acknowledge a record

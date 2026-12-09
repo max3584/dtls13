@@ -143,14 +143,14 @@ fn raw(r: &mut Reassembler, data: &[u8]) {
         } else {
             Protection::Unprotected
         };
-        let before = r.buffered_bytes();
+        let before = (r.buffered_bytes(), r.messages());
         match r.push(&f, protection) {
             Ok(_) => {}
             Err(e) => {
                 // an unprotected fragment is never fatal
                 assert!(protection == Protection::Protected || e.is_drop(), "{e}");
-                // a refused fragment adds nothing
-                assert!(r.buffered_bytes() <= before);
+                // a refused fragment changes nothing
+                assert_eq!((r.buffered_bytes(), r.messages()), before);
             }
         }
         check(r);

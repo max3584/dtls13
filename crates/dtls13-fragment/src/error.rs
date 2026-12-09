@@ -31,8 +31,10 @@ pub enum UnprotectedReject {
     TooLarge,
     /// It reaches past the end of its message.
     OutOfRange,
-    /// It disagrees with the bytes, length or type received before for
-    /// its message.
+    /// It is an empty fragment that disagrees with the length or type
+    /// received before for its message: it carries nothing that could
+    /// replace them. (A non-empty unprotected fragment that disagrees
+    /// replaces the unprotected message instead.)
     Inconsistent,
     /// Its message already has bytes from protected records.
     ProtectedMessage,
@@ -101,9 +103,6 @@ pub enum FragmentError {
         message_seq: u16,
         /// Why.
         reason: UnprotectedReject,
-        /// The message's buffered (unprotected) bytes were discarded too,
-        /// because the two disagreed and either may be the forgery.
-        slot_discarded: bool,
     },
     /// Buffering the fragment would pass a memory limit
     /// ([`ReassemblyLimits::max_buffered_bytes`](crate::ReassemblyLimits::max_buffered_bytes)
@@ -251,15 +250,9 @@ impl fmt::Display for FragmentError {
             Self::UnprotectedRejected {
                 message_seq,
                 reason,
-                slot_discarded,
             } => write!(
                 f,
-                "unprotected fragment of handshake message {message_seq} refused ({reason:?}{})",
-                if *slot_discarded {
-                    ", message discarded"
-                } else {
-                    ""
-                }
+                "unprotected fragment of handshake message {message_seq} refused ({reason:?})"
             ),
             Self::BufferLimit { needed, available } => write!(
                 f,
@@ -319,7 +312,6 @@ mod tests {
             FragmentError::UnprotectedRejected {
                 message_seq: 1,
                 reason: UnprotectedReject::Inconsistent,
-                slot_discarded: true,
             },
             FragmentError::TooFarAhead {
                 message_seq: 9,

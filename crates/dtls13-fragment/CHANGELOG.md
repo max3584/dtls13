@@ -17,9 +17,10 @@ the rules in docs/DESIGN.md ("Library hygiene").
 - `Protection`: each fragment says whether its record was authenticated.
   Unprotected fragments (DTLS 1.3 epoch 0, DTLS 1.2 before Finished) are
   only ever dropped (`UnprotectedRejected`), never fatal; they never
-  override protected bytes, conflicting unprotected data is discarded so
-  that retransmissions can refill it, protected messages evict
-  unprotected ones when room is short, `has_started` counts protected
+  override protected bytes, a newer unprotected version of a message
+  replaces a disagreeing older one (last writer wins), protected messages
+  evict unprotected ones and unprotected messages evict unprotected ones
+  farther ahead when room is short, `has_started` counts protected
   fragments only, and `refuse_unprotected` shuts unprotected fragments out
   once every remaining message is protected.
 - `ReassemblyLimits`: per-type message limits (ClientHello 8 KiB,

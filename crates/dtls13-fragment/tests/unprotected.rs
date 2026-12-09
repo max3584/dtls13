@@ -8,7 +8,7 @@ mod common;
 use common::{body, piece};
 use dtls13_codec::{HandshakeFragment, HandshakeType};
 use dtls13_fragment::{
-    Disposition, FragmentError, Protection, Push, Reassembler, ReassemblyLimits, UnprotectedReject,
+    FragmentError, Protection, Push, Reassembler, ReassemblyLimits, UnprotectedReject,
 };
 
 const CERT: HandshakeType = HandshakeType::CERTIFICATE;
@@ -25,32 +25,46 @@ fn forged(seq: u16, length: u32) -> HandshakeFragment<'static> {
     }
 }
 
-/// The reviewer's probe: a forged first fragment fixed the length, and the
-/// genuine message then ended the connection with InconsistentLength.
+/// The first review's probe: a forged first fragment fixed the length,
+/// and the genuine message then ended the connection with
+/// InconsistentLength. Now the genuine message replaces the forgery.
 #[test]
 fn forged_first_fragment_does_not_kill_an_unprotected_message() {
     let mut r = Reassembler::starting_at(ReassemblyLimits::default(), 1).unwrap();
     let genuine = body(500, 1);
     r.push(&forged(1, 1), U).unwrap();
-    let e = r.push(&piece(CERT, 1, &genuine, 0, 500), U).unwrap_err();
     assert_eq!(
-        e,
-        FragmentError::UnprotectedRejected {
-            message_seq: 1,
-            reason: UnprotectedReject::Inconsistent,
-            slot_discarded: true,
-        }
-    );
-    assert_eq!(e.disposition(), Disposition::Drop);
-    assert_eq!(e.alert(), None);
-    assert!(r.is_empty(), "the disputed message is discarded");
-    // the peer's retransmission refills it
-    assert!(
-        r.push(&piece(CERT, 1, &genuine, 0, 500), U)
-            .unwrap()
-            .is_buffered()
+        r.push(&piece(CERT, 1, &genuine, 0, 500), U),
+        Ok(Push::Buffered {
+            new_bytes: true,
+            complete: true,
+            out_of_order: false
+        })
     );
     assert_eq!(r.pop().unwrap().body, genuine);
+}
+
+/// The second review's probe: a forger sending one forgery before every
+/// genuine copy of an unfragmented ServerHello kept it from ever being
+/// delivered when a conflict discarded both. Last writer wins: the first
+/// genuine copy is delivered.
+#[test]
+fn a_forgery_before_every_copy_does_not_block_a_single_fragment_message() {
+    let mut r = Reassembler::starting_at(ReassemblyLimits::default(), 1).unwrap();
+    let sh = body(120, 3);
+    let mut delivered = None;
+    for round in 0..8 {
+        r.push(&forged(1, 900), U).unwrap();
+        let f = HandshakeFragment::unfragmented(HandshakeType::SERVER_HELLO, 1, &sh);
+        r.push(&f, U).unwrap();
+        if let Some(m) = r.pop() {
+            delivered = Some((round, m));
+            break;
+        }
+    }
+    let (round, m) = delivered.expect("delivered");
+    assert_eq!(round, 0);
+    assert_eq!((m.msg_type, m.body), (HandshakeType::SERVER_HELLO, sh));
 }
 
 /// The same probe when the genuine message is protected: it replaces the
@@ -69,56 +83,65 @@ fn protected_fragment_replaces_unprotected_bytes() {
     assert_eq!(r.pop().unwrap().body, genuine);
 }
 
-/// Every check that is fatal for a protected fragment is a drop for an
-/// unprotected one; conflicting unprotected data discards the message.
+/// A disagreeing unprotected fragment replaces an unprotected message
+/// (either may be forged; the newer wins); one that is out of range or
+/// too long is dropped and the message stays.
 #[test]
-fn unprotected_conflicts_are_drops() {
+fn unprotected_conflicts_replace_and_bad_ones_are_drops() {
     let b = body(100, 2);
     let mut changed = b.clone();
     changed[10] ^= 1;
-    let cases: [(HandshakeFragment<'_>, UnprotectedReject, bool); 4] = [
-        (
-            piece(CERT, 0, &changed, 0, 20),
-            UnprotectedReject::Inconsistent,
-            true,
-        ),
-        (
-            piece(HandshakeType::FINISHED, 0, &b, 0, 20),
-            UnprotectedReject::Inconsistent,
-            true,
-        ),
+    for f in [
+        piece(CERT, 0, &changed, 0, 20),
+        piece(HandshakeType::FINISHED, 0, &b, 0, 20),
+        HandshakeFragment {
+            length: 300,
+            ..piece(CERT, 0, &b, 0, 20)
+        },
+    ] {
+        let mut r = Reassembler::new(ReassemblyLimits::default()).unwrap();
+        r.push(&piece(CERT, 0, &b, 0, 50), U).unwrap();
+        assert!(r.push(&f, U).unwrap().is_buffered());
+        assert_eq!(r.buffered_bytes(), f.length as usize, "replaced");
+    }
+    let drops: [(HandshakeFragment<'_>, UnprotectedReject); 3] = [
         (
             HandshakeFragment {
                 fragment_offset: 99,
                 ..piece(CERT, 0, &b, 0, 20)
             },
             UnprotectedReject::OutOfRange,
-            false,
         ),
         (
             HandshakeFragment {
                 length: 1 << 20,
-                message_seq: 1,
                 ..piece(CERT, 0, &b, 0, 20)
             },
             UnprotectedReject::TooLarge,
-            false,
+        ),
+        (
+            HandshakeFragment {
+                length: 7,
+                fragment: &[],
+                ..piece(CERT, 0, &b, 0, 20)
+            },
+            UnprotectedReject::Inconsistent,
         ),
     ];
-    for (f, reason, discarded) in cases {
+    for (f, reason) in drops {
         let mut r = Reassembler::new(ReassemblyLimits::default()).unwrap();
         r.push(&piece(CERT, 0, &b, 0, 50), U).unwrap();
+        let snapshot = format!("{r:?}");
         let e = r.push(&f, U).unwrap_err();
         assert!(e.is_drop(), "{e}");
         assert_eq!(
             e,
             FragmentError::UnprotectedRejected {
-                message_seq: f.message_seq,
-                reason,
-                slot_discarded: discarded,
+                message_seq: 0,
+                reason
             }
         );
-        assert_eq!(r.is_empty(), discarded);
+        assert_eq!(format!("{r:?}"), snapshot, "a drop changes nothing");
     }
     // the same conflicts between protected fragments stay fatal (RFC 9147 §5.5)
     let mut r = Reassembler::new(ReassemblyLimits::default()).unwrap();
@@ -144,7 +167,6 @@ fn unprotected_fragments_do_not_touch_protected_messages() {
             Err(FragmentError::UnprotectedRejected {
                 message_seq: 0,
                 reason: UnprotectedReject::ProtectedMessage,
-                slot_discarded: false,
             })
         );
     }
@@ -236,7 +258,6 @@ fn refuse_unprotected() {
         Err(FragmentError::UnprotectedRejected {
             message_seq: 1,
             reason: UnprotectedReject::Refused,
-            slot_discarded: false,
         })
     );
     let genuine = body(20, 1);
@@ -253,20 +274,85 @@ fn old_unprotected() {
 }
 
 /// The residual risk for an all-unprotected exchange (DTLS 1.2 before
-/// Finished): a forger that races every retransmission can delay the
-/// message until the handshake deadline, but never end the connection, and
-/// the message completes as soon as one copy arrives undisturbed.
+/// ChangeCipherSpec): a forger that slips a forgery between every two
+/// genuine fragments of a multi-fragment message can delay it until the
+/// handshake deadline, but never end the connection, and the message
+/// completes as soon as its fragments arrive without a forgery between
+/// them.
 #[test]
 fn racing_forgeries_only_delay() {
     let mut r = Reassembler::new(ReassemblyLimits::default()).unwrap();
     let genuine = body(300, 7);
     for _ in 0..5 {
+        r.push(&piece(CERT, 0, &genuine, 0, 150), U).unwrap();
         r.push(&forged(0, 1), U).unwrap();
-        let e = r.push(&piece(CERT, 0, &genuine, 0, 150), U).unwrap_err();
-        assert!(e.is_drop());
-        assert!(r.is_empty());
+        r.push(&piece(CERT, 0, &genuine, 150, 150), U).unwrap();
+        assert!(r.pop().is_none());
     }
     r.push(&piece(CERT, 0, &genuine, 0, 150), U).unwrap();
-    r.push(&piece(CERT, 0, &genuine, 150, 150), U).unwrap();
     assert_eq!(r.pop().unwrap().body, genuine);
+}
+
+/// DTLS 1.2: forged messages far ahead fill the ahead budget; a genuine
+/// unprotected message closer to the next one evicts them (farthest
+/// first), and one farther ahead cannot evict closer ones. Nothing changes
+/// on a refusal.
+#[test]
+fn closer_unprotected_messages_evict_farther_ones() {
+    let mut r = Reassembler::new(ReassemblyLimits::default()).unwrap();
+    let sh = HandshakeType::SERVER_HELLO;
+    let big = |seq| HandshakeFragment {
+        msg_type: sh,
+        length: 4096,
+        message_seq: seq,
+        fragment_offset: 0,
+        fragment: &[9],
+    };
+    r.push(&big(7), U).unwrap();
+    r.push(&big(8), U).unwrap();
+    assert_eq!(r.ahead_bytes(), 8192);
+    let m2 = body(3000, 4);
+    assert!(
+        r.push(&piece(sh, 2, &m2, 0, 3000), U)
+            .unwrap()
+            .is_buffered()
+    );
+    assert_eq!(r.messages(), 2, "message 8 was evicted, 7 kept");
+    assert_eq!(r.ahead_bytes(), 4096 + 3000);
+    // message 8 again: only messages farther than 8 may go, and there are none
+    let before = format!("{r:?}");
+    assert!(matches!(
+        r.push(&big(8), U),
+        Err(FragmentError::BufferLimit { .. })
+    ));
+    assert_eq!(format!("{r:?}"), before);
+}
+
+/// Errors leave everything as it was (third review): a protected fragment
+/// that does not fit does not remove the unprotected message it would have
+/// replaced, and an empty protected fragment erases nothing.
+#[test]
+fn refused_protected_fragments_change_nothing() {
+    let mut r = Reassembler::new(ReassemblyLimits::default()).unwrap();
+    let a = body(4096, 1);
+    let c = body(4000, 2);
+    r.push(&piece(HandshakeType::SERVER_HELLO, 1, &a, 0, 4096), P)
+        .unwrap();
+    r.push(&piece(HandshakeType::SERVER_HELLO, 2, &c, 0, 4000), P)
+        .unwrap();
+    r.push(&forged(3, 10), U).unwrap();
+    let before = format!("{r:?}");
+    // a protected message 3 of 200 bytes: 8096 + 200 > 8192 even without the forgery
+    let p3 = body(200, 3);
+    assert!(matches!(
+        r.push(&piece(CERT, 3, &p3, 0, 200), P),
+        Err(FragmentError::BufferLimit { .. })
+    ));
+    assert_eq!(format!("{r:?}"), before);
+    let empty = HandshakeFragment {
+        fragment: &[],
+        ..piece(CERT, 3, &p3, 0, 200)
+    };
+    assert!(r.push(&empty, P).is_ok());
+    assert_eq!(format!("{r:?}"), before);
 }

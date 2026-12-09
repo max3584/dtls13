@@ -400,8 +400,13 @@ impl Reassembler {
     /// any message whose bytes are all unprotected. Call it when every
     /// message the peer may still send is protected: a DTLS 1.3 server
     /// once it has the last ClientHello (all later client messages are in
-    /// epoch 2 and up), a DTLS 1.3 client once ServerHello was delivered,
-    /// a DTLS 1.2 endpoint once the peer's ChangeCipherSpec arrived.
+    /// epoch 2 and up); a DTLS 1.3 client once a ServerHello that is not a
+    /// HelloRetryRequest was delivered (after a HelloRetryRequest the real
+    /// ServerHello is still unprotected); a DTLS 1.2 endpoint once its
+    /// state machine accepts the peer's ChangeCipherSpec, that is after
+    /// every earlier message of the peer's flight was popped (a
+    /// ChangeCipherSpec record is itself unprotected and may be forged or
+    /// arrive early, so its mere arrival is not enough).
     /// Without it a forged unprotected message that completes before the
     /// genuine protected one would be delivered.
     pub fn refuse_unprotected(&mut self) {
@@ -427,9 +432,12 @@ impl Reassembler {
     /// one would be fatal, and also when the message already has
     /// protected bytes. If an unprotected fragment disagrees with a
     /// message whose bytes are all unprotected, either one may be forged:
-    /// the message is discarded, so that retransmissions refill it. A
-    /// protected fragment replaces a message whose bytes are all
-    /// unprotected, and may evict unprotected messages to find room.
+    /// the newer one replaces the message (last writer wins), so a genuine
+    /// retransmission always displaces a forgery. A protected fragment
+    /// replaces a message whose bytes are all unprotected. To find room, a
+    /// protected message may evict any unprotected message and an
+    /// unprotected message the unprotected messages farther ahead of it.
+    /// Every error leaves the reassembler as it was.
     pub fn push(
         &mut self,
         frag: &HandshakeFragment<'_>,
@@ -440,14 +448,12 @@ impl Reassembler {
         if u32::from(seq) < self.next {
             return Ok(Push::Old { message_seq: seq });
         }
-        let reject =
-            |reason: UnprotectedReject, slot_discarded: bool| FragmentError::UnprotectedRejected {
-                message_seq: seq,
-                reason,
-                slot_discarded,
-            };
+        let reject = |reason: UnprotectedReject| FragmentError::UnprotectedRejected {
+            message_seq: seq,
+            reason,
+        };
         if !protected && self.protected_only {
-            return Err(reject(UnprotectedReject::Refused, false));
+            return Err(reject(UnprotectedReject::Refused));
         }
         let length = frag.length as usize;
         let start = frag.fragment_offset as usize;
@@ -458,7 +464,7 @@ impl Reassembler {
             return Err(if protected {
                 FragmentError::FragmentOutOfRange { message_seq: seq }
             } else {
-                reject(UnprotectedReject::OutOfRange, false)
+                reject(UnprotectedReject::OutOfRange)
             });
         };
         let ahead = u32::from(seq).saturating_sub(self.next);
@@ -469,18 +475,13 @@ impl Reassembler {
             });
         }
         let out_of_order_from = |prefix: usize| ahead != 0 || start > prefix;
-        if let Some((at, slot)) = self
-            .slots
-            .iter_mut()
-            .enumerate()
-            .find(|(_, s)| s.seq == seq)
-        {
+        // an unprotected message this fragment replaces, if it succeeds
+        let mut replaces: Option<u16> = None;
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.seq == seq) {
             match (slot.protected, protected) {
-                (true, false) => return Err(reject(UnprotectedReject::ProtectedMessage, false)),
-                (false, true) => {
-                    // authenticated bytes win over unauthenticated ones
-                    self.slots.remove(at);
-                }
+                (true, false) => return Err(reject(UnprotectedReject::ProtectedMessage)),
+                // authenticated bytes win over unauthenticated ones
+                (false, true) => replaces = Some(seq),
                 _ => {
                     let result = if slot.msg_type != frag.msg_type {
                         Err(FragmentError::InconsistentType { message_seq: seq })
@@ -494,34 +495,50 @@ impl Reassembler {
                             out_of_order,
                         })
                     };
-                    return match result {
-                        Err(e) if e.is_fatal() && !protected => {
-                            // one of the two is forged, and nothing says which
-                            self.slots.remove(at);
-                            Err(reject(UnprotectedReject::Inconsistent, true))
-                        }
-                        other => other,
-                    };
+                    match result {
+                        // two unprotected versions disagree, and either may be
+                        // forged: the newer one wins, so that a genuine
+                        // retransmission always displaces a forgery
+                        Err(e) if e.is_fatal() && !protected => replaces = Some(seq),
+                        other => return other,
+                    }
                 }
             }
         }
-        match self.check_new_message(frag, ahead) {
-            Ok(()) => {}
-            Err(FragmentError::MessageTooLarge { .. }) if !protected => {
-                return Err(reject(UnprotectedReject::TooLarge, false));
-            }
-            Err(FragmentError::BufferLimit { .. }) if protected => {
-                self.evict_unprotected_for(frag, ahead)?;
-            }
-            Err(e) => return Err(e),
-        }
         if start == end && length != 0 {
-            // an empty fragment of a non-empty message carries nothing to keep
+            // an empty fragment of a non-empty message carries nothing to
+            // keep, and replaces nothing
+            if replaces.is_some() && !protected {
+                return Err(reject(UnprotectedReject::Inconsistent));
+            }
             return Ok(Push::Buffered {
                 new_bytes: false,
                 complete: false,
                 out_of_order: out_of_order_from(0),
             });
+        }
+        // room for the new message, as if the replaced one were gone; a
+        // protected message may evict any unprotected one, an unprotected
+        // message only unprotected ones farther ahead (farthest first)
+        let mut gone: Vec<u16> = replaces.into_iter().collect();
+        let mut candidates = self
+            .slots
+            .iter()
+            .rev()
+            .filter(|s| !s.protected && Some(s.seq) != replaces && (protected || s.seq > seq))
+            .map(|s| s.seq);
+        loop {
+            match self.check_new_message_without(frag, ahead, &gone) {
+                Ok(()) => break,
+                Err(FragmentError::MessageTooLarge { .. }) if !protected => {
+                    return Err(reject(UnprotectedReject::TooLarge));
+                }
+                Err(e @ FragmentError::BufferLimit { .. }) => match candidates.next() {
+                    Some(victim) => gone.push(victim),
+                    None => return Err(e),
+                },
+                Err(e) => return Err(e),
+            }
         }
         let mut slot = Slot {
             seq,
@@ -533,6 +550,8 @@ impl Reassembler {
         };
         let new_bytes = insert(&mut slot, start, end, frag.fragment)?;
         let complete = slot.complete;
+        // every check passed: only now does anything change
+        self.slots.retain(|s| !gone.contains(&s.seq));
         let at = self.slots.partition_point(|s| s.seq < seq);
         self.slots.insert(at, slot);
         Ok(Push::Buffered {
@@ -542,46 +561,8 @@ impl Reassembler {
         })
     }
 
-    /// Makes room for a protected message by discarding unprotected
-    /// messages, the farthest ahead first. Fails with the last
-    /// `BufferLimit` if that is not enough (and then discards nothing).
-    fn evict_unprotected_for(
-        &mut self,
-        frag: &HandshakeFragment<'_>,
-        ahead: u32,
-    ) -> Result<(), FragmentError> {
-        let mut victims: Vec<u16> = Vec::new();
-        let mut candidates = self
-            .slots
-            .iter()
-            .rev()
-            .filter(|s| !s.protected)
-            .map(|s| s.seq);
-        loop {
-            match self.check_new_message_without(frag, ahead, &victims) {
-                Ok(()) => break,
-                Err(e) => match candidates.next() {
-                    Some(seq) => victims.push(seq),
-                    None => return Err(e),
-                },
-            }
-        }
-        self.slots.retain(|s| !victims.contains(&s.seq));
-        Ok(())
-    }
-
-    /// Checks that a new message may be buffered: its length limit and
-    /// the memory bounds.
-    fn check_new_message(
-        &self,
-        frag: &HandshakeFragment<'_>,
-        ahead: u32,
-    ) -> Result<(), FragmentError> {
-        self.check_new_message_without(frag, ahead, &[])
-    }
-
-    /// [`check_new_message`](Self::check_new_message) as if the messages
-    /// `without` were gone.
+    /// Checks that a new message may be buffered (its length limit and the
+    /// memory bounds) as if the messages `without` were gone.
     fn check_new_message_without(
         &self,
         frag: &HandshakeFragment<'_>,
