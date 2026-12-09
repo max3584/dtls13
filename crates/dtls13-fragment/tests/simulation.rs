@@ -17,16 +17,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{Rng, body};
-use dtls13_codec::{Ack, Decode, HandshakeType, Reader, RecordNumber, handshake_fragments};
+use dtls13_codec::{
+    Ack, Decode, Encode, HandshakeFragment, HandshakeType, Reader, RecordNumber,
+    handshake_fragments,
+};
 use dtls13_fragment::{
-    AckTracker, Flight, FlightConfig, Push, Reassembler, ReassemblyLimits, RetransmitTimer,
-    SendSequence, TimerAction, TimerConfig,
+    AckTracker, Flight, FlightConfig, Protection, Push, Reassembler, ReassemblyLimits,
+    RetransmitTimer, SendSequence, TimerAction, TimerConfig,
 };
 
 #[derive(Clone, Debug)]
 enum Kind {
     Handshake,
     Ack,
+    /// A forged unprotected handshake record from an off-path attacker
+    /// (review of PR #7): it must never end or stall the exchange.
+    Forged,
 }
 
 #[derive(Clone, Debug)]
@@ -170,12 +176,25 @@ impl Endpoint {
                 }
                 false
             }
+            Kind::Forged => {
+                for frag in handshake_fragments(&rec.payload) {
+                    match self
+                        .reassembler
+                        .push(&frag.unwrap(), Protection::Unprotected)
+                    {
+                        Ok(_) => {}
+                        Err(e) => assert!(e.is_drop(), "{}: forged {e}", self.name),
+                    }
+                }
+                // never acknowledged
+                false
+            }
             Kind::Handshake => {
                 let mut all_buffered = true;
                 let mut any_old = false;
                 let mut out_of_order = false;
                 for frag in handshake_fragments(&rec.payload) {
-                    match self.reassembler.push(&frag.unwrap()) {
+                    match self.reassembler.push(&frag.unwrap(), Protection::Protected) {
                         Ok(Push::Buffered {
                             out_of_order: o, ..
                         }) => out_of_order |= o,
@@ -231,6 +250,7 @@ struct Network {
     rng: Rng,
     loss: u64,
     dup: u64,
+    forge: u64,
     queue: BTreeMap<(Instant, u64), (usize, Record)>,
     n: u64,
 }
@@ -247,6 +267,30 @@ impl Network {
                 self.n += 1;
                 self.queue.insert((now + delay, self.n), (to, r.clone()));
             }
+            if self.rng.chance(self.forge) {
+                // a forged fragment of one of the next few messages
+                let length = self.rng.below(6000) as u32;
+                let offset = self.rng.below(u64::from(length) + 1) as u32;
+                let data = vec![0x5a; (self.rng.below(200) as u32).min(length - offset) as usize];
+                let frag = HandshakeFragment {
+                    msg_type: HandshakeType(self.rng.below(25) as u8),
+                    length,
+                    message_seq: self.rng.below(6) as u16,
+                    fragment_offset: offset,
+                    fragment: &data,
+                };
+                let forged = Record {
+                    rn: RecordNumber {
+                        epoch: 0,
+                        sequence_number: self.rng.below(1000),
+                    },
+                    kind: Kind::Forged,
+                    payload: frag.encode_to_vec().unwrap(),
+                };
+                self.n += 1;
+                let at = now + Duration::from_millis(self.rng.below(100));
+                self.queue.insert((at, self.n), (to, forged));
+            }
         }
     }
 }
@@ -261,6 +305,11 @@ fn run(seed: u64) -> [usize; 4] {
         rng: Rng::new(seed ^ 0xabcdef),
         loss: rng.below(40),
         dup: rng.below(15),
+        forge: if seed.is_multiple_of(2) {
+            rng.below(30)
+        } else {
+            0
+        },
         queue: BTreeMap::new(),
         n: 0,
     };
@@ -273,6 +322,12 @@ fn run(seed: u64) -> [usize; 4] {
                 .with_max_message_len(HandshakeType::ENCRYPTED_EXTENSIONS, 5000),
         )
         .unwrap();
+    }
+    if net.forge > 0 {
+        // every message of this exchange is protected
+        for ep in &mut eps {
+            ep.reassembler.refuse_unprotected();
+        }
     }
     let start = Instant::now();
     let mut now = start;
@@ -375,7 +430,8 @@ fn run(seed: u64) -> [usize; 4] {
     assert_eq!(eps[0].received, client_bodies, "seed {seed}");
     for ep in &eps {
         assert!(ep.max_records_in_a_transmission <= 10, "seed {seed}");
-        assert!(ep.reassembler.is_empty());
+        // only forged (unprotected) leftovers may remain
+        assert!(!ep.reassembler.has_started());
     }
     let mut stats = [0; 4];
     for ep in &eps {

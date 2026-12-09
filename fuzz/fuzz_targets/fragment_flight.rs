@@ -21,7 +21,8 @@ const TRACKED: usize = 12;
 struct Model {
     /// Per entry: the body (None for a ChangeCipherSpec) and the acked units.
     entries: Vec<(Option<Vec<u8>>, BTreeSet<usize>)>,
-    /// What `Flight` remembers: (record, entry, start, end); usize::MAX for
+    /// What `Flight` remembers, oldest record first: (record, entry, start,
+    /// end); usize::MAX for
     /// a ChangeCipherSpec, which the model does not follow.
     sent: VecDeque<(RecordNumber, usize, usize, usize)>,
     /// Record numbers sent, for choosing what to acknowledge.
@@ -104,10 +105,14 @@ fuzz_target!(|data: &[u8]| {
                             seq += 1;
                             f.record_sent(rn);
                             for &(i, o, e) in &last {
-                                if m.sent.len() >= TRACKED {
+                                m.sent.push_back((rn, i, o, e));
+                            }
+                            // forgotten whole records, oldest first, past the limit
+                            while m.sent.len() > TRACKED {
+                                let Some(&(old, ..)) = m.sent.front() else { break };
+                                while m.sent.front().is_some_and(|s| s.0 == old) {
                                     m.sent.pop_front();
                                 }
-                                m.sent.push_back((rn, i, o, e));
                             }
                             m.rns.push(rn);
                             last.clear();

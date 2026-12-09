@@ -6,16 +6,19 @@
 //! - [`Reassembler`]: received fragments, in any order, duplicated or
 //!   overlapping (RFC 9147 §5.5: "DTLS implementations MUST be able to
 //!   handle overlapping fragment ranges"), become complete messages in
-//!   `message_seq` order (§5.2). Fragments that disagree on the length,
-//!   the type or a byte are refused (§5.5). Memory is bounded by
-//!   [`ReassemblyLimits`].
+//!   `message_seq` order (§5.2). Each fragment comes with its record's
+//!   [`Protection`]: protected fragments that disagree on the length, the
+//!   type or a byte are a fatal error (§5.5); unprotected ones, which
+//!   anyone can forge, are only ever dropped and never override protected
+//!   data. Memory is bounded by [`ReassemblyLimits`].
 //! - [`Fragmenter`] (pure): a message split into fragments that fit a
 //!   record, without overlap (§5.5, RFC 6347 §4.2.3).
-//! - [`Flight`]: the outgoing flight (§5.7), written record by record
-//!   with at most 10 records per transmission (§5.8.3), retransmitted
-//!   without what the peer acknowledged (§7.2), in the epoch each message
-//!   was first sent in (§4.2.1). DTLS 1.2 flights hold the
-//!   ChangeCipherSpec too and are resent whole (RFC 6347 §4.2.4).
+//! - [`Flight`]: the outgoing flight (§5.7), written record by record,
+//!   retransmitted without what the peer acknowledged (§7.2), in the epoch
+//!   each message was first sent in (§4.2.1). With
+//!   [`FlightConfig::dtls13`], at most 10 records per transmission
+//!   (§5.8.3); with [`FlightConfig::dtls12`], the whole flight every time,
+//!   ChangeCipherSpec included (RFC 6347 §4.2.4).
 //! - [`RetransmitTimer`]: 1 s, doubling to 60 s, a limit on
 //!   retransmissions, 1.5 times a measured round trip, the reset after
 //!   idleness (§5.8.2, RFC 6347 §4.2.4.1), and a rate limit on resends
@@ -44,7 +47,7 @@
 //!
 //! use dtls13_codec::{HandshakeType, RecordNumber, handshake_fragments};
 //! use dtls13_fragment::{
-//!     AckTracker, Flight, FlightConfig, Reassembler, ReassemblyLimits, RetransmitTimer,
+//!     AckTracker, Flight, FlightConfig, Protection, Reassembler, ReassemblyLimits, RetransmitTimer,
 //!     TimerAction, TimerConfig,
 //! };
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -74,7 +77,7 @@
 //! let mut acks = AckTracker::default();
 //! for (rn, payload) in &records[1..] {
 //!     for frag in handshake_fragments(payload) {
-//!         assert!(peer.push(&frag?)?.is_buffered());
+//!         assert!(peer.push(&frag?, Protection::Protected)?.is_buffered());
 //!     }
 //!     acks.record(*rn);
 //! }
@@ -86,7 +89,7 @@
 //! let mut payload = [0u8; 500];
 //! let p = flight.next_record(&mut payload)?.expect("the lost record");
 //! for frag in handshake_fragments(&payload[..p.len]) {
-//!     peer.push(&frag?)?;
+//!     peer.push(&frag?, Protection::Protected)?;
 //! }
 //! assert!(flight.next_record(&mut payload)?.is_none());
 //! assert_eq!(peer.pop().map(|m| m.msg_type), Some(HandshakeType::ENCRYPTED_EXTENSIONS));
@@ -108,7 +111,7 @@
 //! | Messages ahead of the next | 8 ([`DEFAULT_MAX_MESSAGES_AHEAD`]) | RFC 9147 §5.2: "SHOULD queue the message but MAY discard it" |
 //! | Holes in one message | 32 ([`MAX_RANGES_PER_MESSAGE`]) | Bounded bookkeeping |
 //! | `message_seq` | 0 to 65535, never wraps | RFC 9147 §5.2, erratum 8048 |
-//! | Records per transmission | 10 ([`DEFAULT_MAX_RECORDS_PER_TRANSMISSION`]) | RFC 9147 §5.8.3 |
+//! | Records per transmission | 10 for DTLS 1.3 ([`DEFAULT_MAX_RECORDS_PER_TRANSMISSION`]); no cap for DTLS 1.2 | RFC 9147 §5.8.3; RFC 6347 §4.2.4 (no ACKs) |
 //! | Flight | 16 entries, 64 KiB; 256 sent fragments remembered for ACKs | Bounded memory |
 //! | Timer | 1 s initial, doubling, 60 s cap, 100 ms floor, 7 retransmissions | RFC 9147 §5.8.2, RFC 6347 §4.2.4.1, docs/DESIGN.md §5.5 |
 //! | ACK tracker | 64 record numbers ([`DEFAULT_MAX_ACK_RECORDS`]) | docs/DESIGN.md §5.4 |
@@ -139,7 +142,7 @@ mod seq;
 mod timer;
 
 pub use ack::{AckTracker, DEFAULT_MAX_ACK_RECORDS, MAX_RECORDS_PER_ACK};
-pub use error::{Disposition, FragmentError};
+pub use error::{Disposition, FragmentError, UnprotectedReject};
 pub use flight::{
     AckOutcome, DEFAULT_MAX_FLIGHT_BYTES, DEFAULT_MAX_FLIGHT_MESSAGES,
     DEFAULT_MAX_RECORDS_PER_TRANSMISSION, DEFAULT_MAX_TRACKED_FRAGMENTS, Flight, FlightConfig,
@@ -149,8 +152,8 @@ pub use fragmenter::{Fragmenter, Fragments, HANDSHAKE_HEADER_LEN};
 pub use reassembly::{
     DEFAULT_MAX_AHEAD_BYTES, DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_CERTIFICATE_LEN,
     DEFAULT_MAX_CLIENT_HELLO_LEN, DEFAULT_MAX_MESSAGE_LEN, DEFAULT_MAX_MESSAGES_AHEAD,
-    DEFAULT_MAX_SERVER_MESSAGE_LEN, MAX_HANDSHAKE_LEN, MAX_RANGES_PER_MESSAGE, Message, Push,
-    Reassembler, ReassemblyLimits,
+    DEFAULT_MAX_SERVER_MESSAGE_LEN, MAX_HANDSHAKE_LEN, MAX_RANGES_PER_MESSAGE, Message, Protection,
+    Push, Reassembler, ReassemblyLimits,
 };
 pub use seq::SendSequence;
 pub use timer::{

@@ -22,6 +22,25 @@ pub enum Disposition {
     Refused,
 }
 
+/// Why an unprotected fragment was refused
+/// ([`FragmentError::UnprotectedRejected`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UnprotectedReject {
+    /// Its message is longer than the limit for its type.
+    TooLarge,
+    /// It reaches past the end of its message.
+    OutOfRange,
+    /// It disagrees with the bytes, length or type received before for
+    /// its message.
+    Inconsistent,
+    /// Its message already has bytes from protected records.
+    ProtectedMessage,
+    /// Unprotected fragments are no longer accepted
+    /// ([`Reassembler::refuse_unprotected`](crate::Reassembler::refuse_unprotected)).
+    Refused,
+}
+
 /// An error of the fragment layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -70,6 +89,21 @@ pub enum FragmentError {
     FragmentOutOfRange {
         /// The `message_seq` of the message.
         message_seq: u16,
+    },
+    /// An unprotected fragment (see
+    /// [`Protection`](crate::Protection)) was refused where a protected
+    /// one would have been a fatal error, or because its message already
+    /// has protected bytes. Dropped: anyone on the path can forge an
+    /// unprotected record, so it must not end the connection (RFC 6347
+    /// §4.1.2.7, RFC 9147 §4.5.2).
+    UnprotectedRejected {
+        /// The fragment's `message_seq`.
+        message_seq: u16,
+        /// Why.
+        reason: UnprotectedReject,
+        /// The message's buffered (unprotected) bytes were discarded too,
+        /// because the two disagreed and either may be the forgery.
+        slot_discarded: bool,
     },
     /// Buffering the fragment would pass a memory limit
     /// ([`ReassemblyLimits::max_buffered_bytes`](crate::ReassemblyLimits::max_buffered_bytes)
@@ -143,9 +177,10 @@ impl FragmentError {
             | Self::ConflictingBytes { .. }
             | Self::FragmentOutOfRange { .. }
             | Self::AckEpochTooHigh { .. } => Disposition::Fatal,
-            Self::BufferLimit { .. } | Self::TooFragmented { .. } | Self::TooFarAhead { .. } => {
-                Disposition::Drop
-            }
+            Self::BufferLimit { .. }
+            | Self::TooFragmented { .. }
+            | Self::TooFarAhead { .. }
+            | Self::UnprotectedRejected { .. } => Disposition::Drop,
             Self::SequenceExhausted
             | Self::FlightFull
             | Self::BufferTooSmall { .. }
@@ -177,6 +212,7 @@ impl FragmentError {
             Self::BufferLimit { .. }
             | Self::TooFragmented { .. }
             | Self::TooFarAhead { .. }
+            | Self::UnprotectedRejected { .. }
             | Self::SequenceExhausted
             | Self::FlightFull
             | Self::BufferTooSmall { .. }
@@ -211,6 +247,19 @@ impl fmt::Display for FragmentError {
             Self::FragmentOutOfRange { message_seq } => write!(
                 f,
                 "a fragment of handshake message {message_seq} reaches past its end"
+            ),
+            Self::UnprotectedRejected {
+                message_seq,
+                reason,
+                slot_discarded,
+            } => write!(
+                f,
+                "unprotected fragment of handshake message {message_seq} refused ({reason:?}{})",
+                if *slot_discarded {
+                    ", message discarded"
+                } else {
+                    ""
+                }
             ),
             Self::BufferLimit { needed, available } => write!(
                 f,
@@ -267,6 +316,11 @@ mod tests {
                 available: 0,
             },
             FragmentError::TooFragmented { message_seq: 1 },
+            FragmentError::UnprotectedRejected {
+                message_seq: 1,
+                reason: UnprotectedReject::Inconsistent,
+                slot_discarded: true,
+            },
             FragmentError::TooFarAhead {
                 message_seq: 9,
                 next: 0,

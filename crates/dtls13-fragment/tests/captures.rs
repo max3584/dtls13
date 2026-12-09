@@ -8,7 +8,7 @@ mod common;
 
 use common::{Rng, codec_vector};
 use dtls13_codec::{ContentType, HandshakeType, RawRecord, handshake_fragments, records};
-use dtls13_fragment::{Fragmenter, Message, Push, Reassembler, ReassemblyLimits};
+use dtls13_fragment::{Fragmenter, Message, Protection, Push, Reassembler, ReassemblyLimits};
 
 /// The unprotected handshake records of a datagram.
 fn handshake_records(datagram: &[u8]) -> Vec<Vec<u8>> {
@@ -31,7 +31,7 @@ fn reassemble(files: &[&str]) -> Vec<Message> {
     for f in files {
         for rec in handshake_records(&codec_vector(f)) {
             for frag in handshake_fragments(&rec) {
-                let p = r.push(&frag.unwrap()).unwrap();
+                let p = r.push(&frag.unwrap(), Protection::Unprotected).unwrap();
                 assert!(p.is_buffered(), "{f}: {p:?}");
             }
             while let Some(m) = r.pop() {
@@ -69,7 +69,7 @@ fn refragment(msgs: &[Message], seed: u64) {
     for pass in 0..4 {
         let mut dropped = Vec::new();
         for f in pending {
-            match r.push(&f) {
+            match r.push(&f, Protection::Unprotected) {
                 Ok(Push::Buffered { .. } | Push::Old { .. }) => {}
                 Err(e) if e.is_drop() && pass < 3 => dropped.push(f),
                 other => panic!("{other:?}"),

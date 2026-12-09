@@ -12,8 +12,16 @@ the rules in docs/DESIGN.md ("Library hygiene").
   in any order, duplicated or overlapping, become complete messages in
   `message_seq` order (`Message`, with the header bytes the DTLS 1.3 and
   DTLS 1.2 transcripts need). Fragments of delivered messages are reported
-  as `Push::Old`; fragments that disagree on the length, the type or a
-  byte already received are refused (illegal_parameter).
+  as `Push::Old`; protected fragments that disagree on the length, the
+  type or a byte already received are refused (illegal_parameter).
+- `Protection`: each fragment says whether its record was authenticated.
+  Unprotected fragments (DTLS 1.3 epoch 0, DTLS 1.2 before Finished) are
+  only ever dropped (`UnprotectedRejected`), never fatal; they never
+  override protected bytes, conflicting unprotected data is discarded so
+  that retransmissions can refill it, protected messages evict
+  unprotected ones when room is short, `has_started` counts protected
+  fragments only, and `refuse_unprotected` shuts unprotected fragments out
+  once every remaining message is protected.
 - `ReassemblyLimits`: per-type message limits (ClientHello 8 KiB,
   Certificate 16 KiB, 4 KiB for the server's larger messages, 1 KiB
   otherwise), 24 KiB buffered in all with 8 KiB of it for messages past the
@@ -24,7 +32,10 @@ the rules in docs/DESIGN.md ("Library hygiene").
 - `Flight`: the outgoing flight, kept for retransmission (RFC 9147 §5.7,
   §5.8): records written one at a time with fragments of consecutive
   messages of one epoch, retransmissions in the epoch of the original
-  (§4.2.1), at most 10 records per transmission (§5.8.3), acknowledged
+  (§4.2.1), at most 10 records per transmission for DTLS 1.3 (§5.8.3,
+  `FlightConfig::dtls13`, with `round_pending` to send the rest early) and
+  the whole flight every time for DTLS 1.2 (`FlightConfig::dtls12`), ACKs
+  looked up by record number, acknowledged
   fragments left out of later transmissions (§7.2), implicit
   acknowledgement by the peer's next flight, round-trip samples, and the
   DTLS 1.2 ChangeCipherSpec in its place in the flight (RFC 6347 §4.2.4).

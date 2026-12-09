@@ -1,7 +1,7 @@
 //! The outgoing flight: what to send, what to retransmit, and what the peer
 //! acknowledged (RFC 9147 §5.7, §5.8, §7.2; RFC 6347 §4.2.4).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,9 @@ pub struct FlightConfig {
     pub max_bytes: usize,
     /// The most records [`Flight::next_record`] gives per transmission
     /// (RFC 9147 §5.8.3). A transmission that stops at the cap goes on
-    /// with the next one.
+    /// with the next one ([`Flight::round_pending`]). `usize::MAX` sends
+    /// the whole flight at once, as DTLS 1.2 does
+    /// ([`FlightConfig::dtls12`]).
     pub max_records_per_transmission: usize,
     /// The most sent fragments remembered so that an ACK can name them
     /// (RFC 9147 §7.2: "this requires implementations to track which
@@ -43,7 +45,17 @@ pub struct FlightConfig {
 }
 
 impl Default for FlightConfig {
+    /// [`FlightConfig::dtls13`].
     fn default() -> Self {
+        Self::dtls13()
+    }
+}
+
+impl FlightConfig {
+    /// For DTLS 1.3: at most 10 records per transmission (RFC 9147
+    /// §5.8.3); the rest goes out when the peer's ACKs ask for it, or with
+    /// the next transmission.
+    pub const fn dtls13() -> Self {
         Self {
             max_messages: DEFAULT_MAX_FLIGHT_MESSAGES,
             max_bytes: DEFAULT_MAX_FLIGHT_BYTES,
@@ -51,9 +63,17 @@ impl Default for FlightConfig {
             max_tracked_fragments: DEFAULT_MAX_TRACKED_FRAGMENTS,
         }
     }
-}
 
-impl FlightConfig {
+    /// For DTLS 1.2: no cap on records per transmission. DTLS 1.2 has no
+    /// ACKs, so every transmission sends the whole flight (RFC 6347
+    /// §4.2.4: flights "should be viewed as monolithic for the purpose of
+    /// timeout and retransmission").
+    pub const fn dtls12() -> Self {
+        let mut c = Self::dtls13();
+        c.max_records_per_transmission = usize::MAX;
+        c
+    }
+
     /// Checks that every count is at least 1.
     pub fn validate(&self) -> Result<(), FragmentError> {
         if self.max_messages == 0
@@ -94,9 +114,9 @@ pub struct AckOutcome {
     /// have been acknowledged, the implementation MUST cancel all
     /// retransmissions of that flight").
     pub complete: bool,
-    /// The time from the flight's first transmission to this ACK, if the
-    /// ACK acknowledged something new and the flight was never
-    /// retransmitted: a round-trip sample for
+    /// The time from the transmission of the newly acknowledged records to
+    /// this ACK (the shortest, if several), if no byte of the flight was
+    /// sent twice: a round-trip sample for
     /// [`RetransmitTimer::on_rtt_sample`](crate::RetransmitTimer::on_rtt_sample)
     /// (RFC 9147 §5.8.2).
     pub rtt_sample: Option<Duration>,
@@ -221,12 +241,14 @@ impl Entry {
     }
 }
 
+/// A fragment we sent: its entry and range, and when its transmission
+/// began.
 #[derive(Clone, Copy, Debug)]
 struct SentFragment {
-    rn: RecordNumber,
     entry: usize,
     start: usize,
     end: usize,
+    at: Instant,
 }
 
 /// The current outgoing flight, kept for retransmission (RFC 9147 §5.7,
@@ -247,11 +269,12 @@ struct SentFragment {
 /// the current round, at most
 /// [`max_records_per_transmission`](FlightConfig::max_records_per_transmission)
 /// records; a round ends when every unacknowledged byte was sent once, and
-/// the next transmission starts a new round. So a flight longer than the
-/// cap is sent across transmissions and every byte is sent again within
-/// two timeouts even if the peer sends no ACKs (DTLS 1.2, RFC 6347:
-/// "each flight of messages ... should be viewed as monolithic for the
-/// purpose of timeout and retransmission").
+/// the next transmission starts a new round. With the DTLS 1.3 cap of 10
+/// (RFC 9147 §5.8.3) a longer flight is sent across transmissions:
+/// [`round_pending`](Self::round_pending) says when part of the round is
+/// still unsent, and a partial ACK or the next timeout begins the next
+/// transmission. [`FlightConfig::dtls12`] has no cap, so a DTLS 1.2 flight
+/// is sent whole every time (RFC 6347 §4.2.4).
 ///
 /// [`on_ack`](Self::on_ack) (DTLS 1.3) drops acknowledged fragments from
 /// later transmissions (RFC 9147 §7.2); [`acknowledge_all`](Self::acknowledge_all)
@@ -268,12 +291,19 @@ pub struct Flight {
     config: FlightConfig,
     entries: Vec<Entry>,
     bytes: usize,
-    sent: VecDeque<SentFragment>,
+    /// Sent fragments by record number, for ACKs.
+    sent: BTreeMap<RecordNumber, Vec<SentFragment>>,
+    /// The records of `sent`, oldest first, and their fragment count.
+    sent_order: VecDeque<RecordNumber>,
+    sent_fragments: usize,
     /// The fragments of the last payload from `next_record`.
     last_record: Vec<(usize, usize, usize)>,
     records_left: usize,
     transmissions: u32,
-    first_sent: Option<Instant>,
+    /// Rounds begun: 1 while no byte was sent twice.
+    rounds: u32,
+    /// When the current transmission began.
+    transmission_at: Option<Instant>,
 }
 
 impl Flight {
@@ -284,11 +314,14 @@ impl Flight {
             config,
             entries: Vec::new(),
             bytes: 0,
-            sent: VecDeque::new(),
+            sent: BTreeMap::new(),
+            sent_order: VecDeque::new(),
+            sent_fragments: 0,
             last_record: Vec::new(),
             records_left: 0,
             transmissions: 0,
-            first_sent: None,
+            rounds: 0,
+            transmission_at: None,
         })
     }
 
@@ -304,10 +337,13 @@ impl Flight {
         self.entries.clear();
         self.bytes = 0;
         self.sent.clear();
+        self.sent_order.clear();
+        self.sent_fragments = 0;
         self.last_record.clear();
         self.records_left = 0;
         self.transmissions = 0;
-        self.first_sent = None;
+        self.rounds = 0;
+        self.transmission_at = None;
     }
 
     /// The number of entries (messages and ChangeCipherSpec).
@@ -393,9 +429,10 @@ impl Flight {
             return;
         }
         self.transmissions = self.transmissions.saturating_add(1);
-        self.first_sent.get_or_insert(now);
+        self.transmission_at = Some(now);
         self.records_left = self.config.max_records_per_transmission;
-        if self.entries.iter().all(|e| e.pending.is_empty()) {
+        if !self.round_pending() {
+            self.rounds = self.rounds.saturating_add(1);
             for e in &mut self.entries {
                 e.pending = Ranges::complement(&e.acked, e.extent());
             }
@@ -404,7 +441,17 @@ impl Flight {
 
     /// True if the current transmission has more to send.
     pub fn has_pending(&self) -> bool {
-        self.records_left > 0 && self.entries.iter().any(|e| !e.pending.is_empty())
+        self.records_left > 0 && self.round_pending()
+    }
+
+    /// True if part of the current round is neither sent nor acknowledged:
+    /// the last transmission stopped at the record cap. The next
+    /// [`begin_transmission`](Self::begin_transmission) goes on with it
+    /// instead of starting over; a caller may begin one early, for example
+    /// once the first records have left, to send the rest without waiting
+    /// for an ACK or a timeout.
+    pub fn round_pending(&self) -> bool {
+        self.rounds > 0 && self.entries.iter().any(|e| !e.pending.is_empty())
     }
 
     /// Writes the next record's payload of the current transmission into
@@ -525,16 +572,34 @@ impl Flight {
     /// later, or for a record that carried nothing from this flight, it
     /// does nothing.
     pub fn record_sent(&mut self, rn: RecordNumber) {
+        let Some(at) = self.transmission_at else {
+            self.last_record.clear();
+            return;
+        };
+        if self.last_record.is_empty() {
+            return;
+        }
+        let frags = self.sent.entry(rn).or_default();
+        if frags.is_empty() {
+            self.sent_order.push_back(rn);
+        }
         for (entry, start, end) in self.last_record.drain(..) {
-            if self.sent.len() >= self.config.max_tracked_fragments {
-                self.sent.pop_front();
-            }
-            self.sent.push_back(SentFragment {
-                rn,
+            frags.push(SentFragment {
                 entry,
                 start,
                 end,
+                at,
             });
+            self.sent_fragments = self.sent_fragments.saturating_add(1);
+        }
+        // forget the oldest records past the limit
+        while self.sent_fragments > self.config.max_tracked_fragments {
+            let Some(old) = self.sent_order.pop_front() else {
+                break;
+            };
+            if let Some(v) = self.sent.remove(&old) {
+                self.sent_fragments = self.sent_fragments.saturating_sub(v.len());
+            }
         }
     }
 
@@ -572,23 +637,29 @@ impl Flight {
             });
         }
         let mut newly_acked = false;
+        let mut rtt_sample: Option<Duration> = None;
         for rn in records {
-            for s in self.sent.iter().filter(|s| s.rn == rn) {
+            let Some(frags) = self.sent.get(&rn) else {
+                continue;
+            };
+            for s in frags {
                 let Some(e) = self.entries.get_mut(s.entry) else {
                     continue;
                 };
                 let before = e.acked.total();
                 e.acked.add(s.start, s.end);
                 e.pending.remove(s.start, s.end);
-                newly_acked |= e.acked.total() != before;
+                if e.acked.total() != before {
+                    newly_acked = true;
+                    let rtt = now.saturating_duration_since(s.at);
+                    rtt_sample = Some(rtt_sample.map_or(rtt, |r| r.min(rtt)));
+                }
             }
         }
-        let rtt_sample = match self.first_sent {
-            Some(t) if newly_acked && self.transmissions == 1 => {
-                Some(now.saturating_duration_since(t))
-            }
-            _ => None,
-        };
+        if self.rounds != 1 {
+            // a byte was sent twice: the sample would be ambiguous
+            rtt_sample = None;
+        }
         Ok(AckOutcome {
             newly_acked,
             complete: self.is_fully_acked(),

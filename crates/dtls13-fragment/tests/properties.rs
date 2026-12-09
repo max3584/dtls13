@@ -12,7 +12,7 @@ use dtls13_codec::{
     handshake_fragments,
 };
 use dtls13_fragment::{
-    AckTracker, Flight, FlightConfig, FragmentError, Fragmenter, Push, Reassembler,
+    AckTracker, Flight, FlightConfig, FragmentError, Fragmenter, Protection, Push, Reassembler,
     ReassemblyLimits, RetransmitTimer, TimerAction, TimerConfig,
 };
 use proptest::prelude::*;
@@ -61,7 +61,7 @@ proptest! {
         rng.shuffle(&mut ranges);
         let mut r = Reassembler::new(ReassemblyLimits::default()).unwrap();
         for &(a, b) in &ranges {
-            let p = r.push(&piece(CERT, 0, &msg, a, b - a)).unwrap();
+            let p = r.push(&piece(CERT, 0, &msg, a, b - a), Protection::Protected).unwrap();
             prop_assert!(p.is_buffered());
         }
         let m = r.pop().unwrap();
@@ -83,7 +83,7 @@ proptest! {
         Rng::new(seed).shuffle(&mut ranges);
         let mut r = Reassembler::new(ReassemblyLimits::default()).unwrap();
         for &(a, b) in &ranges {
-            let p = r.push(&piece(CERT, 0, &msg, a, b - a)).unwrap();
+            let p = r.push(&piece(CERT, 0, &msg, a, b - a), Protection::Protected).unwrap();
             let incomplete = matches!(p, Push::Buffered { complete: false, .. });
             prop_assert!(incomplete);
         }
@@ -112,7 +112,7 @@ proptest! {
         let mut out = Vec::new();
         for &(i, a, b) in &all {
             let seq = start + i as u16;
-            r.push(&piece(HandshakeType::FINISHED, seq, &msgs[i], a, b - a)).unwrap();
+            r.push(&piece(HandshakeType::FINISHED, seq, &msgs[i], a, b - a), Protection::Protected).unwrap();
             while let Some(m) = r.pop() {
                 out.push(m);
             }
@@ -123,6 +123,63 @@ proptest! {
             prop_assert_eq!(&m.body, &msgs[i]);
         }
         prop_assert_eq!(r.next_seq(), u32::from(start) + msgs.len() as u32);
+    }
+
+    /// Forged unprotected fragments mixed into genuine protected ones
+    /// (review of PR #7): nothing is fatal, the genuine pushes all succeed,
+    /// the memory bounds hold, and the genuine messages come out unchanged.
+    /// Forgeries target messages already started in protected records, or
+    /// messages past the genuine ones (a forged message that completes
+    /// before the genuine one starts is what `refuse_unprotected` is for).
+    #[test]
+    fn forged_unprotected_fragments_never_override_protected_ones(
+        msgs in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 1..800), 1..5),
+        cuts in proptest::collection::vec(any::<usize>(), 0..8),
+        forged in proptest::collection::vec((0u16..8, 0u32..20_000, 0u32..20_000, 0usize..300, any::<u8>()), 0..40),
+        seed in any::<u64>(),
+    ) {
+        let mut genuine = Vec::new();
+        for (i, m) in msgs.iter().enumerate() {
+            for (a, b) in partition(m.len(), &cuts) {
+                genuine.push((i, a, b));
+            }
+        }
+        let mut rng = Rng::new(seed);
+        rng.shuffle(&mut genuine);
+        let mut r = Reassembler::new(ReassemblyLimits::default()).unwrap();
+        let mut started = BTreeSet::new();
+        let mut forged = forged.into_iter();
+        let mut out = Vec::new();
+        for &(i, a, b) in &genuine {
+            let p = r.push(&piece(HandshakeType::FINISHED, i as u16, &msgs[i], a, b - a), Protection::Protected);
+            prop_assert!(p.is_ok(), "{:?}", p);
+            started.insert(i as u16);
+            if rng.chance(50) && let Some((seq, length, offset, len, fill)) = forged.next() {
+                let data = vec![fill; len];
+                let target = if seq as usize >= msgs.len() || started.contains(&seq) { seq } else { msgs.len() as u16 + seq };
+                let f = HandshakeFragment {
+                    msg_type: HandshakeType(fill % 30),
+                    length,
+                    message_seq: target,
+                    fragment_offset: offset,
+                    fragment: &data,
+                };
+                match r.push(&f, Protection::Unprotected) {
+                    Ok(_) => {}
+                    Err(e) => prop_assert!(e.is_drop(), "{}", e),
+                }
+            }
+            prop_assert!(r.buffered_bytes() <= 24 * 1024);
+            while let Some(m) = r.pop() {
+                if usize::from(m.message_seq) < msgs.len() {
+                    out.push(m);
+                }
+            }
+        }
+        prop_assert_eq!(out.len(), msgs.len());
+        for (i, m) in out.iter().enumerate() {
+            prop_assert_eq!(&m.body, &msgs[i]);
+        }
     }
 
     /// An overlap that changes a byte is refused with ConflictingBytes at
@@ -139,15 +196,15 @@ proptest! {
         let a = a % len;
         let b = a + 1 + b % (len - a);
         let mut r = Reassembler::new(ReassemblyLimits::default()).unwrap();
-        r.push(&piece(CERT, 0, &msg, a, b - a)).unwrap();
+        r.push(&piece(CERT, 0, &msg, a, b - a), Protection::Protected).unwrap();
         let at = a + at % (b - a);
         let mut forged = msg.clone();
         forged[at] ^= flip;
         prop_assert_eq!(
-            r.push(&piece(CERT, 0, &forged, 0, len)),
+            r.push(&piece(CERT, 0, &forged, 0, len), Protection::Protected),
             Err(FragmentError::ConflictingBytes { message_seq: 0, offset: at })
         );
-        r.push(&piece(CERT, 0, &msg, 0, len)).unwrap();
+        r.push(&piece(CERT, 0, &msg, 0, len), Protection::Protected).unwrap();
         prop_assert_eq!(r.pop().unwrap().body, msg);
     }
 
@@ -186,7 +243,7 @@ proptest! {
                 fragment_offset: offset,
                 fragment: &fill_data,
             };
-            let _ = r.push(&f);
+            let _ = r.push(&f, Protection::Protected);
             prop_assert!(r.buffered_bytes() <= max_buffered);
             prop_assert!(r.ahead_bytes() <= ahead);
             prop_assert!(r.messages() <= 5);
@@ -235,7 +292,7 @@ proptest! {
         acked in proptest::collection::vec(any::<bool>(), 0..400),
     ) {
         let mut cfg = FlightConfig::default();
-        cfg.max_records_per_transmission = 10_000;
+        cfg.max_records_per_transmission = usize::MAX;
         cfg.max_tracked_fragments = 10_000;
         let mut f = Flight::new(cfg).unwrap();
         let bodies: Vec<Vec<u8>> = lens.iter().enumerate().map(|(i, &l)| common::body(l, i as u8)).collect();
@@ -417,7 +474,7 @@ fn flight_to_reassembler_with_loss() {
                 }
                 for frag in handshake_fragments(&buf[..p.len]) {
                     // buffered, or old (delivered already, then resent)
-                    r.push(&frag.unwrap()).unwrap();
+                    r.push(&frag.unwrap(), Protection::Protected).unwrap();
                 }
                 acks.record(rn);
             }
@@ -454,7 +511,7 @@ fn encoded_fragments_match_the_reassembled_header() {
         .fragments(CERT, 7, &msg)
         .unwrap()
     {
-        r.push(&f).unwrap();
+        r.push(&f, Protection::Protected).unwrap();
     }
     let m = r.pop().unwrap();
     let mut rebuilt = m.dtls12_header().to_vec();

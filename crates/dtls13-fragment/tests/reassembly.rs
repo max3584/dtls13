@@ -7,7 +7,7 @@ use common::{body, piece};
 use dtls13_codec::{AlertDescription, HandshakeFragment, HandshakeType};
 use dtls13_fragment::{
     DEFAULT_MAX_AHEAD_BYTES, DEFAULT_MAX_BUFFERED_BYTES, DEFAULT_MAX_MESSAGES_AHEAD, Disposition,
-    FragmentError, MAX_HANDSHAKE_LEN, Push, Reassembler, ReassemblyLimits,
+    FragmentError, MAX_HANDSHAKE_LEN, Protection, Push, Reassembler, ReassemblyLimits,
 };
 
 const CERT: HandshakeType = HandshakeType::CERTIFICATE;
@@ -33,15 +33,14 @@ fn unfragmented_messages_in_order() {
     let a = body(40, 1);
     let b = body(0, 2);
     assert_eq!(
-        r.push(&piece(CERT, 0, &a, 0, 40)),
+        r.push(&piece(CERT, 0, &a, 0, 40), Protection::Protected),
         Ok(buffered(true, true, false))
     );
     assert_eq!(
-        r.push(&HandshakeFragment::unfragmented(
-            HandshakeType::SERVER_HELLO_DONE,
-            1,
-            &b
-        )),
+        r.push(
+            &HandshakeFragment::unfragmented(HandshakeType::SERVER_HELLO_DONE, 1, &b),
+            Protection::Protected
+        ),
         Ok(buffered(true, true, true))
     );
     let m = r.pop().unwrap();
@@ -66,14 +65,17 @@ fn later_messages_wait_for_the_earlier_ones() {
     for seq in [3u16, 1, 2] {
         let b = &bodies[usize::from(seq)];
         assert_eq!(
-            r.push(&piece(FIN, seq, b, 0, b.len())),
+            r.push(&piece(FIN, seq, b, 0, b.len()), Protection::Protected),
             Ok(buffered(true, true, true))
         );
         assert_eq!(r.pop(), None);
     }
     assert_eq!(r.messages(), 3);
-    r.push(&piece(FIN, 0, &bodies[0], 0, bodies[0].len()))
-        .unwrap();
+    r.push(
+        &piece(FIN, 0, &bodies[0], 0, bodies[0].len()),
+        Protection::Protected,
+    )
+    .unwrap();
     for (seq, b) in bodies.iter().enumerate() {
         let m = r.pop().unwrap();
         assert_eq!(m.message_seq as usize, seq);
@@ -89,7 +91,7 @@ fn delivered_messages_are_old() {
     let b = body(10, 0);
     for seq in [0, 4] {
         assert_eq!(
-            r.push(&piece(FIN, seq, &b, 0, 10)),
+            r.push(&piece(FIN, seq, &b, 0, 10), Protection::Protected),
             Ok(Push::Old { message_seq: seq })
         );
     }
@@ -101,12 +103,16 @@ fn delivered_messages_are_old() {
         fragment_offset: 7,
         fragment: b"zz",
     };
-    assert_eq!(r.push(&bad), Ok(Push::Old { message_seq: 3 }));
+    assert_eq!(
+        r.push(&bad, Protection::Protected),
+        Ok(Push::Old { message_seq: 3 })
+    );
     assert!(r.is_empty());
-    r.push(&piece(FIN, 5, &b, 0, 10)).unwrap();
+    r.push(&piece(FIN, 5, &b, 0, 10), Protection::Protected)
+        .unwrap();
     r.pop().unwrap();
     assert_eq!(
-        r.push(&piece(FIN, 5, &b, 0, 10)),
+        r.push(&piece(FIN, 5, &b, 0, 10), Protection::Protected),
         Ok(Push::Old { message_seq: 5 })
     );
 }
@@ -120,13 +126,17 @@ fn retransmission_with_smaller_fragments_overlaps() {
     let mut r = reassembler();
     let b = body(3000, 9);
     // first transmission: 1200-byte fragments, the second one lost
-    r.push(&piece(CERT, 0, &b, 0, 1200)).unwrap();
-    r.push(&piece(CERT, 0, &b, 2400, 600)).unwrap();
+    r.push(&piece(CERT, 0, &b, 0, 1200), Protection::Protected)
+        .unwrap();
+    r.push(&piece(CERT, 0, &b, 2400, 600), Protection::Protected)
+        .unwrap();
     // retransmission with 500-byte fragments
     let mut off = 0;
     while off < 3000 {
         let len = 500.min(3000 - off);
-        let p = r.push(&piece(CERT, 0, &b, off, len)).unwrap();
+        let p = r
+            .push(&piece(CERT, 0, &b, off, len), Protection::Protected)
+            .unwrap();
         let fresh = (1200..2400).contains(&off) || (off < 1200 && off + len > 1200);
         assert!(p.is_buffered());
         if let Push::Buffered { new_bytes, .. } = p {
@@ -143,20 +153,22 @@ fn retransmission_with_smaller_fragments_overlaps() {
 fn duplicates() {
     let mut r = reassembler();
     let b = body(100, 3);
-    r.push(&piece(CERT, 0, &b, 0, 60)).unwrap();
+    r.push(&piece(CERT, 0, &b, 0, 60), Protection::Protected)
+        .unwrap();
     assert_eq!(
-        r.push(&piece(CERT, 0, &b, 0, 60)),
+        r.push(&piece(CERT, 0, &b, 0, 60), Protection::Protected),
         Ok(buffered(false, false, false))
     );
     assert_eq!(
-        r.push(&piece(CERT, 0, &b, 10, 20)),
+        r.push(&piece(CERT, 0, &b, 10, 20), Protection::Protected),
         Ok(buffered(false, false, false))
     );
     assert_eq!(r.buffered_bytes(), 100);
-    r.push(&piece(CERT, 0, &b, 60, 40)).unwrap();
+    r.push(&piece(CERT, 0, &b, 60, 40), Protection::Protected)
+        .unwrap();
     // duplicates of a complete message waiting to be popped
     assert_eq!(
-        r.push(&piece(CERT, 0, &b, 0, 100)),
+        r.push(&piece(CERT, 0, &b, 0, 100), Protection::Protected),
         Ok(buffered(false, true, false))
     );
     assert_eq!(r.pop().unwrap().body, b);
@@ -174,12 +186,24 @@ fn out_of_order_flag() {
         Push::Old { .. } => panic!(),
         _ => panic!(),
     };
-    assert!(ooo(r.push(&piece(CERT, 0, &b, 50, 10)).unwrap())); // a gap before it
-    assert!(!ooo(r.push(&piece(CERT, 0, &b, 0, 20)).unwrap())); // the next piece
-    assert!(!ooo(r.push(&piece(CERT, 0, &b, 20, 10)).unwrap())); // the next piece
-    assert!(!ooo(r.push(&piece(CERT, 0, &b, 25, 10)).unwrap())); // overlaps the prefix
-    assert!(ooo(r.push(&piece(CERT, 0, &b, 70, 10)).unwrap())); // after a gap
-    assert!(ooo(r.push(&piece(CERT, 1, &b, 0, 10)).unwrap())); // the next message
+    assert!(ooo(r
+        .push(&piece(CERT, 0, &b, 50, 10), Protection::Protected)
+        .unwrap())); // a gap before it
+    assert!(!ooo(r
+        .push(&piece(CERT, 0, &b, 0, 20), Protection::Protected)
+        .unwrap())); // the next piece
+    assert!(!ooo(r
+        .push(&piece(CERT, 0, &b, 20, 10), Protection::Protected)
+        .unwrap())); // the next piece
+    assert!(!ooo(r
+        .push(&piece(CERT, 0, &b, 25, 10), Protection::Protected)
+        .unwrap())); // overlaps the prefix
+    assert!(ooo(r
+        .push(&piece(CERT, 0, &b, 70, 10), Protection::Protected)
+        .unwrap())); // after a gap
+    assert!(ooo(r
+        .push(&piece(CERT, 1, &b, 0, 10), Protection::Protected)
+        .unwrap())); // the next message
 }
 
 /// RFC 9147 §5.5: "Senders MUST NOT change handshake message bytes upon
@@ -190,10 +214,13 @@ fn out_of_order_flag() {
 fn changed_bytes_are_refused() {
     let mut r = reassembler();
     let b = body(100, 5);
-    r.push(&piece(CERT, 0, &b, 20, 30)).unwrap();
+    r.push(&piece(CERT, 0, &b, 20, 30), Protection::Protected)
+        .unwrap();
     let mut forged = b.clone();
     forged[33] ^= 1;
-    let e = r.push(&piece(CERT, 0, &forged, 0, 40)).unwrap_err();
+    let e = r
+        .push(&piece(CERT, 0, &forged, 0, 40), Protection::Protected)
+        .unwrap_err();
     assert_eq!(
         e,
         FragmentError::ConflictingBytes {
@@ -204,7 +231,8 @@ fn changed_bytes_are_refused() {
     assert_eq!(e.disposition(), Disposition::Fatal);
     assert_eq!(e.alert(), Some(AlertDescription::ILLEGAL_PARAMETER));
     // nothing of the refused fragment was taken
-    r.push(&piece(CERT, 0, &b, 0, 100)).unwrap();
+    r.push(&piece(CERT, 0, &b, 0, 100), Protection::Protected)
+        .unwrap();
     assert_eq!(r.pop().unwrap().body, b);
 }
 
@@ -213,11 +241,12 @@ fn changed_bytes_are_refused() {
 fn changed_bytes_after_completion() {
     let mut r = reassembler();
     let b = body(10, 6);
-    r.push(&piece(FIN, 0, &b, 0, 10)).unwrap();
+    r.push(&piece(FIN, 0, &b, 0, 10), Protection::Protected)
+        .unwrap();
     let mut forged = b.clone();
     forged[9] ^= 0x80;
     assert_eq!(
-        r.push(&piece(FIN, 0, &forged, 9, 1)),
+        r.push(&piece(FIN, 0, &forged, 9, 1), Protection::Protected),
         Err(FragmentError::ConflictingBytes {
             message_seq: 0,
             offset: 9
@@ -231,15 +260,18 @@ fn changed_bytes_after_completion() {
 fn inconsistent_length_and_type() {
     let mut r = reassembler();
     let b = body(100, 7);
-    r.push(&piece(CERT, 0, &b, 0, 10)).unwrap();
+    r.push(&piece(CERT, 0, &b, 0, 10), Protection::Protected)
+        .unwrap();
     let other = HandshakeFragment {
         length: 101,
         ..piece(CERT, 0, &b, 10, 10)
     };
-    let e = r.push(&other).unwrap_err();
+    let e = r.push(&other, Protection::Protected).unwrap_err();
     assert_eq!(e, FragmentError::InconsistentLength { message_seq: 0 });
     assert_eq!(e.alert(), Some(AlertDescription::ILLEGAL_PARAMETER));
-    let e = r.push(&piece(FIN, 0, &b, 10, 10)).unwrap_err();
+    let e = r
+        .push(&piece(FIN, 0, &b, 10, 10), Protection::Protected)
+        .unwrap_err();
     assert_eq!(e, FragmentError::InconsistentType { message_seq: 0 });
     assert!(e.is_fatal());
     assert_eq!(r.buffered_bytes(), 100);
@@ -257,14 +289,14 @@ fn fragment_past_the_end() {
         fragment_offset: 2,
         fragment: b"abc",
     };
-    let e = r.push(&f).unwrap_err();
+    let e = r.push(&f, Protection::Protected).unwrap_err();
     assert_eq!(e, FragmentError::FragmentOutOfRange { message_seq: 0 });
     assert_eq!(e.alert(), Some(AlertDescription::DECODE_ERROR));
     let f = HandshakeFragment {
         fragment_offset: u32::MAX,
         ..f
     };
-    assert!(r.push(&f).unwrap_err().is_fatal());
+    assert!(r.push(&f, Protection::Protected).unwrap_err().is_fatal());
     assert!(r.is_empty());
 }
 
@@ -287,13 +319,13 @@ fn message_length_limits_by_type() {
             fragment_offset: 0,
             fragment: &[1],
         };
-        assert!(r.push(&at).is_ok(), "{t:?}");
+        assert!(r.push(&at, Protection::Protected).is_ok(), "{t:?}");
         let mut r = reassembler();
         let past = HandshakeFragment {
             length: max + 1,
             ..at
         };
-        let e = r.push(&past).unwrap_err();
+        let e = r.push(&past, Protection::Protected).unwrap_err();
         assert_eq!(
             e,
             FragmentError::MessageTooLarge {
@@ -314,8 +346,13 @@ fn too_far_ahead() {
     let mut r = Reassembler::starting_at(ReassemblyLimits::default(), 10).unwrap();
     let b = body(5, 8);
     let last = 10 + DEFAULT_MAX_MESSAGES_AHEAD;
-    assert!(r.push(&piece(FIN, last, &b, 0, 5)).is_ok());
-    let e = r.push(&piece(FIN, last + 1, &b, 0, 5)).unwrap_err();
+    assert!(
+        r.push(&piece(FIN, last, &b, 0, 5), Protection::Protected)
+            .is_ok()
+    );
+    let e = r
+        .push(&piece(FIN, last + 1, &b, 0, 5), Protection::Protected)
+        .unwrap_err();
     assert_eq!(
         e,
         FragmentError::TooFarAhead {
@@ -326,15 +363,22 @@ fn too_far_ahead() {
     assert_eq!(e.disposition(), Disposition::Drop);
     assert_eq!(e.alert(), None);
     assert_eq!(
-        r.push(&piece(FIN, u16::MAX, &b, 0, 5))
+        r.push(&piece(FIN, u16::MAX, &b, 0, 5), Protection::Protected)
             .unwrap_err()
             .disposition(),
         Disposition::Drop
     );
     let only_next = ReassemblyLimits::default().with_max_messages_ahead(0);
     let mut r = Reassembler::new(only_next).unwrap();
-    assert!(r.push(&piece(FIN, 1, &b, 0, 5)).unwrap_err().is_drop());
-    assert!(r.push(&piece(FIN, 0, &b, 0, 5)).is_ok());
+    assert!(
+        r.push(&piece(FIN, 1, &b, 0, 5), Protection::Protected)
+            .unwrap_err()
+            .is_drop()
+    );
+    assert!(
+        r.push(&piece(FIN, 0, &b, 0, 5), Protection::Protected)
+            .is_ok()
+    );
 }
 
 /// Messages ahead of the next one share a smaller budget, so the next
@@ -353,7 +397,7 @@ fn messages_ahead_cannot_crowd_out_the_next_one() {
             fragment_offset: 0,
             fragment: &[0],
         };
-        match r.push(&f) {
+        match r.push(&f, Protection::Protected) {
             Ok(_) => seq += 1,
             Err(FragmentError::BufferLimit { needed, available }) => {
                 assert_eq!(needed, 3000);
@@ -367,7 +411,8 @@ fn messages_ahead_cannot_crowd_out_the_next_one() {
     assert_eq!(r.ahead_bytes(), 6000);
     // a 16 KiB Certificate as the next message still fits
     let cert = body(16384, 1);
-    r.push(&piece(CERT, 0, &cert, 0, 16384)).unwrap();
+    r.push(&piece(CERT, 0, &cert, 0, 16384), Protection::Protected)
+        .unwrap();
     assert_eq!(r.buffered_bytes(), 16384 + 6000);
     assert!(r.buffered_bytes() <= DEFAULT_MAX_BUFFERED_BYTES);
     assert_eq!(r.pop().unwrap().body, cert);
@@ -391,11 +436,17 @@ fn total_bound() {
         .with_max_message_len(HandshakeType::NEW_SESSION_TICKET, 1024);
     let mut r = Reassembler::new(limits).unwrap();
     let b = body(1024, 0);
-    r.push(&piece(FIN, 0, &b, 0, 1024)).unwrap();
+    r.push(&piece(FIN, 0, &b, 0, 1024), Protection::Protected)
+        .unwrap();
     // message 1 is ahead and the ahead budget is 0
-    assert!(r.push(&piece(FIN, 1, &b, 0, 1)).unwrap_err().is_drop());
+    assert!(
+        r.push(&piece(FIN, 1, &b, 0, 1), Protection::Protected)
+            .unwrap_err()
+            .is_drop()
+    );
     r.pop().unwrap();
-    r.push(&piece(FIN, 1, &b, 0, 1024)).unwrap();
+    r.push(&piece(FIN, 1, &b, 0, 1024), Protection::Protected)
+        .unwrap();
 }
 
 #[test]
@@ -424,15 +475,16 @@ fn limits_are_validated() {
 fn the_last_message_seq() {
     let mut r = Reassembler::starting_at(ReassemblyLimits::default(), u16::MAX).unwrap();
     let b = body(3, 0);
-    r.push(&piece(FIN, u16::MAX, &b, 0, 3)).unwrap();
+    r.push(&piece(FIN, u16::MAX, &b, 0, 3), Protection::Protected)
+        .unwrap();
     assert_eq!(r.pop().unwrap().message_seq, u16::MAX);
     assert_eq!(r.next_seq(), 65536);
     assert_eq!(
-        r.push(&piece(FIN, 0, &b, 0, 3)),
+        r.push(&piece(FIN, 0, &b, 0, 3), Protection::Protected),
         Ok(Push::Old { message_seq: 0 })
     );
     assert_eq!(
-        r.push(&piece(FIN, u16::MAX, &b, 0, 3)),
+        r.push(&piece(FIN, u16::MAX, &b, 0, 3), Protection::Protected),
         Ok(Push::Old {
             message_seq: u16::MAX
         })
@@ -451,7 +503,10 @@ fn empty_fragment_of_a_message() {
         fragment_offset: 100,
         fragment: &[],
     };
-    assert_eq!(r.push(&f), Ok(buffered(false, false, true)));
+    assert_eq!(
+        r.push(&f, Protection::Protected),
+        Ok(buffered(false, false, true))
+    );
     assert!(r.is_empty());
     assert_eq!(r.buffered_bytes(), 0);
 }
@@ -473,11 +528,12 @@ fn several_fragments_in_one_record() {
     }
     let mut r = Reassembler::starting_at(ReassemblyLimits::default(), 1).unwrap();
     for f in handshake_fragments(&record) {
-        r.push(&f.unwrap()).unwrap();
+        r.push(&f.unwrap(), Protection::Protected).unwrap();
     }
     assert_eq!(r.pop().unwrap().body, a);
     assert_eq!(r.pop(), None);
-    r.push(&piece(CERT, 2, &c, 200, 300)).unwrap();
+    r.push(&piece(CERT, 2, &c, 200, 300), Protection::Protected)
+        .unwrap();
     assert_eq!(r.pop().unwrap().body, c);
 }
 
@@ -485,8 +541,10 @@ fn several_fragments_in_one_record() {
 fn errors_change_nothing() {
     let mut r = reassembler();
     let b = body(200, 3);
-    r.push(&piece(CERT, 0, &b, 0, 50)).unwrap();
-    r.push(&piece(CERT, 2, &b, 0, 50)).unwrap();
+    r.push(&piece(CERT, 0, &b, 0, 50), Protection::Protected)
+        .unwrap();
+    r.push(&piece(CERT, 2, &b, 0, 50), Protection::Protected)
+        .unwrap();
     let snapshot = format!("{r:?}");
     let mut forged = b.clone();
     forged[10] ^= 1;
@@ -500,7 +558,7 @@ fn errors_change_nothing() {
         piece(CERT, 100, &b, 0, 10),
     ];
     for f in attempts {
-        assert!(r.push(&f).is_err());
+        assert!(r.push(&f, Protection::Protected).is_err());
         assert_eq!(format!("{r:?}"), snapshot);
     }
 }

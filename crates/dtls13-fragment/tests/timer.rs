@@ -47,19 +47,20 @@ fn gives_up_after_the_limit() {
     let mut t = RetransmitTimer::new(TimerConfig::default()).unwrap();
     let t0 = Instant::now();
     t.arm(t0);
-    let mut sent = 0;
-    loop {
+    let mut sent_at = Vec::new();
+    let gave_up_at = loop {
         let d = t.deadline().unwrap();
         match t.on_timeout(d) {
-            TimerAction::Retransmit => sent += 1,
-            TimerAction::GiveUp => break,
+            TimerAction::Retransmit => sent_at.push(d - t0),
+            TimerAction::GiveUp => break d - t0,
             other => panic!("{other:?}"),
         }
-    }
-    assert_eq!(sent, 7);
+    };
+    // 1 + 2 + 4 + ... until the 60 s cap: the last one at 123 s
+    assert_eq!(sent_at, [1, 3, 7, 15, 31, 63, 123].map(secs));
+    assert_eq!(gave_up_at, secs(183));
     assert!(!t.is_armed());
     assert_eq!(t.on_timeout(t0 + secs(10_000)), TimerAction::Wait);
-    // the last retransmission went out 1 + 2 + ... + 64 = 127 s in
     // a new flight starts a new count
     t.arm(t0 + secs(200));
     assert_eq!(t.retransmissions(), 0);
@@ -186,4 +187,18 @@ fn bad_configurations() {
     let t0 = Instant::now();
     t.arm(t0);
     assert_eq!(t.on_timeout(t0 + secs(1)), TimerAction::GiveUp);
+}
+
+/// A peer-triggered resend in the previous flight does not hold back the
+/// first one for the next flight (review of PR #7).
+#[test]
+fn peer_resend_limit_starts_again_with_each_flight() {
+    let mut t = RetransmitTimer::new(TimerConfig::default()).unwrap();
+    let t0 = Instant::now();
+    t.arm(t0);
+    assert!(t.on_peer_retransmit(t0 + ms(100)));
+    t.disarm(t0 + ms(200));
+    t.arm(t0 + ms(300));
+    assert!(t.on_peer_retransmit(t0 + ms(400)));
+    assert!(!t.on_peer_retransmit(t0 + ms(500)));
 }

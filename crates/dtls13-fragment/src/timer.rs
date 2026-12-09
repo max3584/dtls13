@@ -15,8 +15,10 @@ pub const DEFAULT_MAX_TIMEOUT: Duration = Duration::from_secs(60);
 /// a tight loop.
 pub const DEFAULT_MIN_TIMEOUT: Duration = Duration::from_millis(100);
 /// Retransmissions of one flight before giving up: 7 (docs/DESIGN.md
-/// §5.5). With the defaults the last one is sent 127 s after the first
-/// transmission, past the 30 s handshake deadline of the handshake layer.
+/// §5.5). With the defaults the retransmissions go out 1, 3, 7, 15, 31,
+/// 63 and 123 s after the first transmission (the doubling stops at the
+/// 60 s cap) and the timer gives up at 183 s, past the 30 s handshake
+/// deadline of the handshake layer.
 pub const DEFAULT_MAX_RETRANSMISSIONS: u32 = 7;
 /// The largest timer value a configuration may use (1 hour), so that
 /// `now + timeout` never overflows an `Instant`.
@@ -177,6 +179,9 @@ impl RetransmitTimer {
         }
         self.idle_since = None;
         self.retransmissions = 0;
+        // a resend for the previous flight must not hold back the first
+        // one for this flight
+        self.last_peer_resend = None;
         self.deadline = Some(after(now, self.current));
     }
 

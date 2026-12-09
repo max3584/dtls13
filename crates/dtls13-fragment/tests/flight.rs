@@ -12,7 +12,7 @@ use dtls13_codec::{
     AlertDescription, ContentType, HandshakeType, RecordNumber, handshake_fragments,
 };
 use dtls13_fragment::{
-    Flight, FlightConfig, FragmentError, Reassembler, ReassemblyLimits, RecordPayload,
+    Flight, FlightConfig, FragmentError, Protection, Reassembler, ReassemblyLimits, RecordPayload,
 };
 
 const EE: HandshakeType = HandshakeType::ENCRYPTED_EXTENSIONS;
@@ -110,7 +110,7 @@ fn everything_reassembles() {
     let mut r = Reassembler::starting_at(ReassemblyLimits::default(), 1).unwrap();
     for (_, _, payload) in records.iter().rev() {
         for frag in handshake_fragments(payload) {
-            r.push(&frag.unwrap()).unwrap();
+            r.push(&frag.unwrap(), Protection::Protected).unwrap();
         }
     }
     for b in &bodies {
@@ -299,7 +299,7 @@ fn retransmission_with_smaller_records() {
     // the first record of the big transmission, then all small ones
     for (_, _, payload) in big.iter().take(1).chain(&small).chain(&rest) {
         for frag in handshake_fragments(payload) {
-            r.push(&frag.unwrap()).unwrap();
+            r.push(&frag.unwrap(), Protection::Protected).unwrap();
         }
     }
     for b in &bodies {
@@ -313,7 +313,7 @@ fn retransmission_with_smaller_records() {
 /// retransmission resends the whole flight.
 #[test]
 fn dtls12_flight_with_change_cipher_spec() {
-    let mut f = Flight::new(FlightConfig::default()).unwrap();
+    let mut f = Flight::new(FlightConfig::dtls12()).unwrap();
     f.push(0, CERT, 2, Arc::from(&body(400, 0)[..])).unwrap();
     f.push(
         0,
@@ -474,4 +474,94 @@ fn record_sent_is_tied_to_the_last_payload() {
     f.record_sent(rn(2, 6));
     assert!(!f.on_ack(t, 2, [rn(2, 0), rn(2, 6)]).unwrap().newly_acked);
     assert!(f.on_ack(t, 2, [rn(2, 5)]).unwrap().newly_acked);
+}
+
+/// DTLS 1.2 has no ACKs: with `FlightConfig::dtls12` every transmission
+/// sends the whole flight, however many records it takes (RFC 6347
+/// §4.2.4; review of PR #7).
+#[test]
+fn dtls12_flights_are_sent_whole() {
+    let mut f = Flight::new(FlightConfig::dtls12()).unwrap();
+    let big = body(30 * 88, 1);
+    f.push(0, CERT, 1, Arc::from(big.as_slice())).unwrap();
+    let t = Instant::now();
+    for _ in 0..3 {
+        assert_eq!(transmit(&mut f, t, 100, &mut 0).len(), 30);
+        assert!(!f.round_pending());
+    }
+}
+
+/// With the DTLS 1.3 cap, `round_pending` says the rest of the round is
+/// unsent, and an early transmission sends it.
+#[test]
+fn round_pending_after_the_cap() {
+    let mut f = Flight::new(FlightConfig::dtls13()).unwrap();
+    f.push(2, CERT, 1, Arc::from(&body(15 * 88, 1)[..]))
+        .unwrap();
+    let t = Instant::now();
+    assert!(!f.round_pending());
+    let mut seq = 0;
+    assert_eq!(transmit(&mut f, t, 100, &mut seq).len(), 10);
+    assert!(f.round_pending());
+    assert!(!f.has_pending());
+    assert_eq!(transmit(&mut f, t, 100, &mut seq).len(), 5);
+    assert!(!f.round_pending());
+}
+
+/// A flight over the cap still gives an RTT sample, measured from the
+/// transmission that carried the acknowledged records; none once a byte
+/// was sent twice (RFC 9147 §5.8.2; review of PR #7).
+#[test]
+fn rtt_sample_for_a_flight_over_the_cap() {
+    let mut f = Flight::new(FlightConfig::dtls13()).unwrap();
+    f.push(2, CERT, 1, Arc::from(&body(15 * 88, 1)[..]))
+        .unwrap();
+    let t0 = Instant::now();
+    let mut seq = 0;
+    let first = transmit(&mut f, t0, 100, &mut seq);
+    let t1 = t0 + Duration::from_millis(500);
+    let second = transmit(&mut f, t1, 100, &mut seq);
+    let o = f
+        .on_ack(t1 + Duration::from_millis(70), 2, [second[0].0])
+        .unwrap();
+    assert_eq!(o.rtt_sample, Some(Duration::from_millis(70)));
+    let o = f
+        .on_ack(t1 + Duration::from_millis(80), 2, [first[0].0, second[1].0])
+        .unwrap();
+    assert_eq!(
+        o.rtt_sample,
+        Some(Duration::from_millis(80)),
+        "the shortest"
+    );
+    // a new round resends bytes: no more samples
+    transmit(&mut f, t1, 100, &mut seq);
+    let rest: Vec<_> = first.iter().chain(&second).map(|r| r.0).collect();
+    let o = f.on_ack(t1 + Duration::from_secs(2), 2, rest).unwrap();
+    assert!(o.complete);
+    assert_eq!(o.rtt_sample, None);
+}
+
+/// Forgotten records go whole, oldest first, once the remembered fragments
+/// pass the limit.
+#[test]
+fn forgetting_is_per_record() {
+    let mut cfg = FlightConfig::default();
+    cfg.max_tracked_fragments = 3;
+    let mut f = Flight::new(cfg).unwrap();
+    for i in 0..4u16 {
+        f.push(2, FIN, i, Arc::from(&body(10, i as u8)[..]))
+            .unwrap();
+    }
+    let t = Instant::now();
+    // two records of two messages each
+    let records = transmit(&mut f, t, 44, &mut 0);
+    assert_eq!(records.len(), 2);
+    assert_eq!(pieces(&records[0].2).len(), 2);
+    // 4 fragments > 3: the first record was forgotten whole
+    let o = f.on_ack(t, 2, [records[0].0]).unwrap();
+    assert!(!o.newly_acked);
+    let o = f.on_ack(t, 2, [records[1].0]).unwrap();
+    assert!(o.newly_acked);
+    assert_eq!(f.unacked(2), Some(vec![]));
+    assert_eq!(f.unacked(0), Some(vec![Range { start: 0, end: 10 }]));
 }

@@ -67,8 +67,10 @@ impl AckTracker {
         })
     }
 
-    /// Notes a received record to acknowledge. Returns false if it was
-    /// already noted.
+    /// Notes a received record to acknowledge. Returns true if it is kept:
+    /// false if it was already noted, or if the tracker is full and the new
+    /// record is the one forgotten (lower than every kept record, none of
+    /// which an ACK carried yet).
     pub fn record(&mut self, rn: RecordNumber) -> bool {
         let at = match self.entries.binary_search_by_key(&rn, |e| e.rn) {
             Ok(_) => return false,
@@ -78,6 +80,7 @@ impl AckTracker {
         if self.entries.len() > self.max {
             let victim = self.entries.iter().position(|e| e.sent).unwrap_or(0);
             self.entries.remove(victim);
+            return victim != at;
         }
         true
     }
@@ -251,6 +254,12 @@ mod tests {
             t.records().collect::<Vec<_>>(),
             [rn(2, 2), rn(2, 10), rn(2, 11)]
         );
+        // a new record lower than every kept (unsent) one is the one dropped
+        let mut t = AckTracker::new(2).unwrap();
+        assert!(t.record(rn(2, 5)));
+        assert!(t.record(rn(2, 6)));
+        assert!(!t.record(rn(2, 1)));
+        assert_eq!(t.records().collect::<Vec<_>>(), [rn(2, 5), rn(2, 6)]);
         assert!(AckTracker::new(0).is_err());
         assert!(AckTracker::new(4096).is_err());
     }

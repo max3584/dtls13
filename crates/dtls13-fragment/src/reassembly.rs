@@ -3,7 +3,7 @@
 
 use dtls13_codec::{HandshakeFragment, HandshakeType};
 
-use crate::error::FragmentError;
+use crate::error::{FragmentError, UnprotectedReject};
 
 /// The largest `length` a DTLSHandshake header can carry (`uint24`).
 pub const MAX_HANDSHAKE_LEN: usize = (1 << 24) - 1;
@@ -214,6 +214,24 @@ impl Message {
     }
 }
 
+/// Whether a fragment came in an authenticated record.
+///
+/// [`Protection::Unprotected`] is for fragments from records anyone on the
+/// path can forge: DTLS 1.3 epoch 0 (ClientHello, ServerHello,
+/// HelloRetryRequest) and every DTLS 1.2 handshake message before
+/// Finished. Such a fragment never causes a fatal error (RFC 6347
+/// §4.1.2.7 and RFC 9147 §4.5.2 discard bad records silently) and never
+/// overrides authenticated data. [`Protection::Protected`] is for
+/// fragments from records that deprotected (DTLS 1.3 epoch 2 and later,
+/// DTLS 1.2 epoch 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Protection {
+    /// From a record that is not authenticated.
+    Unprotected,
+    /// From a record that deprotected.
+    Protected,
+}
+
 /// What [`Reassembler::push`] did with a fragment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -266,6 +284,11 @@ struct Slot {
     /// Set by the first fragment of an empty message, or when `ranges`
     /// covers the body.
     complete: bool,
+    /// The bytes came from protected fragments. A message's fragments all
+    /// come in one epoch (RFC 9147 §4.2.1: retransmissions use "the same
+    /// epoch and keying material as the original transmission"), so a
+    /// slot never mixes the two.
+    protected: bool,
 }
 
 impl Slot {
@@ -293,6 +316,8 @@ pub struct Reassembler {
     next: u32,
     /// Sorted by `seq`, every one `>= next`.
     slots: Vec<Slot>,
+    /// Unprotected fragments are refused.
+    protected_only: bool,
 }
 
 impl Reassembler {
@@ -311,6 +336,7 @@ impl Reassembler {
             limits,
             next: u32::from(next_seq),
             slots: Vec::new(),
+            protected_only: false,
         })
     }
 
@@ -358,29 +384,83 @@ impl Reassembler {
     }
 
     /// True if any byte of the next expected message, or of a later one,
-    /// has arrived: the peer's next flight has started (RFC 9147 §7,
-    /// "receiving a message from a handshake flight implicitly
-    /// acknowledges all messages from the previous flight(s)").
+    /// has arrived in a protected record: the peer's next flight has
+    /// started (RFC 9147 §7, "receiving a message from a handshake flight
+    /// implicitly acknowledges all messages from the previous
+    /// flight(s)"). Unprotected fragments do not count, because anyone can
+    /// forge one and stop our retransmissions with it; for a flight that is
+    /// unprotected (DTLS 1.3 ServerHello, DTLS 1.2 before Finished), take
+    /// the implicit acknowledgement from the first message
+    /// [`pop`](Self::pop) delivers instead.
     pub fn has_started(&self) -> bool {
-        !self.slots.is_empty()
+        self.slots.iter().any(|s| s.protected)
     }
 
-    /// Feeds one fragment.
+    /// Refuses unprotected fragments from now on (one way), and discards
+    /// any message whose bytes are all unprotected. Call it when every
+    /// message the peer may still send is protected: a DTLS 1.3 server
+    /// once it has the last ClientHello (all later client messages are in
+    /// epoch 2 and up), a DTLS 1.3 client once ServerHello was delivered,
+    /// a DTLS 1.2 endpoint once the peer's ChangeCipherSpec arrived.
+    /// Without it a forged unprotected message that completes before the
+    /// genuine protected one would be delivered.
+    pub fn refuse_unprotected(&mut self) {
+        self.protected_only = true;
+        self.slots.retain(|s| s.protected);
+    }
+
+    /// True after [`refuse_unprotected`](Self::refuse_unprotected).
+    pub fn refuses_unprotected(&self) -> bool {
+        self.protected_only
+    }
+
+    /// Feeds one fragment, with the protection of the record that carried
+    /// it.
     ///
-    /// Errors with [`Disposition::Drop`](crate::Disposition::Drop) leave
-    /// everything as it was; after a fatal error the reassembler is
-    /// unchanged too, but the connection must end.
-    pub fn push(&mut self, frag: &HandshakeFragment<'_>) -> Result<Push, FragmentError> {
+    /// Errors with [`Disposition::Drop`](crate::Disposition::Drop) mean
+    /// the fragment was not buffered and its record must not be
+    /// acknowledged. A fatal error comes only from a protected fragment;
+    /// the reassembler is then unchanged, but the connection must end.
+    ///
+    /// Unprotected fragments are refused with
+    /// [`FragmentError::UnprotectedRejected`] (a drop) wherever a protected
+    /// one would be fatal, and also when the message already has
+    /// protected bytes. If an unprotected fragment disagrees with a
+    /// message whose bytes are all unprotected, either one may be forged:
+    /// the message is discarded, so that retransmissions refill it. A
+    /// protected fragment replaces a message whose bytes are all
+    /// unprotected, and may evict unprotected messages to find room.
+    pub fn push(
+        &mut self,
+        frag: &HandshakeFragment<'_>,
+        protection: Protection,
+    ) -> Result<Push, FragmentError> {
+        let protected = protection == Protection::Protected;
         let seq = frag.message_seq;
         if u32::from(seq) < self.next {
             return Ok(Push::Old { message_seq: seq });
         }
+        let reject =
+            |reason: UnprotectedReject, slot_discarded: bool| FragmentError::UnprotectedRejected {
+                message_seq: seq,
+                reason,
+                slot_discarded,
+            };
+        if !protected && self.protected_only {
+            return Err(reject(UnprotectedReject::Refused, false));
+        }
         let length = frag.length as usize;
         let start = frag.fragment_offset as usize;
-        let end = start
+        let Some(end) = start
             .checked_add(frag.fragment.len())
             .filter(|&e| e <= length)
-            .ok_or(FragmentError::FragmentOutOfRange { message_seq: seq })?;
+        else {
+            return Err(if protected {
+                FragmentError::FragmentOutOfRange { message_seq: seq }
+            } else {
+                reject(UnprotectedReject::OutOfRange, false)
+            });
+        };
         let ahead = u32::from(seq).saturating_sub(self.next);
         if ahead > u32::from(self.limits.max_messages_ahead) {
             return Err(FragmentError::TooFarAhead {
@@ -389,22 +469,52 @@ impl Reassembler {
             });
         }
         let out_of_order_from = |prefix: usize| ahead != 0 || start > prefix;
-        if let Some(slot) = self.slots.iter_mut().find(|s| s.seq == seq) {
-            if slot.msg_type != frag.msg_type {
-                return Err(FragmentError::InconsistentType { message_seq: seq });
+        if let Some((at, slot)) = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| s.seq == seq)
+        {
+            match (slot.protected, protected) {
+                (true, false) => return Err(reject(UnprotectedReject::ProtectedMessage, false)),
+                (false, true) => {
+                    // authenticated bytes win over unauthenticated ones
+                    self.slots.remove(at);
+                }
+                _ => {
+                    let result = if slot.msg_type != frag.msg_type {
+                        Err(FragmentError::InconsistentType { message_seq: seq })
+                    } else if slot.body.len() != length {
+                        Err(FragmentError::InconsistentLength { message_seq: seq })
+                    } else {
+                        let out_of_order = out_of_order_from(slot.prefix());
+                        insert(slot, start, end, frag.fragment).map(|new_bytes| Push::Buffered {
+                            new_bytes,
+                            complete: slot.complete,
+                            out_of_order,
+                        })
+                    };
+                    return match result {
+                        Err(e) if e.is_fatal() && !protected => {
+                            // one of the two is forged, and nothing says which
+                            self.slots.remove(at);
+                            Err(reject(UnprotectedReject::Inconsistent, true))
+                        }
+                        other => other,
+                    };
+                }
             }
-            if slot.body.len() != length {
-                return Err(FragmentError::InconsistentLength { message_seq: seq });
-            }
-            let out_of_order = out_of_order_from(slot.prefix());
-            let new_bytes = insert(slot, start, end, frag.fragment)?;
-            return Ok(Push::Buffered {
-                new_bytes,
-                complete: slot.complete,
-                out_of_order,
-            });
         }
-        self.check_new_message(frag, ahead)?;
+        match self.check_new_message(frag, ahead) {
+            Ok(()) => {}
+            Err(FragmentError::MessageTooLarge { .. }) if !protected => {
+                return Err(reject(UnprotectedReject::TooLarge, false));
+            }
+            Err(FragmentError::BufferLimit { .. }) if protected => {
+                self.evict_unprotected_for(frag, ahead)?;
+            }
+            Err(e) => return Err(e),
+        }
         if start == end && length != 0 {
             // an empty fragment of a non-empty message carries nothing to keep
             return Ok(Push::Buffered {
@@ -419,6 +529,7 @@ impl Reassembler {
             body: vec![0; length],
             ranges: Vec::new(),
             complete: false,
+            protected,
         };
         let new_bytes = insert(&mut slot, start, end, frag.fragment)?;
         let complete = slot.complete;
@@ -431,6 +542,34 @@ impl Reassembler {
         })
     }
 
+    /// Makes room for a protected message by discarding unprotected
+    /// messages, the farthest ahead first. Fails with the last
+    /// `BufferLimit` if that is not enough (and then discards nothing).
+    fn evict_unprotected_for(
+        &mut self,
+        frag: &HandshakeFragment<'_>,
+        ahead: u32,
+    ) -> Result<(), FragmentError> {
+        let mut victims: Vec<u16> = Vec::new();
+        let mut candidates = self
+            .slots
+            .iter()
+            .rev()
+            .filter(|s| !s.protected)
+            .map(|s| s.seq);
+        loop {
+            match self.check_new_message_without(frag, ahead, &victims) {
+                Ok(()) => break,
+                Err(e) => match candidates.next() {
+                    Some(seq) => victims.push(seq),
+                    None => return Err(e),
+                },
+            }
+        }
+        self.slots.retain(|s| !victims.contains(&s.seq));
+        Ok(())
+    }
+
     /// Checks that a new message may be buffered: its length limit and
     /// the memory bounds.
     fn check_new_message(
@@ -438,6 +577,23 @@ impl Reassembler {
         frag: &HandshakeFragment<'_>,
         ahead: u32,
     ) -> Result<(), FragmentError> {
+        self.check_new_message_without(frag, ahead, &[])
+    }
+
+    /// [`check_new_message`](Self::check_new_message) as if the messages
+    /// `without` were gone.
+    fn check_new_message_without(
+        &self,
+        frag: &HandshakeFragment<'_>,
+        ahead: u32,
+        without: &[u16],
+    ) -> Result<(), FragmentError> {
+        let kept = || self.slots.iter().filter(|s| !without.contains(&s.seq));
+        let buffered: usize = kept().map(|s| s.body.len()).sum();
+        let ahead_used: usize = kept()
+            .filter(|s| u32::from(s.seq) != self.next)
+            .map(|s| s.body.len())
+            .sum();
         let length = frag.length as usize;
         let max = self.limits.max_message_len(frag.msg_type);
         if length > max {
@@ -447,18 +603,11 @@ impl Reassembler {
                 max,
             });
         }
-        let total = self
-            .limits
-            .max_buffered_bytes
-            .saturating_sub(self.buffered_bytes());
+        let total = self.limits.max_buffered_bytes.saturating_sub(buffered);
         let available = if ahead == 0 {
             total
         } else {
-            total.min(
-                self.limits
-                    .max_ahead_bytes
-                    .saturating_sub(self.ahead_bytes()),
-            )
+            total.min(self.limits.max_ahead_bytes.saturating_sub(ahead_used))
         };
         if length > available {
             return Err(FragmentError::BufferLimit {
@@ -577,7 +726,9 @@ mod tests {
     #[test]
     fn unfragmented_message() {
         let mut r = Reassembler::new(ReassemblyLimits::default()).unwrap();
-        let p = r.push(&frag(0, 3, 0, b"abc")).unwrap();
+        let p = r
+            .push(&frag(0, 3, 0, b"abc"), Protection::Protected)
+            .unwrap();
         assert_eq!(
             p,
             Push::Buffered {
@@ -593,7 +744,8 @@ mod tests {
         assert_eq!(r.next_seq(), 1);
         assert_eq!(r.buffered_bytes(), 0);
         assert_eq!(
-            r.push(&frag(0, 3, 0, b"abc")).unwrap(),
+            r.push(&frag(0, 3, 0, b"abc"), Protection::Protected)
+                .unwrap(),
             Push::Old { message_seq: 0 }
         );
     }
@@ -603,20 +755,24 @@ mod tests {
         let mut r = Reassembler::new(ReassemblyLimits::default()).unwrap();
         let body: Vec<u8> = (0..100).collect();
         assert!(matches!(
-            r.push(&frag(0, 100, 50, &body[50..60])).unwrap(),
+            r.push(&frag(0, 100, 50, &body[50..60]), Protection::Protected)
+                .unwrap(),
             Push::Buffered {
                 out_of_order: true,
                 complete: false,
                 ..
             }
         ));
-        r.push(&frag(0, 100, 0, &body[0..10])).unwrap();
+        r.push(&frag(0, 100, 0, &body[0..10]), Protection::Protected)
+            .unwrap();
         assert_eq!(r.slots[0].ranges, [(0, 10), (50, 60)]);
-        r.push(&frag(0, 100, 10, &body[10..50])).unwrap();
+        r.push(&frag(0, 100, 10, &body[10..50]), Protection::Protected)
+            .unwrap();
         assert_eq!(r.slots[0].ranges, [(0, 60)]);
         assert!(!r.has_ready());
         assert!(matches!(
-            r.push(&frag(0, 100, 55, &body[55..100])).unwrap(),
+            r.push(&frag(0, 100, 55, &body[55..100]), Protection::Protected)
+                .unwrap(),
             Push::Buffered {
                 complete: true,
                 new_bytes: true,
@@ -632,18 +788,25 @@ mod tests {
         let body = [7u8; 200];
         for i in 0..MAX_RANGES_PER_MESSAGE {
             let off = i * 2 + 1;
-            r.push(&frag(0, 200, off as u32, &body[off..off + 1]))
-                .unwrap();
+            r.push(
+                &frag(0, 200, off as u32, &body[off..off + 1]),
+                Protection::Protected,
+            )
+            .unwrap();
         }
         let before = r.slots[0].ranges.clone();
         let off = MAX_RANGES_PER_MESSAGE * 2 + 1;
         assert_eq!(
-            r.push(&frag(0, 200, off as u32, &body[off..off + 1])),
+            r.push(
+                &frag(0, 200, off as u32, &body[off..off + 1]),
+                Protection::Protected
+            ),
             Err(FragmentError::TooFragmented { message_seq: 0 })
         );
         assert_eq!(r.slots[0].ranges, before);
         // a fragment filling a hole is still taken
-        r.push(&frag(0, 200, 0, &body[0..1])).unwrap();
+        r.push(&frag(0, 200, 0, &body[0..1]), Protection::Protected)
+            .unwrap();
     }
 
     #[test]
@@ -657,7 +820,7 @@ mod tests {
             fragment_offset: 1,
             fragment: b"ab",
         };
-        assert!(r.push(&bad).unwrap_err().is_fatal());
+        assert!(r.push(&bad, Protection::Protected).unwrap_err().is_fatal());
         assert!(r.is_empty());
     }
 
@@ -666,7 +829,7 @@ mod tests {
         let mut r = Reassembler::new(ReassemblyLimits::default()).unwrap();
         let f = HandshakeFragment::unfragmented(HandshakeType::SERVER_HELLO_DONE, 0, b"");
         assert_eq!(
-            r.push(&f).unwrap(),
+            r.push(&f, Protection::Protected).unwrap(),
             Push::Buffered {
                 new_bytes: true,
                 complete: true,
@@ -674,7 +837,7 @@ mod tests {
             }
         );
         assert_eq!(
-            r.push(&f).unwrap(),
+            r.push(&f, Protection::Protected).unwrap(),
             Push::Buffered {
                 new_bytes: false,
                 complete: true,
