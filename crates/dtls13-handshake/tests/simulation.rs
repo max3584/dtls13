@@ -317,8 +317,11 @@ fn a_perfect_network_needs_three_round_trips() {
         .map(|e| e.at)
         .max()
         .unwrap();
-    assert_eq!(done_at, Duration::from_millis(60));
-    // HRR, flight (2 datagrams for a P-384 chain at 1200 bytes), ACK
+    // the handshake completes at 60 ms; the client's ACK of the
+    // NewSessionTicket (sent with the final ACK) arrives at 70 ms
+    assert_eq!(done_at, Duration::from_millis(70));
+    // HRR, flight (2 datagrams for a P-384 chain at 1200 bytes), ACK with
+    // the NewSessionTicket
     assert_eq!(sim.trace().count_between(TraceKind::Sent, SERVER, 1), 4);
 }
 

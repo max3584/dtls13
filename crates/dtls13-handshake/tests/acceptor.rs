@@ -574,12 +574,41 @@ fn without_a_cookie_exchange_an_acceptable_share_gets_a_connection() {
     assert!(sh.extensions().get(ExtensionType::COOKIE).is_some());
 }
 
-/// A client whose ClientHello is padded (RFC 7685) to about 1000 bytes,
-/// so that three times it holds the server's first flight.
+/// A client whose ClientHello is padded (RFC 7685) to about 1600 bytes,
+/// so that three times it holds the server's first flight twice.
 fn padded() -> ClientConfig {
+    padded_by(1400)
+}
+
+fn padded_by(n: usize) -> ClientConfig {
     let mut c = ClientConfig::new();
-    c.extra_extensions = vec![(21, vec![0; 800])];
+    c.extra_extensions = vec![(21, vec![0; n])];
+    // one datagram: the acceptor drops fragmented ClientHellos (until M10)
+    c.mtu = 9000;
     c
+}
+
+/// Under `CookiePolicy::WhenNeeded`: the ClientHello's length, and the
+/// bytes of the server's first flight if it took the hello without a
+/// cookie (None for a HelloRetryRequest).
+fn when_needed(key: &str, client: ClientConfig) -> (usize, Option<usize>) {
+    let config = Arc::new(server_builder(key).build().unwrap());
+    let a = Acceptor::with_config(config, CookiePolicy::WhenNeeded(cookie_keys()))
+        .with_time_provider(Arc::new(FixedTime(NOW_UNIX)));
+    let mut p = Pair::with_acceptor(a, client);
+    let ch1 = p.client_output();
+    let ch_len: usize = ch1.iter().map(Vec::len).sum();
+    for d in ch1 {
+        p.deliver(d);
+    }
+    assert!(p.drops.is_empty(), "{:?}", p.drops);
+    if !p.replies.is_empty() {
+        assert!(p.conn.is_none());
+        return (ch_len, None);
+    }
+    assert!(p.conn.is_some());
+    let sent: usize = p.server_output().iter().map(Vec::len).sum();
+    (ch_len, Some(sent))
 }
 
 #[test]
@@ -711,6 +740,73 @@ fn probe_when_needed_spoofed_hello_yields_unvalidated_new_for_existing_address()
         1,
         "a HelloRetryRequest to the address, nothing replaced"
     );
+}
+
+#[test]
+fn without_a_cookie_the_flight_fits_twice_in_three_times() {
+    // Review of the M9 pull request: one transmission within three times
+    // the hello is not enough. OpenSSL 4.1.1's client sends nothing after
+    // a ServerHello (no partial ACK, no retransmitted ClientHello), so if
+    // a datagram of the flight is lost, the resend must fit in the budget
+    // too. Across hello sizes and key types: a hello taken without a
+    // cookie leaves room for the flight twice, and a hello whose three
+    // times holds the flight once but not twice gets a HelloRetryRequest.
+    for key in ["server-p256", "server-p384", "server-ed25519"] {
+        let (_, flight) = when_needed(key, padded_by(4000));
+        let flight = flight.expect("a large hello is taken without a cookie");
+        let mut accepted = 0;
+        for pad in (0..3000).step_by(50) {
+            let (ch, sent) = when_needed(key, padded_by(pad));
+            match sent {
+                Some(sent) => {
+                    accepted += 1;
+                    // the same flight, but for the ECDSA signature's length
+                    assert!(sent.abs_diff(flight) <= 4, "{key} {pad}: {sent} {flight}");
+                    assert!(2 * sent <= 3 * ch, "{key}: {sent} twice > 3 x {ch}");
+                }
+                // the bound is an upper bound computed before signing;
+                // it may refuse a hello whose flight would just fit, but
+                // not one with plenty of room (a quarter)
+                None => assert!(
+                    8 * flight > 9 * ch,
+                    "{key}: {flight} would fit twice in 3 x {ch} with room to spare"
+                ),
+            }
+        }
+        assert!(accepted > 0, "{key}");
+        // once but not twice: the reviewer's probe (a 482-byte hello)
+        let pad = (0..3000)
+            .step_by(10)
+            .find(|p| {
+                let ch = client_hello1(padded_by(*p)).1.len();
+                flight <= 3 * ch && 2 * flight > 3 * ch
+            })
+            .unwrap();
+        assert_eq!(when_needed(key, padded_by(pad)).1, None, "{key} {pad}");
+    }
+}
+
+#[test]
+fn without_a_cookie_the_bound_follows_the_record_size_limit() {
+    // Review of the M9 pull request: a client's record_size_limit (RFC
+    // 8449) cuts the flight into many small records, which the bound must
+    // count, or the flight exceeds three times the hello and stalls even
+    // without loss.
+    for key in ["server-p256", "server-p384", "server-ed25519"] {
+        for limit in [64u16, 128, 512] {
+            let mut accepted = 0;
+            for pad in (0..6000).step_by(200) {
+                let mut c = padded_by(pad);
+                c.record_size_limit = Some(limit);
+                let (ch, sent) = when_needed(key, c);
+                if let Some(sent) = sent {
+                    accepted += 1;
+                    assert!(2 * sent <= 3 * ch, "{key} {limit}: {sent} twice > 3 x {ch}");
+                }
+            }
+            assert!(accepted > 0, "{key} {limit}");
+        }
+    }
 }
 
 #[test]

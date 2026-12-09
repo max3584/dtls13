@@ -14,7 +14,7 @@ use dtls13_keys::ClientHello1Hash;
 use crate::config::{ServerConfig, SystemTimeProvider, TimeProvider};
 use crate::error::Error;
 use crate::hello::{self, AfterRetry, BINDING_LEN, Hello};
-use crate::server::{Retry, ServerConnection, Setup};
+use crate::server::{Retry, ServerConnection, Setup, first_flight_bound};
 use crate::wire;
 
 /// The largest ClientHello body the acceptor reads from one datagram. A
@@ -46,10 +46,12 @@ pub enum CookiePolicy {
     /// allocated for it. rproxy's choice (docs/DESIGN.md §11, Q1).
     Always(CookieKeys),
     /// The cookie exchange is skipped when the client sent an acceptable
-    /// key share: for networks where amplification is not a concern (RFC
-    /// 9147 §5.1: "the server MAY be configured not to perform a cookie
-    /// exchange"). The connection then sends at most three times what it
-    /// received until the handshake completes. A HelloRetryRequest that
+    /// key share and three times the ClientHello holds the server's first
+    /// flight twice (once, and once more after a loss): for networks where
+    /// amplification is not a concern (RFC 9147 §5.1: "the server MAY be
+    /// configured not to perform a cookie exchange"). The connection then
+    /// sends at most three times what it received until the handshake
+    /// completes; a hello too small for that gets the cookie exchange. A HelloRetryRequest that
     /// asks for another key share still carries a cookie, so the acceptor
     /// stays stateless.
     WhenNeeded(CookieKeys),
@@ -388,29 +390,43 @@ impl Acceptor {
             // amplification is not a concern, so a refusal gets its alert
             // (at most 15 bytes) towards the unvalidated address.
             //
-            // Only when the whole first flight fits in three times the
-            // ClientHello (RFC 9147 §5.1: "A server SHOULD limit the amount
-            // of data it sends toward a client address to three times the
-            // amount of data sent by the client"): a client need not
+            // Only when two transmissions of the whole first flight fit in
+            // three times the ClientHello (RFC 9147 §5.1: "A server SHOULD
+            // limit the amount of data it sends toward a client address to
+            // three times the amount of data sent by the client"): the
+            // flight once, and once more after a loss. A client need not
             // acknowledge a partial flight (RFC 9147 §7.3: "the use of the
             // ACK message is optional, because the peer will retransmit in
-            // any case"), and OpenSSL 4.1's does not, so a flight held back
-            // by the limit would wait for the client while the client waits
-            // for the flight. A larger flight gets the cookie exchange,
-            // which validates the address (found with OpenSSL 4.1 in M9).
-            match hello::negotiate(&config, &hello, None).and_then(|neg| {
-                ServerConnection::accept(&config, setup.into_setup(&hello, neg, None, false))
-            }) {
-                Ok(conn) if conn.first_flight_bound() <= datagram.len().saturating_mul(3) => {
-                    return new_connection(conn, &hello, false);
-                }
-                Ok(_) => {}
+            // any case"), and OpenSSL 4.1's sends nothing after a
+            // ServerHello until it has the rest, so a flight the limit
+            // holds back waits for a client that waits for it. A larger
+            // flight gets the cookie exchange, which validates the address
+            // (found with OpenSSL 4.1 in M9). The bound is computed before
+            // the key exchange and the signature, so a hello that gets a
+            // HelloRetryRequest costs no more than under
+            // CookiePolicy::Always.
+            let neg = match hello::negotiate(&config, &hello, None) {
+                Ok(neg) => neg,
                 Err(e) => {
                     return match e.alert() {
                         Some(a) => alert(a, out),
                         None => Accept::Drop(DropReason::Internal),
                     };
                 }
+            };
+            let fits = first_flight_bound(&config, &hello, &neg)
+                .is_ok_and(|bound| bound.saturating_mul(2) <= datagram.len().saturating_mul(3));
+            if fits {
+                return match ServerConnection::accept(
+                    &config,
+                    setup.into_setup(&hello, neg, None, false),
+                ) {
+                    Ok(conn) => new_connection(conn, &hello, false),
+                    Err(e) => match e.alert() {
+                        Some(a) => alert(a, out),
+                        None => Accept::Drop(DropReason::Internal),
+                    },
+                };
             }
         }
         self.hello_retry(&config, &hello, peer, unix, record_seq, datagram.len(), out)

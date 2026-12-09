@@ -12,6 +12,15 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   `accept`, or `accept_requiring_cookie`), from the datagram and the
   address's connection, by the rules of RFC 9147 §5.11 (the routing of
   docs/DESIGN.md §4.3 in one call).
+- `ServerConfigBuilder::with_idle_timeout` (off by default) and
+  `Error::IdleTimeout`: an established connection ends, with a
+  close_notify, when no authentic record came from the client for that
+  long; the deadline is part of `poll_timeout`.
+- `ServerConfigBuilder::with_empty_session_ticket` (on by default): one
+  NewSessionTicket with `ticket_lifetime` 0 after the handshake, as its own
+  post-handshake flight; no resumption is offered. OpenSSL 4.1.1's client
+  otherwise stalls after a handshake whose first flight datagram was lost
+  (docs/DESIGN.md §9.5). A `key_update` waits until it is acknowledged.
 - `Acceptor` (RFC 9147 §5.1): the stateless first step of a DTLS 1.3
   server. A ClientHello without a cookie gets a HelloRetryRequest whose
   cookie (`dtls13-cookie`) carries the cipher suite, the requested group,
@@ -65,8 +74,11 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
 ### Fixed
 
 - `CookiePolicy::WhenNeeded` no longer starts a connection whose first
-  flight does not fit in three times the ClientHello: such a hello gets the
-  cookie exchange instead. The flight held back by the anti-amplification
-  limit waited for the client, and a client need not acknowledge a partial
-  flight (RFC 9147 §7.3); OpenSSL 4.1's does not, so its handshakes stalled
-  until the deadline.
+  flight would not fit twice in three times the ClientHello: such a hello
+  gets the cookie exchange instead. The flight held back by the
+  anti-amplification limit waited for the client, and a client need not
+  acknowledge a partial flight (RFC 9147 §7.3); OpenSSL 4.1's sends
+  nothing after a ServerHello, so its handshakes stalled until the
+  deadline, also after a single lost datagram. The bound is computed
+  before the key exchange and the signature and counts the client's
+  record_size_limit.

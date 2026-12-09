@@ -62,7 +62,7 @@ webpki = ["dtls13-cert/webpki"]
 
 [[example]]
 name = "echo_server"
-required-features = ["server", "aws-lc-rs"]
+required-features = ["server", "aws-lc-rs", "webpki"]
 
 [package.metadata.docs.rs]
 all-features = true

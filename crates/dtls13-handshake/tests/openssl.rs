@@ -307,6 +307,7 @@ fn run(name: &str) {
                     let out = s.apply(Op::KeyUpdate(s.offset(Instant::now()), true));
                     send(&mut s, out, &mut loss, to);
                     phase = Phase::KeyUpdate;
+                    last_ping = Instant::now();
                 }
                 KeyUpdates::Client => {
                     stdin.write_all(b"{keyup:req}\n").unwrap();
@@ -314,6 +315,17 @@ fn run(name: &str) {
                     phase = Phase::KeyUpdate;
                 }
             },
+            // a KeyUpdate waits for the ticket's ACK (RFC 9147 §8): try
+            // again
+            Phase::KeyUpdate
+                if case.key_updates == KeyUpdates::Server
+                    && s.key_update_refused
+                    && last_ping.elapsed() > Duration::from_millis(200) =>
+            {
+                let out = s.apply(Op::KeyUpdate(s.offset(Instant::now()), true));
+                send(&mut s, out, &mut loss, to);
+                last_ping = Instant::now();
+            }
             // OpenSSL answers update_requested with the next data it
             // writes (RFC 8446 §4.6.3: "prior to sending its next
             // Application Data record"), so ping 2 comes once the server's
@@ -461,6 +473,7 @@ cases!(
     hrr_group,
     no_cookie,
     no_cookie_small_hello,
+    no_cookie_once_not_twice,
     client_auth_p256,
     client_auth_ed25519,
     client_auth_optional_none,
@@ -468,6 +481,7 @@ cases!(
     key_update_client,
     mtu_fragments,
     lost_flight,
+    lost_server_hello,
     lost_finished,
     lost_final_ack,
     lost_key_update,

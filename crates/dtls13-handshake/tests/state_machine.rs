@@ -494,6 +494,10 @@ fn the_flight_is_retransmitted_on_timeout() {
     }
     assert!(p.complete());
     p.server_to_client();
+    // the client acknowledges the NewSessionTicket that came with the ACK
+    for d in p.client_output() {
+        p.deliver(d);
+    }
     // the timer is off once the client's flight arrived (implicit ACK,
     // RFC 9147 §7.2); only the grace period of the handshake keys is left
     assert!(p.conn().poll_timeout().unwrap() - p.now >= Duration::from_secs(200));
@@ -675,7 +679,10 @@ fn the_handshake_keys_are_retired_after_the_grace_period() {
         p.deliver(d);
     }
     p.server_to_client();
-    // the client uses epoch 3
+    // the client uses epoch 3 (and acknowledges the NewSessionTicket)
+    for d in p.client_output() {
+        p.deliver(d);
+    }
     let mut out = vec![0u8; 256];
     let n = p.client.send(b"x", &mut out).unwrap();
     p.deliver(out[..n].to_vec());
@@ -745,4 +752,59 @@ fn memory_usage_is_small_once_established() {
     p.server_to_client();
     let established = p.conn().memory_usage();
     assert!(established <= peak, "{established} > {peak}");
+}
+
+#[test]
+fn an_idle_connection_ends_after_the_idle_timeout() {
+    // docs/DESIGN.md §3.13, "As implemented (M9)": off by default; when
+    // set, only the client's authentic records keep the connection alive
+    let config = std::sync::Arc::new(
+        server_builder("server-p256")
+            .with_idle_timeout(Some(Duration::from_secs(10)))
+            .build()
+            .unwrap(),
+    );
+    assert_eq!(config.idle_timeout(), Some(Duration::from_secs(10)));
+    let mut p = connected(config, ClientConfig::new());
+    let start = p.now;
+    // the client's data at 6 s moves the deadline
+    p.now += Duration::from_secs(6);
+    let mut out = vec![0u8; 2048];
+    let n = p.client.send(b"alive", &mut out).unwrap();
+    p.deliver(out[..n].to_vec());
+    assert_eq!(
+        p.server_received.last().map(Vec::as_slice),
+        Some(&b"alive"[..])
+    );
+    // the server's own data does not
+    p.now += Duration::from_secs(3);
+    let now = p.now;
+    let m = p.conn().send(now, b"from the server", &mut out).unwrap();
+    assert!(m > 0);
+    // a forged unprotected record does not either
+    p.deliver(vec![0x15, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 9, 0, 2, 1, 0]);
+    assert!(
+        p.conn().poll_timeout().unwrap() <= start + Duration::from_secs(16),
+        "the deadline is 10 s after the client's last record"
+    );
+    p.advance(Duration::from_secs(6));
+    assert!(p.events.is_empty() || p.failed().is_none());
+    p.advance(Duration::from_millis(1100));
+    let sent = p.server_output();
+    assert_eq!(p.failed(), Some(&dtls13_handshake::Error::IdleTimeout));
+    assert!(p.conn().is_closed());
+    assert_eq!(sent.len(), 1, "a close_notify");
+    for mut d in sent {
+        p.client.handle_datagram(p.now, &mut d);
+    }
+}
+
+#[test]
+fn without_an_idle_timeout_a_quiet_connection_stays() {
+    let mut p = connected(server_config(), ClientConfig::new());
+    for _ in 0..10 {
+        p.advance(Duration::from_secs(3600));
+    }
+    assert!(p.failed().is_none());
+    assert!(!p.conn().is_closed());
 }

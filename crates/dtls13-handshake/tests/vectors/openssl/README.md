@@ -4,7 +4,8 @@ Each file is one DTLS 1.3 handshake between OpenSSL 4.1.1's client
 (`openssl s_client -dtls1_3`, Apache-2.0, built from the release tarball
 `openssl-4.1.1.tar.gz`, SHA-256
 `cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62`) and
-this crate's server over UDP on the loopback, recorded on 2026-12-09 by
+this crate's server over UDP on the loopback, recorded on 2026-12-09 (22
+cases) by
 `tests/openssl.rs` with
 
 ```sh
@@ -17,12 +18,15 @@ file each, named after the case) are the table `CASES` of
 `tests/common/interop.rs`: OpenSSL's defaults; each group (X25519,
 secp256r1, secp384r1); each server key type (ECDSA P-256 and P-384,
 Ed25519) and cipher suite; a HelloRetryRequest that asks for another group;
-`CookiePolicy::WhenNeeded` with a large and with a small ClientHello;
+`CookiePolicy::WhenNeeded` with a large and with a small ClientHello, and
+with a 482-byte one whose ServerHello datagram is lost;
 client certificates (P-256, Ed25519, optional and absent); KeyUpdates from
 either side; small MTUs on both sides (the server's flight and the
 client's certificate flight fragmented); chosen lost datagrams (the
-server's whole flight, the client's final flight, the server's ACK of it,
-the server's KeyUpdate) and random loss.
+server's whole flight, its datagram with the ServerHello alone, the
+client's final flight, the server's ACK of it with the NewSessionTicket,
+the server's KeyUpdate) and random loss. Every server here sends the
+empty NewSessionTicket (the default).
 
 ## What a file holds
 

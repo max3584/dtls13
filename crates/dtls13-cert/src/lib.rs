@@ -23,7 +23,7 @@
 //!   key; [`select_scheme`] and [`usable_for_handshake`] apply the scheme
 //!   rules of each version.
 //! - [`ClientCertVerifier`] decides whether to ask for a client certificate
-//!   and verifies it; [`WebPkiClientVerifier`] (feature `webpki`, default)
+//!   and verifies it; `WebPkiClientVerifier` (feature `webpki`, default)
 //!   does so with rustls-webpki: path building to the trust anchors,
 //!   validity at the caller's time, id-kp-clientAuth, name and basic
 //!   constraints, optional CRLs.

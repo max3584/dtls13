@@ -26,4 +26,5 @@ the rules in docs/DESIGN.md ("Library hygiene").
 - The crate documentation: a complete server, the routing rules (RFC 9147
   §5.11), the features.
 - `examples/echo_server.rs`: an echo server on `std::net::UdpSocket` with
-  PEM or DER keys, optional client certificates, any number of clients.
+  PEM or DER keys, optional client certificates, a connection cap and an
+  idle timeout; a failed send drops that peer only.

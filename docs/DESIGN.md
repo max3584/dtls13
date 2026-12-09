@@ -1699,7 +1699,11 @@ client certificates and KeyUpdate.) The rules were checked against the RFC texts
   random, to the acceptor (RFC 9147 §5.11, a new association; the
   connection also reports `Event::NewAssociationRequested` once if it
   gets one). The tests' router (`tests/common`) does exactly this, and
-  §4.3 shows it.
+  §4.3 shows it. Since M9 `Acceptor::route` makes the decision (§3.13,
+  "As implemented (M9)"); a router that uses it never hands such a
+  ClientHello to the connection, so `NewAssociationRequested` only
+  reaches routers that send everything to the connection first. The
+  event stays for them (removing it would gain nothing).
 - **Replacing an existing connection** (review of the M8 pull request).
   Under `CookiePolicy::WhenNeeded` a ClientHello with an acceptable share
   gives a connection without a cookie, so anyone who spoofs a live
@@ -1986,23 +1990,94 @@ interop results are in §9.5.
   shape, a complete echo server on a blocking socket (compiled as a
   doctest, not run: it binds a socket and reads key files), the routing
   rules with their reasons, and the features.
-- **`CookiePolicy::WhenNeeded` changed** (found with OpenSSL 4.1, §9.5):
-  a ClientHello without a cookie gets a connection only when the server's
-  whole first flight fits in three times the datagram
-  (`first_flight_bound`: the message bytes plus 40 bytes per fragment at
-  the MTU, an upper bound); otherwise the cookie exchange. Before, the
-  connection sent what the budget of §5.2 allowed and waited for more
-  bytes from the client. A client need not acknowledge a partial flight
-  (RFC 9147 §7.3: "the use of the ACK message is optional, because the
-  peer will retransmit in any case"), OpenSSL 4.1.1's does not, and the
-  server's timer was not armed while the budget held the flight back:
-  both sides waited until the handshake deadline. Arming the timer would
-  not have helped, since the budget would still hold the flight. With
+- **`CookiePolicy::WhenNeeded` changed** (found with OpenSSL 4.1, §9.5,
+  and tightened after the review of the M9 pull request): a ClientHello
+  without a cookie gets a connection only when **two** transmissions of
+  the server's whole first flight fit in three times the datagram;
+  otherwise the cookie exchange. Before, the connection sent what the
+  budget of §5.2 allowed and waited for more bytes from the client. A
+  client need not acknowledge a partial flight (RFC 9147 §7.3: "the use
+  of the ACK message is optional, because the peer will retransmit in
+  any case"), and OpenSSL 4.1.1's client sends nothing at all once it has
+  a ServerHello (no partial ACK, no retransmitted ClientHello), so
+  nothing but the server's own timer ever moves such a handshake, and
+  nothing the client sends extends the budget. The first fix asked for
+  one transmission only; the review showed that a single lost datagram
+  then stalls the handshake just the same (a 482-byte hello, the
+  ServerHello datagram lost: the resend got the 198 bytes left of the
+  budget, then nothing until the 30 s deadline). Two transmissions cover
+  one loss; a second loss of the flight can still stall such a
+  connection until the handshake deadline, which is the price of
+  skipping the cookie on a network declared free of amplification
+  concerns. The bound (`first_flight_bound` in `server.rs`) is computed
+  before the key exchange and the signature, from the configuration
+  alone: the ServerHello with the group's share length, the
+  EncryptedExtensions and CertificateRequest bodies, the certificate
+  chain, a CertificateVerify of the longest signature (104 bytes, DER
+  ECDSA P-384), the Finished, and 40 bytes for every fragment, the
+  fragments cut by the MTU and by the client's record_size_limit (RFC
+  8449; with a limit of 64 the flight is many small records, which the
+  first fix did not count, so it overran three times the hello even
+  without loss). So a hello that gets a HelloRetryRequest costs no
+  ECDHE and no signature, as under `CookiePolicy::Always`. With
   OpenSSL's default hello (1480 bytes, with its X25519MLKEM768 share) the
-  flight fits and there is no HelloRetryRequest; an X25519-only hello
-  (240 bytes) gets one. Retransmissions of an unvalidated connection stay
-  within the budget (the client's retransmissions extend it).
-
+  flight fits twice and there is no HelloRetryRequest; an X25519-only
+  hello (240 bytes) and the review's 482-byte hello get one. Unit tests:
+  across hello sizes and key types a hello taken without a cookie leaves
+  room for the flight twice, and one that holds it once but not twice
+  gets a HelloRetryRequest; with record_size_limit 64, 128 and 512 the
+  same holds. Interop cases `no_cookie`, `no_cookie_small_hello`,
+  `no_cookie_once_not_twice`.
+- **An empty NewSessionTicket after the handshake** (on by default,
+  `ServerConfigBuilder::with_empty_session_ticket`). OpenSSL 4.1.1's
+  client does not finish its handshake when the server's datagram with
+  the ServerHello is lost while a later datagram of the flight (with the
+  Finished) arrives, unless a NewSessionTicket follows the server's ACK
+  (§9.5, issue 2). So the server sends one NewSessionTicket with
+  `ticket_lifetime` 0 (RFC 8446 §4.6.1: "a value of zero indicates that
+  the ticket should be discarded immediately") and an 8-byte random
+  ticket, no extensions: no resumption is offered (§2). It is a
+  post-handshake flight of its own (RFC 9147 §5.8.4), in the slot of the
+  server's KeyUpdate: sent with the final ACK, resent on the
+  retransmission timer, dropped without failing the connection after the
+  retransmission limit; `key_update` is refused with
+  `Error::KeyUpdateInProgress` (and an owed answer to update_requested
+  waits) until it is acknowledged, because RFC 9147 §8 and erratum 8047
+  move to new keys only once every earlier message is acknowledged. The
+  cost: one record (about 55 bytes) and its ACK per handshake, and a
+  KeyUpdate delayed by about one round trip. Checked with the interop
+  harness: with the drop pattern of issue 2 every handshake completes
+  with the ticket (cases `lost_server_hello` and
+  `no_cookie_once_not_twice`, 5 of 5 runs of several key types) and
+  stalls without it (`DTLS13_TICKET=0`); the full matrix passes with
+  it, and a lost ACK of the ticket is recovered. Unit tests in
+  `key_update.rs`. It does not help issue 1 of §9.5.
+- **Idle timeout** (review of the M9 pull request:
+  `handshake_timeout` was the only timeout).
+  `ServerConfigBuilder::with_idle_timeout(Option<Duration>)` ends an
+  established connection when no authentic (protected) record has come
+  from the client for that long (`Error::IdleTimeout`, with a
+  close_notify; the deadline is part of `poll_timeout`). What the server
+  sends does not count, nor does anything unprotected. **Off by
+  default**: the application owns its session table and its eviction
+  (§4.1), DTLS has no keep-alive, and a useful value depends on the
+  application's traffic; the echo example uses 300 s.
+- **Send errors in the example and the documentation** (review): a
+  failing `send_to` concerns one peer (a ClientHello from source port 0
+  or a broadcast address gets EINVAL or EACCES), so it is logged and that
+  peer's connection dropped; only `bind` and `recv_from` errors end the
+  loop, and `recv_from`'s ConnectionRefused and ConnectionReset (an ICMP
+  error of an earlier send; WSAECONNRESET on Windows) are ignored. The
+  example also caps its table (`--max-connections`, 1000) and removes
+  closed, failed and idle connections.
+- **Feature combinations** (review): the example needs `webpki` too, the
+  facade's doctest compiles without features, and the intra-doc links of
+  the facade, `dtls13-cert` and `dtls13-handshake` resolve with any
+  combination of features. The CI job `features`
+  (`.github/scripts/features.sh`, not required yet) checks every crate
+  without its default features and with each feature alone, the facade
+  with all eight combinations (clippy with all targets, doctests, docs),
+  and the docs of the workspace without default features.
 ---
 
 ## 4. The sans-I/O API
@@ -2199,9 +2274,10 @@ As implemented (M9): as above, with `Acceptor::route` for the routing,
 `CookieKeys::with_schedule` (keys that rotate on their own), the
 certificate chain and key from PEM or DER files, `--client-ca` and
 `--require-client-cert` for client certificates (`WebPkiClientVerifier`),
-`--mtu` and `--when-needed`. The interop workflow runs it with each server
-key type against three `openssl s_client -dtls1_3` at once, with client
-certificates.
+`--mtu`, `--when-needed`, a cap on the table (`--max-connections`, 1000)
+and an idle timeout (`--idle-timeout`, 300 s); a failed send drops that
+peer only. The interop workflow runs it with each server key type against
+three `openssl s_client -dtls1_3` at once, with client certificates.
 
 ---
 
@@ -2245,10 +2321,10 @@ certificates.
   received until the handshake completes, and stalls (waits for more client
   datagrams or the timer) when the budget runs out. As implemented
   (`CookiePolicy::WhenNeeded`, M8 and M9): a connection without a cookie is
-  made only when its whole first flight fits in the budget; a larger
-  flight gets the cookie exchange, because a client that does not
-  acknowledge partial flights (OpenSSL 4.1) would wait for the rest
-  forever (§3.13, "As implemented (M9)").
+  made only when two transmissions of its whole first flight fit in the
+  budget; a larger flight gets the cookie exchange, because a client that
+  sends nothing after a ServerHello (OpenSSL 4.1) neither acknowledges a
+  partial flight nor extends the budget (§3.13, "As implemented (M9)").
 - No alert is sent in reply to a record that fails deprotection (RFC 9147
   §4.5.2).
 
@@ -2304,7 +2380,12 @@ the global bound; the acceptor's pool has its own global cap.
 - RFC 9147 §5.11: an epoch-0 ClientHello on an address with a live connection
   goes through the acceptor; the old connection is dropped only when the new one
   is validated (cookie) or completes, which the API exposes as
-  `Event::NewAssociationRequested` plus the user's replace step.
+  `Event::NewAssociationRequested` plus the user's replace step. As
+  implemented (M8, M9): `Acceptor::route` returns
+  `Route::AcceptRequiringCookie` for such a ClientHello, and only a
+  validated new connection replaces the old one
+  (`AcceptedHello::may_replace_existing`); `NewAssociationRequested` is
+  seen only by routers that do not use `route`.
 
 ### 5.6 Constant time and secrets
 
@@ -2876,26 +2957,30 @@ builds OpenSSL 4.1.1 from `openssl-4.1.1.tar.gz` of the GitHub release
 (SHA-256 `cb6a1080...db8fc62`, the same on openssl.org; `no-shared`,
 `build_programs` only, cached), then:
 
-- `dtls13-handshake`'s `tests/openssl.rs`: 20 cases, each `openssl
+- `dtls13-handshake`'s `tests/openssl.rs`: 22 cases, each `openssl
   s_client -dtls1_3` against the server over UDP on the loopback with an
   echo: OpenSSL's defaults; X25519, secp256r1, secp384r1; ECDSA P-256,
   P-384 and Ed25519 server keys; the three suites; a HelloRetryRequest
   asking for another group (every case but one goes through the cookie
   HelloRetryRequest); `CookiePolicy::WhenNeeded` with a large and a small
-  hello; client certificates (P-256 and Ed25519 mandatory, optional and
+  hello, and a 482-byte hello whose ServerHello datagram is lost;
+  client certificates (P-256 and Ed25519 mandatory, optional and
   not sent); a KeyUpdate of the server (update_requested) and of the
   client (`{keyup:req}` in s_client's advanced command mode); MTUs of 200
   (server) and 400 (client) bytes; chosen lost datagrams (the server's
-  whole first flight, the client's final flight, the server's final ACK,
-  the server's KeyUpdate) and random loss of one datagram in five both
-  ways (a small loss "proxy" inside the test). All 20 pass. Each case
+  whole first flight, its datagram with the ServerHello alone, the
+  client's final flight, the server's final ACK with the ticket, the
+  server's KeyUpdate) and random loss of one datagram in five both ways
+  (a small loss "proxy" inside the test). All 22 pass. s_client has no
+  option to send record_size_limit, so that path is covered by the unit
+  tests only. Each case
   checks the negotiated suite and group, the HelloRetryRequest, the
   client certificate and the KeyUpdates, and replays its own recording.
 - the echo example with each server key type and three clients at once.
 
 **Recorded-handshake vectors.** Each live case writes a recording of the
 server side (every call on the acceptor and the connection with its time,
-every datagram out, the data and events); the 20 recordings are in
+every datagram out, the data and events); the 22 recordings are in
 `crates/dtls13-handshake/tests/vectors/openssl/` and `tests/recorded.rs`
 replays them on every `cargo test`, comparing every datagram the server
 sends byte for byte. The server is made deterministic by the test harness,
@@ -2914,34 +2999,44 @@ and CertificateVerify and decrypted our records in every recording.
 **Found.**
 
 - Our bug: `CookiePolicy::WhenNeeded` stalled with OpenSSL (§3.13, "As
-  implemented (M9)"); fixed, with a regression test in `acceptor.rs` and
-  the cases `no_cookie` and `no_cookie_small_hello`.
+  implemented (M9)"); fixed (two transmissions of the flight within the
+  budget, the bound computed before signing and counting the
+  record_size_limit), with regression tests in `acceptor.rs` and the cases
+  `no_cookie`, `no_cookie_small_hello` and `no_cookie_once_not_twice`.
 - OpenSSL 4.1.1 offers X25519MLKEM768 in DTLS 1.3 by default (first in
   supported_groups, with a share, and a second share for X25519); its
   default ClientHello is 1480 bytes, so on a path with a 1500-byte MTU it
   would be fragmented, which the acceptor drops until the pool of M10.
 - OpenSSL 4.1.1's client stops sending application data in two
-  situations, both reproduced with the instrumented client and kept out
-  of the matrix (the matrix drops other datagrams instead):
+  situations, both reproduced between OpenSSL's own s_server and s_client
+  with a dropping UDP proxy:
   1. When its ACK of the server's KeyUpdate is lost, it receives the
      server's retransmitted KeyUpdate, acknowledges it and completes its
      own KeyUpdate, and then never sends the next application data.
-     Reproduced between OpenSSL's own s_server and s_client with a
-     dropping UDP proxy, so it is not ours.
-  2. When the server's first flight datagram (ServerHello to
-     CertificateVerify) is lost but the next one (Finished) arrives, the
-     client buffers that Finished, completes the handshake from the
-     retransmission, then receives the retransmitted Finished while it
-     waits for the ACK of its own; after our ACK of its Finished its state
-     machine leaves the ACK state for a pending write (apparently the ACK
-     it owes for the retransmission, `ack_for_retransmit`) and never gets
-     to "negotiation finished" (seen with the client's state machine
-     instrumented;
-     OpenSSL's own s_server packs its flight differently and was not seen
-     to trigger it). Our server's behaviour there (resending the whole
-     flight on timeout or on the client's retransmitted ClientHello,
-     RFC 9147 §5.8) is what RFC 9147 asks. Both are worth reporting to
-     OpenSSL; issues #32891 and #33715 are close but not the same.
+     Not ours, and the empty NewSessionTicket does not help; kept out of
+     the matrix (`lost_key_update` drops the server's KeyUpdate instead).
+  2. When the server's datagram with the ServerHello is lost but a later
+     datagram of its flight (with the Finished) arrives, the client
+     buffers the Finished, completes the flight from the retransmission,
+     sends its Finished, receives the retransmitted Finished while it
+     waits for the ACK of its own, and after the server's ACK never gets
+     to "negotiation finished" nor sends application data. Reproduced
+     between OpenSSL's own s_server and s_client (the review of the M9
+     pull request; checked again here): `s_server -dtls1_3 -mtu 600
+     -num_tickets 0`, the server's first datagram after the
+     HelloRetryRequest dropped, the client's data typed after the
+     handshake. With s_server's default two NewSessionTickets the same
+     run completes: the tickets that follow the ACK get the client going
+     again, which is why it was first thought to depend on how the flight
+     is packed. With the client's state machine instrumented, the write
+     transition after the ACK stays short of `TLS_ST_OK` (apparently the
+     ACK owed for the retransmitted Finished, `ack_for_retransmit`). A
+     server without NewSessionTickets, as ours was, exposes every OpenSSL
+     4.1.1 client to it; hence the empty NewSessionTicket (§3.13, "As
+     implemented (M9)"), with which the cases `lost_server_hello` and
+     `no_cookie_once_not_twice` complete (and stall without it).
+  Neither is filed upstream yet; drafts of both reports were written for
+  the owner. OpenSSL issues #32891 and #33715 are close but not the same.
 
 ### 9.6 State-machine learning and protocol fuzzers (later)
 

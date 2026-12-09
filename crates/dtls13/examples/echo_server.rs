@@ -4,7 +4,7 @@
 //! ```sh
 //! cargo run -p dtls13 --example echo_server -- cert.pem key.pem \
 //!     [--listen 127.0.0.1:4433] [--client-ca ca.pem [--require-client-cert]] \
-//!     [--mtu 1200] [--when-needed]
+//!     [--mtu 1200] [--when-needed] [--max-connections 1000] [--idle-timeout 300]
 //! ```
 //!
 //! `cert.pem` is the server's chain (leaf first) and `key.pem` its private
@@ -13,7 +13,13 @@
 //! client certificate issued under that root (mandatory with
 //! `--require-client-cert`). `--when-needed` skips the cookie exchange
 //! for hellos whose share is acceptable (`CookiePolicy::WhenNeeded`, for
-//! networks where amplification is not a concern). Try it with OpenSSL
+//! networks where amplification is not a concern). At most
+//! `--max-connections` connections are kept (1000; a ClientHello beyond
+//! that still gets its stateless HelloRetryRequest but no connection), and
+//! a connection quiet for `--idle-timeout` seconds ends (300; 0 turns it
+//! off). A send that fails concerns one peer only (for example a source
+//! port 0 or a broadcast address): it is logged and that peer dropped.
+//! Try it with OpenSSL
 //! 4.1 or later:
 //!
 //! ```sh
@@ -51,15 +57,20 @@ struct Args {
     require_client_cert: bool,
     mtu: Option<usize>,
     when_needed: bool,
+    max_connections: usize,
+    idle_timeout: Option<Duration>,
 }
 
 const USAGE: &str = "usage: echo_server <cert> <key> [--listen ADDR] [--client-ca ROOT \
-                     [--require-client-cert]] [--mtu N] [--when-needed]";
+                     [--require-client-cert]] [--mtu N] [--when-needed] \
+                     [--max-connections N] [--idle-timeout SECONDS]";
 
 fn parse_args() -> Result<Args> {
     let mut positional = Vec::new();
     let mut listen: SocketAddr = "127.0.0.1:4433".parse()?;
     let (mut client_ca, mut require, mut mtu, mut when_needed) = (None, false, None, false);
+    let mut max_connections = 1000;
+    let mut idle_timeout = Some(Duration::from_secs(300));
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = || {
@@ -72,6 +83,12 @@ fn parse_args() -> Result<Args> {
             "--require-client-cert" => require = true,
             "--mtu" => mtu = Some(value()?.parse()?),
             "--when-needed" => when_needed = true,
+            "--max-connections" => max_connections = value()?.parse()?,
+            // 0 turns it off
+            "--idle-timeout" => {
+                let secs: u64 = value()?.parse()?;
+                idle_timeout = (secs > 0).then(|| Duration::from_secs(secs));
+            }
             "-h" | "--help" => return Err(USAGE.into()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}").into()),
             _ => positional.push(a),
@@ -86,6 +103,8 @@ fn parse_args() -> Result<Args> {
         require_client_cert: require,
         mtu,
         when_needed,
+        max_connections,
+        idle_timeout,
     })
 }
 
@@ -147,6 +166,9 @@ fn main() -> Result<()> {
     if let Some(mtu) = args.mtu {
         builder = builder.with_mtu(mtu);
     }
+    // DTLS has no keep-alive: a client that went away without a
+    // close_notify is noticed only by its silence
+    builder = builder.with_idle_timeout(args.idle_timeout);
     let config = Arc::new(builder.build()?);
 
     // Cookie keys that rotate by themselves (the acceptor refreshes them),
@@ -168,6 +190,7 @@ fn main() -> Result<()> {
         socket: UdpSocket::bind(args.listen)?,
         acceptor: Acceptor::with_config(config, policy),
         conns: HashMap::new(),
+        max_connections: args.max_connections,
         out: vec![0; 2048],
     };
     eprintln!("listening on {}", server.socket.local_addr()?);
@@ -178,6 +201,9 @@ struct Server {
     socket: UdpSocket,
     acceptor: Acceptor,
     conns: HashMap<SocketAddr, Box<ServerConnection>>,
+    /// New connections beyond this many are refused (a real server would
+    /// also cap per address prefix and evict unfinished handshakes first).
+    max_connections: usize,
     out: Vec<u8>,
 }
 
@@ -193,10 +219,16 @@ impl Server {
             });
             self.socket.set_read_timeout(wait)?;
             match self.socket.recv_from(&mut buf) {
-                Ok((n, peer)) => self.datagram(peer, &mut buf[..n])?,
+                Ok((n, peer)) => self.datagram(peer, &mut buf[..n]),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                // e.g. an ICMP port unreachable reported on Linux
-                Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
+                // an ICMP error of an earlier send, reported on the next
+                // receive (port unreachable on Linux, WSAECONNRESET on
+                // Windows): not this socket's fault
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                    ) => {}
                 Err(e) => return Err(e.into()),
             }
             let now = Instant::now();
@@ -205,25 +237,43 @@ impl Server {
                     conn.handle_timeout(now);
                 }
             }
-            self.flush()?;
+            self.flush();
+        }
+    }
+
+    /// Sends one datagram. A failure concerns that peer only (a source
+    /// address one cannot send to, such as port 0 or a broadcast address,
+    /// or a route that went away): it is logged and the peer's connection,
+    /// if any, is dropped, and the server goes on.
+    fn send(socket: &UdpSocket, data: &[u8], peer: SocketAddr) -> bool {
+        match socket.send_to(data, peer) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("{peer}: send failed: {e}");
+                false
+            }
         }
     }
 
     /// One datagram from `peer`, routed as docs/DESIGN.md §4.3 says.
-    fn datagram(&mut self, peer: SocketAddr, datagram: &mut [u8]) -> Result<()> {
+    fn datagram(&mut self, peer: SocketAddr, datagram: &mut [u8]) {
         let now = Instant::now();
         let route = Acceptor::route(datagram, self.conns.get(&peer).map(|c| &**c));
         if route == Route::Connection {
             let Some(conn) = self.conns.get_mut(&peer) else {
-                return Ok(());
+                return;
             };
+            let mut ok = true;
             for data in conn.handle_datagram(now, datagram) {
                 // echo; refused only before the handshake or after close
                 if let Ok(n) = conn.send(now, data, &mut self.out) {
-                    self.socket.send_to(&self.out[..n], peer)?;
+                    ok &= Self::send(&self.socket, &self.out[..n], peer);
                 }
             }
-            return Ok(());
+            if !ok {
+                self.conns.remove(&peer);
+            }
+            return;
         }
         let result = if route == Route::AcceptRequiringCookie {
             // a new ClientHello on an address with a connection: it must
@@ -238,30 +288,39 @@ impl Server {
         match result {
             // a HelloRetryRequest or an alert; nothing was kept
             Accept::Reply(n) => {
-                self.socket.send_to(&self.out[..n], peer)?;
+                Self::send(&self.socket, &self.out[..n], peer);
             }
             Accept::New { conn, hello } => {
-                if route == Route::Accept || hello.may_replace_existing() {
-                    eprintln!(
-                        "{peer}: new connection (server name {:?})",
-                        hello.server_name
-                    );
-                    self.conns.insert(peer, conn);
+                if route == Route::AcceptRequiringCookie && !hello.may_replace_existing() {
+                    return; // never with accept_requiring_cookie
                 }
+                if route == Route::Accept && self.conns.len() >= self.max_connections {
+                    eprintln!("{peer}: refused, {} connections", self.conns.len());
+                    return;
+                }
+                eprintln!(
+                    "{peer}: new connection (server name {:?})",
+                    hello.server_name
+                );
+                self.conns.insert(peer, conn);
             }
             // not a usable ClientHello: dropped silently
             Accept::Drop(_) => {}
             _ => {}
         }
-        Ok(())
     }
 
-    /// Sends what the connections have to send and reads their events.
-    fn flush(&mut self) -> Result<()> {
+    /// Sends what the connections have to send, reads their events, and
+    /// removes the connections that ended.
+    fn flush(&mut self) {
         let now = Instant::now();
+        let mut unreachable = Vec::new();
         for (peer, conn) in &mut self.conns {
             while let Some(n) = conn.poll_transmit(now, &mut self.out) {
-                self.socket.send_to(&self.out[..n], peer)?;
+                if !Self::send(&self.socket, &self.out[..n], *peer) {
+                    unreachable.push(*peer);
+                    break;
+                }
             }
             while let Some(event) = conn.poll_event() {
                 match event {
@@ -281,8 +340,11 @@ impl Server {
                 }
             }
         }
-        // a closed or failed connection has sent its last alert above
+        for peer in unreachable {
+            self.conns.remove(&peer);
+        }
+        // closed, failed (a timeout included) or idle: each has sent its
+        // last alert above
         self.conns.retain(|_, c| !c.is_closed());
-        Ok(())
     }
 }

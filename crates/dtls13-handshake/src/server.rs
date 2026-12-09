@@ -13,8 +13,8 @@ use dtls13_codec::{
     Ack, Alert, AlertDescription, Certificate, CertificateRequest, CertificateVerify, CipherSuite,
     ContentType, Decode, DistinguishedName, DtlsVersion, Encode, EncryptedExtensions, Extension,
     Extensions, Finished, HandshakeFragment, HandshakeMessage, HandshakeType, KeyShareEntry,
-    KeyUpdate, KeyUpdateRequest, List, NamedGroup, ProtocolName, ProtocolVersion, RecordNumber,
-    ServerHello, SignatureScheme,
+    KeyUpdate, KeyUpdateRequest, List, NamedGroup, NewSessionTicket, ProtocolName, ProtocolVersion,
+    RecordNumber, ServerHello, SignatureScheme,
 };
 use dtls13_crypto::CryptoProvider;
 use dtls13_fragment::{
@@ -68,8 +68,14 @@ pub enum Event {
     },
     /// A ClientHello with another `random` arrived on this connection: the
     /// client may have started a new association (RFC 9147 §5.11). Pass
-    /// the datagram to the acceptor; keep this connection until the new
-    /// one completes its handshake.
+    /// the datagram to `Acceptor::accept_requiring_cookie`; keep this
+    /// connection until the new one is validated.
+    ///
+    /// A router that uses [`Acceptor::route`](crate::Acceptor::route)
+    /// never sends such a ClientHello to the connection
+    /// ([`Route::AcceptRequiringCookie`](crate::Route::AcceptRequiringCookie)),
+    /// so it never sees this event; it is for routers that send every
+    /// datagram of an address to its connection first.
     NewAssociationRequested,
 }
 
@@ -245,9 +251,14 @@ pub struct ServerConnection {
     acks: AckTracker,
     ack_now: bool,
     send_seq: SendSequence,
+    /// The post-handshake flight in progress: a KeyUpdate of the server,
+    /// or the empty NewSessionTicket (`ticket_pending`).
     key_update: Flight,
     key_update_timer: RetransmitTimer,
     key_update_needs_arm: bool,
+    /// The flight `key_update` holds is the NewSessionTicket, not a
+    /// KeyUpdate.
+    ticket_pending: bool,
     /// The epoch the client sends in now (3 after the handshake, one more
     /// after each KeyUpdate it sent).
     peer_epoch: u64,
@@ -279,6 +290,9 @@ pub struct ServerConnection {
     events: VecDeque<Event>,
     alert: Option<PendingAlert>,
     deadline: Option<Instant>,
+    /// When the client last sent an authentic record (for the idle
+    /// timeout).
+    last_activity: Instant,
     budget: Option<Budget>,
     mtu: usize,
     scratch: Vec<u8>,
@@ -317,6 +331,129 @@ fn record_error(e: dtls13_record::RecordError) -> Error {
     } else {
         Error::Internal("record layer refused")
     }
+}
+
+/// The EncryptedExtensions body (RFC 8446 §4.3.1): an empty server_name
+/// when the client sent one, the selected ALPN protocol, our
+/// record_size_limit when the client sent one.
+fn encrypted_extensions_body(
+    config: &ServerConfig,
+    hello: &Hello<'_>,
+    alpn: Option<&[u8]>,
+) -> Result<Vec<u8>, Error> {
+    let alpn_name = alpn.map(ProtocolName);
+    let alpn_items = alpn_name.map(|p| [p]);
+    let mut ee_items: Vec<Extension<'_>> = Vec::with_capacity(3);
+    if hello.server_name.is_some() {
+        // RFC 6066 §3: a server that used the name "SHALL include an
+        // extension of type "server_name" in the (extended) server
+        // hello" with empty data (in EncryptedExtensions for TLS 1.3)
+        ee_items.push(Extension::ServerNameAck);
+    }
+    if let Some(items) = &alpn_items {
+        ee_items.push(Extension::Alpn(List::from_items(items)));
+    }
+    if hello.record_size_limit.is_some() {
+        // RFC 8449 §4: an endpoint that receives the extension sends
+        // its own
+        ee_items.push(Extension::RecordSizeLimit(config.record_size_limit));
+    }
+    encode(&EncryptedExtensions {
+        extensions: Extensions::new(&ee_items),
+    })
+}
+
+/// The CertificateRequest body (RFC 8446 §4.3.2), if the configuration
+/// asks for a client certificate: an empty context (the main handshake),
+/// the verifier's signature schemes ("The "signature_algorithms" extension
+/// MUST be specified") and its CA names, if any.
+fn certificate_request_body(config: &ServerConfig) -> Result<Option<Vec<u8>>, Error> {
+    let verifier = config
+        .client_verifier
+        .as_ref()
+        // a verifier that makes authentication mandatory gets its
+        // certificate asked for even if it does not "offer" it: never
+        // complete unauthenticated against a mandatory verifier
+        .filter(|v| v.offer_client_auth() || v.client_auth_mandatory());
+    let Some(v) = verifier else {
+        return Ok(None);
+    };
+    let hints: Vec<DistinguishedName<'_>> = v
+        .root_hint_subjects()
+        .iter()
+        .map(|d| d.as_codec())
+        .collect();
+    let mut items = vec![Extension::SignatureAlgorithms(List::from_items(
+        v.supported_schemes(),
+    ))];
+    if !hints.is_empty() {
+        items.push(Extension::CertificateAuthorities(List::from_items(&hints)));
+    }
+    encode(&CertificateRequest {
+        certificate_request_context: &[],
+        extensions: Extensions::new(&items),
+    })
+    .map(Some)
+}
+
+/// The longest CertificateVerify signature of the supported schemes: a DER
+/// ECDSA P-384 signature (two 49-byte integers with their headers in a
+/// sequence); P-256 takes at most 72 bytes, Ed25519 64.
+const MAX_SIGNATURE_LEN: usize = 104;
+
+/// The bytes a handshake fragment can add on the wire besides its data, at
+/// most: the handshake header (12 bytes) and the larger of the record
+/// overheads (13 bytes for DTLSPlaintext; at most 5 header bytes, the
+/// content type and a 16-byte tag for DTLSCiphertext), rounded up.
+const FRAGMENT_OVERHEAD: usize = 40;
+
+/// An upper bound of the bytes one transmission of the server's first
+/// flight takes on the wire, computed before any key exchange or
+/// signature: the message bodies (the ServerHello with the group's share
+/// length, the CertificateVerify with [`MAX_SIGNATURE_LEN`]) plus
+/// [`FRAGMENT_OVERHEAD`] for every fragment. Fragments are cut by the MTU
+/// and by the client's record_size_limit (RFC 8449 §4: the limit covers
+/// the content type), and a datagram boundary can split a message once
+/// more.
+pub(crate) fn first_flight_bound(
+    config: &ServerConfig,
+    hello: &Hello<'_>,
+    neg: &hello::Negotiated<'_>,
+) -> Result<usize, Error> {
+    let share = neg
+        .group
+        .name()
+        .server_share_len()
+        .unwrap_or(neg.share.len());
+    // legacy_version, random, legacy_session_id_echo, cipher_suite,
+    // legacy_compression_method, the extensions' length, supported_versions
+    // (6 bytes) and key_share (8 bytes before the share)
+    let server_hello = 2 + 32 + 1 + 2 + 1 + 2 + 6 + 8 + share;
+    let ee = encrypted_extensions_body(config, hello, neg.alpn.as_deref())?.len();
+    let cr = certificate_request_body(config)?.map_or(0, |b| b.len());
+    let certificate = neg.key.certificate_body(DtlsVersion::Dtls13).len();
+    let certificate_verify = 2 + 2 + MAX_SIGNATURE_LEN;
+    let finished = neg.suite.hash().algorithm().output_len();
+    let bodies = [
+        server_hello,
+        ee,
+        cr,
+        certificate,
+        certificate_verify,
+        finished,
+    ];
+    let messages = bodies.iter().filter(|b| **b > 0).count();
+    let bytes: usize = bodies.iter().sum();
+    let datagram_room = config.mtu.saturating_sub(FRAGMENT_OVERHEAD).max(1);
+    let record_room = hello
+        .record_size_limit
+        .map_or(usize::MAX, |l| usize::from(l).saturating_sub(1 + 12))
+        .max(1);
+    let room = datagram_room.min(record_room);
+    let fragments = messages
+        .saturating_add(bytes.div_ceil(room))
+        .saturating_add(bytes.div_ceil(datagram_room));
+    Ok(bytes.saturating_add(fragments.saturating_mul(FRAGMENT_OVERHEAD)))
 }
 
 fn encode(msg: &impl Encode) -> Result<Vec<u8>, Error> {
@@ -413,65 +550,18 @@ impl ServerConnection {
             .map_err(record_error)?;
 
         // EncryptedExtensions (RFC 8446 §4.3.1)
-        let alpn_name = neg.alpn.as_deref().map(ProtocolName);
-        let alpn_items = alpn_name.map(|p| [p]);
-        let mut ee_items: Vec<Extension<'_>> = Vec::with_capacity(3);
-        if hello.server_name.is_some() {
-            // RFC 6066 §3: a server that used the name "SHALL include an
-            // extension of type "server_name" in the (extended) server
-            // hello" with empty data (in EncryptedExtensions for TLS 1.3)
-            ee_items.push(Extension::ServerNameAck);
-        }
-        if let Some(items) = &alpn_items {
-            ee_items.push(Extension::Alpn(List::from_items(items)));
-        }
-        if hello.record_size_limit.is_some() {
-            // RFC 8449 §4: an endpoint that receives the extension sends
-            // its own
-            ee_items.push(Extension::RecordSizeLimit(config.record_size_limit));
-        }
-        let encrypted_extensions = encode(&EncryptedExtensions {
-            extensions: Extensions::new(&ee_items),
-        })?;
+        let encrypted_extensions = encrypted_extensions_body(config, hello, neg.alpn.as_deref())?;
         transcript
             .add(HandshakeType::ENCRYPTED_EXTENSIONS, &encrypted_extensions)
             .map_err(key_error)?;
 
-        // CertificateRequest (RFC 8446 §4.3.2): an empty context (the main
-        // handshake), the verifier's signature schemes ("The
-        // "signature_algorithms" extension MUST be specified") and its CA
-        // names, if any
-        let verifier = config
-            .client_verifier
-            .as_ref()
-            // a verifier that makes authentication mandatory gets its
-            // certificate asked for even if it does not "offer" it: never
-            // complete unauthenticated against a mandatory verifier
-            .filter(|v| v.offer_client_auth() || v.client_auth_mandatory());
-        let certificate_request = match verifier {
-            Some(v) => {
-                let hints: Vec<DistinguishedName<'_>> = v
-                    .root_hint_subjects()
-                    .iter()
-                    .map(|d| d.as_codec())
-                    .collect();
-                let mut items = vec![Extension::SignatureAlgorithms(List::from_items(
-                    v.supported_schemes(),
-                ))];
-                if !hints.is_empty() {
-                    items.push(Extension::CertificateAuthorities(List::from_items(&hints)));
-                }
-                let body = encode(&CertificateRequest {
-                    certificate_request_context: &[],
-                    extensions: Extensions::new(&items),
-                })?;
-                transcript
-                    .add(HandshakeType::CERTIFICATE_REQUEST, &body)
-                    .map_err(key_error)?;
-                Some(body)
-            }
-            None => None,
-        };
+        // CertificateRequest (RFC 8446 §4.3.2)
+        let certificate_request = certificate_request_body(config)?;
+        if let Some(body) = &certificate_request {
+            transcript
+                .add(HandshakeType::CERTIFICATE_REQUEST, body)
+                .map_err(key_error)?;
+        }
 
         // Certificate: the body shared by every connection with this key
         let certificate = Arc::clone(neg.key.certificate_body(DtlsVersion::Dtls13));
@@ -586,6 +676,7 @@ impl ServerConnection {
             key_update_timer: RetransmitTimer::new(config.timer)
                 .map_err(|_| Error::Internal("timer"))?,
             key_update_needs_arm: false,
+            ticket_pending: false,
             peer_epoch: dtls13_keys::EPOCH_APPLICATION,
             completed_in: Vec::new(),
             last_key_update_answer: None,
@@ -607,6 +698,7 @@ impl ServerConnection {
             events: VecDeque::new(),
             alert: None,
             deadline: now.checked_add(config.handshake_timeout),
+            last_activity: now,
             budget: (!validated).then_some(Budget {
                 received: datagram_len as u64,
                 sent: 0,
@@ -801,6 +893,9 @@ impl ServerConnection {
                 }
             };
             self.stats.records_received += 1;
+            if opened.is_protected() {
+                self.last_activity = now;
+            }
             let rn = RecordNumber {
                 epoch: opened.epoch,
                 sequence_number: opened.seq,
@@ -1239,7 +1334,58 @@ impl ServerConnection {
         // RFC 9147 §5.7: the client's final flight "must be acknowledged
         // with an ACK message"
         self.ack_now = true;
+        if self.config.send_empty_ticket {
+            self.start_ticket(now)?;
+        }
         self.events.push_back(Event::HandshakeComplete);
+        Ok(())
+    }
+
+    /// Sends one NewSessionTicket that the client must throw away
+    /// (`ticket_lifetime` 0, RFC 8446 §4.6.1: "a value of zero indicates
+    /// that the ticket should be discarded immediately"), right after the
+    /// handshake, as its own post-handshake flight (RFC 9147 §5.8.4). No
+    /// resumption is offered. Its only purpose is interoperability: an
+    /// OpenSSL 4.1 client can otherwise stall after the handshake
+    /// (docs/DESIGN.md §9.5, [`ServerConfigBuilder::with_empty_session_ticket`](crate::ServerConfigBuilder::with_empty_session_ticket)).
+    fn start_ticket(&mut self, now: Instant) -> Result<(), Error> {
+        let epoch = self
+            .record
+            .current_write_epoch()
+            .ok_or(Error::Internal("no write epoch"))?;
+        let mut ticket = [0u8; 8];
+        self.config.provider.fill_random(&mut ticket)?;
+        let body = encode(&NewSessionTicket {
+            ticket_lifetime: 0,
+            ticket_age_add: 0,
+            ticket_nonce: &[],
+            ticket: &ticket,
+            extensions: Extensions::new(&[]),
+        })?;
+        let seq = self
+            .send_seq
+            .next()
+            .map_err(|_| Error::Internal("message_seq exhausted"))?;
+        self.key_update
+            .push(epoch, HandshakeType::NEW_SESSION_TICKET, seq, body.into())
+            .map_err(|_| Error::Internal("flight"))?;
+        self.key_update.begin_transmission(now);
+        self.key_update_needs_arm = true;
+        self.ticket_pending = true;
+        Ok(())
+    }
+
+    /// The post-handshake flight is acknowledged: the end of a KeyUpdate,
+    /// or of the ticket (after which a KeyUpdate may start).
+    fn finish_post_handshake(&mut self, now: Instant) -> Result<(), Error> {
+        if !self.ticket_pending {
+            return self.finish_key_update(now);
+        }
+        self.ticket_pending = false;
+        self.key_update.clear();
+        self.key_update_timer.disarm(now);
+        self.answer_if_due(now)?;
+        self.maybe_key_update(now);
         Ok(())
     }
 
@@ -1353,7 +1499,10 @@ impl ServerConnection {
     ///
     /// [`Error::NotEstablished`] before the handshake is complete,
     /// [`Error::Closed`] after it ended; [`Error::KeyUpdateInProgress`]
-    /// while the previous KeyUpdate is not acknowledged;
+    /// while the previous KeyUpdate, or the NewSessionTicket of
+    /// [`ServerConfigBuilder::with_empty_session_ticket`](crate::ServerConfigBuilder::with_empty_session_ticket),
+    /// is not acknowledged (RFC 9147 §8 and erratum 8047: the new keys only
+    /// once every earlier message is acknowledged);
     /// [`Error::EpochsExhausted`] when the next epoch would pass
     /// `2^48 - 1`.
     pub fn key_update(&mut self, now: Instant, request_peer: bool) -> Result<(), Error> {
@@ -1533,7 +1682,7 @@ impl ServerConnection {
             .on_ack(now, limit, ack.record_numbers.iter())
         {
             Ok(outcome) if outcome.complete => {
-                if let Err(e) = self.finish_key_update(now) {
+                if let Err(e) = self.finish_post_handshake(now) {
                     self.fail(e);
                 }
             }
@@ -1600,21 +1749,17 @@ impl ServerConnection {
         }
     }
 
-    /// An upper bound of the bytes the first transmission of the flight
-    /// takes on the wire at the current MTU: the message bodies, plus, for
-    /// every fragment, its handshake header (12 bytes) and the larger of
-    /// the record overheads (13 bytes for DTLSPlaintext; at most 5 header
-    /// bytes, the content type and a 16-byte tag for DTLSCiphertext), with
-    /// 40 bytes per fragment to spare.
-    pub(crate) fn first_flight_bound(&self) -> usize {
-        const PER_FRAGMENT: usize = 40;
-        let bytes = self.flight.bytes();
-        let room = self.mtu.saturating_sub(PER_FRAGMENT).max(1);
-        let fragments = self.flight.len().saturating_add(bytes.div_ceil(room));
-        bytes.saturating_add(fragments.saturating_mul(PER_FRAGMENT))
-    }
-
     // ------------------------------------------------------------ timers
+
+    /// When the connection ends for lack of traffic from the client
+    /// ([`ServerConfigBuilder::with_idle_timeout`](crate::ServerConfigBuilder::with_idle_timeout)),
+    /// once the handshake is complete.
+    fn idle_deadline(&self) -> Option<Instant> {
+        if self.is_handshaking() || self.is_terminal() {
+            return None;
+        }
+        self.last_activity.checked_add(self.config.idle_timeout?)
+    }
 
     /// When [`handle_timeout`](Self::handle_timeout) should be called next:
     /// the retransmission timer, a delayed ACK, the handshake deadline, the
@@ -1634,6 +1779,7 @@ impl ServerConnection {
             self.key_update_timer.deadline(),
             self.answer_due_at(),
             self.retire_read_at.map(|(_, t)| t),
+            self.idle_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1651,6 +1797,14 @@ impl ServerConnection {
         }
         if self.is_handshaking() && self.deadline.is_some_and(|d| now >= d) {
             self.fail(Error::HandshakeTimeout);
+            return;
+        }
+        if self.idle_deadline().is_some_and(|d| now >= d) {
+            // a close_notify, in case the client is still there
+            self.alert = Some(PendingAlert {
+                description: AlertDescription::CLOSE_NOTIFY,
+            });
+            self.fail(Error::IdleTimeout);
             return;
         }
         if self.timer.deadline().is_some_and(|d| now >= d) {
@@ -1671,6 +1825,12 @@ impl ServerConnection {
                 TimerAction::Retransmit => {
                     self.key_update.begin_transmission(now);
                     self.stats.retransmissions += 1;
+                }
+                // the ticket is only a courtesy: give up on it quietly
+                TimerAction::GiveUp if self.ticket_pending => {
+                    self.ticket_pending = false;
+                    self.key_update.clear();
+                    self.key_update_timer.disarm(now);
                 }
                 TimerAction::GiveUp => {
                     self.fail(Error::KeyUpdateTimeout);

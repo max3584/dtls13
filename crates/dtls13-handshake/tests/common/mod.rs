@@ -209,7 +209,8 @@ impl Pair {
 
     pub fn client_output(&mut self) -> Vec<Vec<u8>> {
         let mut v = Vec::new();
-        let mut out = vec![0u8; 2048];
+        // room for a client with a large MTU (the client limits itself)
+        let mut out = vec![0u8; 16384];
         while let Some(n) = self.client.poll_transmit(self.now, &mut out) {
             v.push(out[..n].to_vec());
         }

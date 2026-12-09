@@ -282,6 +282,9 @@ pub struct Case {
     pub loss_seed: Option<u64>,
     /// Datagrams to drop: (towards the server, index in that direction).
     pub drops: &'static [(bool, usize)],
+    /// `with_empty_session_ticket` (on by default; `DTLS13_TICKET=0` turns
+    /// it off for experiments).
+    pub ticket: bool,
     /// What must be negotiated.
     pub suite: CipherSuite,
     pub group: NamedGroup,
@@ -302,6 +305,7 @@ const BASE: Case = Case {
     key_updates: KeyUpdates::None,
     loss_seed: None,
     drops: &[],
+    ticket: true,
     suite: CipherSuite::TLS_AES_128_GCM_SHA256,
     group: NamedGroup::X25519,
     hello_retry: true,
@@ -381,6 +385,16 @@ pub const CASES: &[Case] = &[
         name: "no_cookie_small_hello",
         cookie_when_needed: true,
         client_args: &["-groups", "X25519"],
+        ..BASE
+    },
+    // ... nor is a 482-byte hello, whose three times holds the flight once
+    // but not twice; with the datagram carrying the ServerHello lost, a
+    // connection without a cookie would have stalled (the review's probe)
+    Case {
+        name: "no_cookie_once_not_twice",
+        cookie_when_needed: true,
+        client_args: &["-groups", "*secp384r1:*secp521r1:*X25519"],
+        drops: &[(false, 1)],
         ..BASE
     },
     // client certificates
@@ -469,6 +483,16 @@ pub const CASES: &[Case] = &[
         name: "lost_flight",
         client_args: &["-groups", "X25519"],
         drops: &[(false, 1), (false, 2)],
+        ..BASE
+    },
+    // ... the datagram with the ServerHello while the next one, with the
+    // Finished, arrives: OpenSSL 4.1.1's client then stalls after the
+    // handshake unless a NewSessionTicket follows (the server's empty
+    // ticket, docs/DESIGN.md §9.5) ...
+    Case {
+        name: "lost_server_hello",
+        client_args: &["-groups", "X25519"],
+        drops: &[(false, 1)],
         ..BASE
     },
     // ... the client's final flight (the server resends its flight on its
@@ -701,6 +725,9 @@ pub struct ServerSide {
     pub received: Vec<Vec<u8>>,
     pub signatures: Signatures,
     pub hello_retries: usize,
+    /// The last `key_update` was refused (the ticket is not acknowledged
+    /// yet): the live test tries again.
+    pub key_update_refused: bool,
     start: Instant,
     mtu: Option<usize>,
 }
@@ -724,6 +751,9 @@ impl ServerSide {
         if let Some(m) = case.mtu {
             b = b.with_mtu(m);
         }
+        b = b.with_empty_session_ticket(
+            case.ticket && std::env::var("DTLS13_TICKET").map_or(true, |v| v != "0"),
+        );
         let config = Arc::new(b.build().unwrap());
         let policy = if case.cookie_when_needed {
             CookiePolicy::WhenNeeded(cookie_keys())
@@ -740,6 +770,7 @@ impl ServerSide {
             received: Vec::new(),
             signatures,
             hello_retries: 0,
+            key_update_refused: false,
             start,
             mtu: case.mtu,
         }
@@ -824,6 +855,9 @@ impl ServerSide {
                 let r = self.conn.as_mut().unwrap().key_update(now, request);
                 if let Err(e) = r {
                     self.log.push(Op::Event(format!("key_update failed {e:?}")));
+                    self.key_update_refused = true;
+                } else {
+                    self.key_update_refused = false;
                 }
             }
             Op::Close(_) => {

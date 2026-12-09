@@ -31,7 +31,9 @@ cargo run -p dtls13 --example echo_server -- cert.pem key.pem --listen 127.0.0.1
 
 With `--client-ca root.pem` it asks for a client certificate issued under
 that root (`--require-client-cert` makes it mandatory); `--mtu N` sets the
-largest datagram it sends. Any DTLS 1.3 client can talk to it, for example
+largest datagram it sends; `--max-connections N` (1000) caps the table and
+`--idle-timeout SECONDS` (300, 0 for none) ends connections that went
+quiet. Any DTLS 1.3 client can talk to it, for example
 OpenSSL 4.1 or later:
 
 ```sh
