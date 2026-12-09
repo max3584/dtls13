@@ -168,12 +168,24 @@ impl Pair {
             self.server_received.extend(got);
         } else {
             let mut out = vec![0u8; 2048];
-            match self.acceptor.accept(now, &self.peer, &d, &mut out) {
+            // RFC 9147 §5.11: a ClientHello for an address with a connection
+            // must prove the address before it can replace that connection
+            let r = if self.conn.is_some() {
+                self.acceptor
+                    .accept_requiring_cookie(now, &self.peer, &d, &mut out)
+            } else {
+                self.acceptor.accept(now, &self.peer, &d, &mut out)
+            };
+            match r {
                 Accept::Reply(n) => {
                     out.truncate(n);
                     self.replies.push(out);
                 }
-                Accept::New { conn, .. } => self.conn = Some(conn),
+                Accept::New { conn, hello } => {
+                    if self.conn.is_none() || hello.may_replace_existing() {
+                        self.conn = Some(conn);
+                    }
+                }
                 Accept::Drop(r) => self.drops.push(r),
                 _ => {}
             }
@@ -386,18 +398,30 @@ impl Endpoint for ServerEndpoint {
             self.received.entry(from).or_default().extend(got);
         } else {
             let mut out = vec![0u8; 2048];
-            match self.acceptor.accept(now, &addr(from), d, &mut out) {
+            // RFC 9147 §5.11: an address with a connection must prove itself
+            // (a cookie) before a new association replaces the old one
+            let existing = self.conns.contains_key(&from);
+            let r = if existing {
+                self.acceptor
+                    .accept_requiring_cookie(now, &addr(from), d, &mut out)
+            } else {
+                self.acceptor.accept(now, &addr(from), d, &mut out)
+            };
+            match r {
                 Accept::Reply(n) => {
                     out.truncate(n);
                     self.replies.push_back((from, out));
                 }
-                Accept::New { mut conn, .. } => {
+                Accept::New { mut conn, hello } => {
                     if let Some(m) = self.mtu {
                         conn.set_mtu(m);
                     }
-                    // RFC 9147 §5.11: the cookie exchange proved the
-                    // address, so the new association replaces the old one
-                    self.conns.insert(from, conn);
+                    // a new association replaces the old one only once its
+                    // address is validated (always so here, through
+                    // accept_requiring_cookie)
+                    if !existing || hello.may_replace_existing() {
+                        self.conns.insert(from, conn);
+                    }
                 }
                 Accept::Drop(r) => self.drops.push(r),
                 _ => {}

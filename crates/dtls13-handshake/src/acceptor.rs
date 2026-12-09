@@ -94,8 +94,23 @@ pub struct AcceptedHello {
     pub server_name: Option<String>,
     /// The negotiated application protocol, if any.
     pub alpn: Option<Vec<u8>>,
-    /// Whether the client's address was validated by a cookie.
+    /// Whether the client's address was validated by a cookie. Always
+    /// true with [`CookiePolicy::Always`] and with
+    /// [`Acceptor::accept_requiring_cookie`].
     pub address_validated: bool,
+}
+
+impl AcceptedHello {
+    /// Whether the new connection may replace an existing connection of the
+    /// same address: only when the cookie proved that the client receives
+    /// at that address. RFC 9147 §5.11: the server "MUST NOT destroy the
+    /// existing association until the client has demonstrated reachability
+    /// either by completing a cookie exchange or by completing a complete
+    /// handshake". Without a cookie (under [`CookiePolicy::WhenNeeded`]) the
+    /// ClientHello may come from anyone who knows the address.
+    pub fn may_replace_existing(&self) -> bool {
+        self.address_validated
+    }
 }
 
 /// What [`Acceptor::accept`] did with a datagram.
@@ -109,6 +124,16 @@ pub enum Accept {
     Reply(usize),
     /// A new connection, which already processed the ClientHello and has
     /// its first flight ready ([`ServerConnection::poll_transmit`]).
+    ///
+    /// **If a connection already exists for this address**, the new one
+    /// replaces it only when
+    /// [`hello.may_replace_existing()`](AcceptedHello::may_replace_existing)
+    /// (the cookie validated the address, RFC 9147 §5.11); otherwise drop
+    /// the new connection and keep the old one. The simplest way to get
+    /// this right is to call [`Acceptor::accept_requiring_cookie`] for
+    /// addresses that have a connection: it never returns an unvalidated
+    /// one (a genuine client gets a HelloRetryRequest and comes back with
+    /// a cookie).
     New {
         /// The connection.
         conn: Box<ServerConnection>,
@@ -208,13 +233,48 @@ impl Acceptor {
     ///
     /// Before the address is validated, nothing else is answered: a
     /// datagram that is not a usable ClientHello is dropped without an
-    /// alert (docs/DESIGN.md §5.7).
+    /// alert (docs/DESIGN.md §5.7). The exception is
+    /// [`CookiePolicy::WhenNeeded`]: a hello taken without a cookie that
+    /// cannot be served gets its alert (15 bytes) at once, since that policy
+    /// is for networks where amplification is not a concern.
+    ///
+    /// For an address that already has a connection, use
+    /// [`accept_requiring_cookie`](Self::accept_requiring_cookie) (see
+    /// [`Accept::New`]).
     pub fn accept(
         &mut self,
         now: Instant,
         peer: &ClientAddress,
         datagram: &[u8],
         out: &mut [u8],
+    ) -> Accept {
+        let require = self.always;
+        self.accept_inner(now, peer, datagram, out, require)
+    }
+
+    /// As [`accept`](Self::accept), but a ClientHello without a cookie
+    /// always gets a HelloRetryRequest, whatever the [`CookiePolicy`]: a
+    /// connection it returns is always validated
+    /// ([`AcceptedHello::may_replace_existing`]). For ClientHellos from an
+    /// address that already has a connection (RFC 9147 §5.11), so that a
+    /// spoofed ClientHello cannot displace a live association.
+    pub fn accept_requiring_cookie(
+        &mut self,
+        now: Instant,
+        peer: &ClientAddress,
+        datagram: &[u8],
+        out: &mut [u8],
+    ) -> Accept {
+        self.accept_inner(now, peer, datagram, out, true)
+    }
+
+    fn accept_inner(
+        &mut self,
+        now: Instant,
+        peer: &ClientAddress,
+        datagram: &[u8],
+        out: &mut [u8],
+        require_cookie: bool,
     ) -> Accept {
         let unix = UnixTime::from_secs(self.time.now().as_secs());
         // cheap within a period; only an optimisation (dtls13-cookie)
@@ -268,13 +328,15 @@ impl Acceptor {
                 },
             };
         }
-        if !self.always
+        if !require_cookie
             && hello.problem.is_none()
             && hello::choose_suite(&config, &hello).is_some()
             && hello::choose_share(&config, &hello).is_some()
         {
             // RFC 9147 §5.1: "the server MAY be configured not to perform a
-            // cookie exchange"
+            // cookie exchange". The operator chose a network where
+            // amplification is not a concern, so a refusal gets its alert
+            // (at most 15 bytes) towards the unvalidated address.
             return match hello::negotiate(&config, &hello, None).and_then(|neg| {
                 ServerConnection::accept(&config, setup.into_setup(&hello, neg, None, false))
             }) {

@@ -1697,16 +1697,36 @@ above, and why. The rules were checked against the RFC texts (RFC 9147
   RFC 9147 §5.8.1 case 3, and anyone can replay the hello); another
   random, to the acceptor (RFC 9147 §5.11, a new association; the
   connection also reports `Event::NewAssociationRequested` once if it
-  gets one). The tests' router (`tests/common`) does exactly this.
+  gets one). The tests' router (`tests/common`) does exactly this, and
+  §4.3 shows it.
+- **Replacing an existing connection** (review of the M8 pull request).
+  Under `CookiePolicy::WhenNeeded` a ClientHello with an acceptable share
+  gives a connection without a cookie, so anyone who spoofs a live
+  client's address could make one. RFC 9147 §5.11 forbids destroying the
+  existing association before the client "has demonstrated reachability".
+  `AcceptedHello::may_replace_existing()` (true only with a validated
+  address) says whether a new connection may replace one of the same
+  address, and `Acceptor::accept_requiring_cookie` (for addresses that
+  have a connection) always asks for a cookie, so it never returns an
+  unvalidated connection: a genuine client gets a HelloRetryRequest and
+  comes back validated. The choice for a router that uses plain `accept`
+  anyway: drop the unvalidated new connection and keep the old one (not a
+  second, pending connection per address: records of the two could not
+  be told apart without trial decryption).
 - **What is answered before validation.** Only a HelloRetryRequest and
-  the illegal_parameter of an invalid cookie (§5.7). A ClientHello that
+  the illegal_parameter of an invalid cookie (§5.7), with
+  `CookiePolicy::Always`. Under `CookiePolicy::WhenNeeded` a hello taken
+  without a cookie that cannot be served (no common parameters, a bad key
+  share) gets its alert at once, towards an address that is not
+  validated: at most 15 bytes, on a network the operator declared free of
+  amplification concerns. A ClientHello that
   breaks a rule (legacy_cookie not empty, compression, missing
   extensions, pre_shared_key not last, a share for an unlisted group, a
   bad host name) still gets a HelloRetryRequest if a suite can be chosen;
   ClientHello2 repeats the fault and gets its alert once the address is
   validated. So the MUST-abort alerts of RFC 9147 §5.3 and RFC 8446
-  §4.1.2, §4.2.11 and §9.2 are sent, and never towards an unvalidated
-  address. Without a common suite there is nothing to put in a
+  §4.1.2, §4.2.11 and §9.2 are sent, and with `CookiePolicy::Always`
+  never towards an unvalidated address. Without a common suite there is nothing to put in a
   HelloRetryRequest: dropped (`DropReason::NoCommonParameters`). A hello
   that does not decode cannot show its cookie, so even a ClientHello2 is
   dropped then (the codec itself refuses duplicate key shares and a
@@ -1777,6 +1797,14 @@ above, and why. The rules were checked against the RFC texts (RFC 9147
   data) is never installed, so 0-RTT records are dropped as unknown
   epoch; application data of epoch 3 before the client's Finished is
   dropped the same way (RFC 9147 §5.8.1: "discard or buffer").
+- **No resend hint from early epoch-3 records.** RFC 9147 §5.8.1 lets
+  an endpoint take application data of a new epoch before the peer's
+  Finished as a sign of loss and "retransmit their final flight
+  immediately". For the server this does not help: a client sends in
+  epoch 3 only after it received the server's whole flight, so resending
+  that flight would not recover the client's lost Finished, which the
+  client resends on its own timer. Such records are dropped as of an
+  unknown epoch (review of the M8 pull request).
 - **Unprotected input is never trusted.** An epoch-0 ACK's contents are
   never applied; it only counts as a hint to resend (rate-limited with
   `on_peer_retransmit`), which is what a client that sees
@@ -1976,20 +2004,36 @@ loop {
     let (len, peer) = socket.recv_from(&mut buf).await?;
     let datagram = &mut buf[..len];
 
-    match sessions.get(&peer) {
-        // RFC 9147 §5.11: a new epoch-0 ClientHello on a known address goes to the
-        // acceptor; the old session stays until the new one is validated.
-        Some(s) if !Acceptor::is_client_hello(datagram) => s.tx.send(datagram.to_vec()), // to the session task
-        _ => match acceptor.accept(Instant::now(), &peer.into(), datagram, &mut out) {
-            Accept::Reply(n) => socket.send_to(&out[..n], peer).await?,   // HRR / HVR, stateless
-            Accept::Pending | Accept::Drop(_) => {}                        // metrics
-            Accept::New { conn, hello } => {
-                let rule = rules.by_server_name(hello.server_name());       // routing
-                if admission.allows(peer, &rule) {                         // rproxy's caps and eviction
-                    sessions.insert(peer, spawn_session(conn, peer, rule));
+    let existing = sessions.get(&peer);
+    match existing {
+        // Not a ClientHello, or a retransmission of the session's own
+        // ClientHello (same random, M8): to the session task.
+        Some(s) if !Acceptor::is_client_hello(datagram)
+            || Acceptor::client_hello_random(datagram) == Some(s.client_random) =>
+            s.tx.send(datagram.to_vec()),
+        _ => {
+            // RFC 9147 §5.11: a new epoch-0 ClientHello on a known address
+            // must prove the address (a cookie) before it can replace the
+            // old session; for unknown addresses the cookie policy decides.
+            let r = if existing.is_some() {
+                acceptor.accept_requiring_cookie(Instant::now(), &peer.into(), datagram, &mut out)
+            } else {
+                acceptor.accept(Instant::now(), &peer.into(), datagram, &mut out)
+            };
+            match r {
+                Accept::Reply(n) => socket.send_to(&out[..n], peer).await?,   // HRR / alert, stateless
+                Accept::Drop(_) => {}                                          // metrics
+                Accept::New { conn, hello } => {
+                    if existing.is_some() && !hello.may_replace_existing() {
+                        return; // never with accept_requiring_cookie; keep the old session
+                    }
+                    let rule = rules.by_server_name(hello.server_name.as_deref()); // routing
+                    if admission.allows(peer, &rule) {                         // rproxy's caps and eviction
+                        sessions.insert(peer, spawn_session(conn, peer, rule));
+                    }
                 }
             }
-        },
+        }
     }
 }
 
@@ -2178,7 +2222,9 @@ The protocol code must not branch on secrets:
   alert is generated if the offending message is received again.
 - No alerts for records that fail deprotection or for anything received before
   address validation, except the illegal_parameter that RFC 9147 §5.1 requires
-  for a bad 1.3 cookie.
+  for a bad 1.3 cookie. (M8: with `CookiePolicy::WhenNeeded`, which skips the
+  cookie where amplification is not a concern, a hello that cannot be served
+  gets its alert at once; §3.12, "As implemented (M8)".)
 - Records after a valid close_notify's epoch and sequence number are ignored
   (RFC 9147 §5.10).
 - Received warning-level alerts in 1.2 other than close_notify and

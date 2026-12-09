@@ -615,3 +615,68 @@ fn client_hello_helpers() {
     assert!(!Acceptor::is_client_hello(&ch1[..12]));
     assert!(!Acceptor::is_client_hello(&[0x2e, 0, 0]));
 }
+
+#[test]
+fn probe_when_needed_spoofed_hello_yields_unvalidated_new_for_existing_address() {
+    // The reviewer's probe: under WhenNeeded an off-path attacker who
+    // spoofs a live client's address and port with a fresh ClientHello (with
+    // a key share) gets a connection whose address is not validated. RFC
+    // 9147 §5.11: the server "MUST NOT destroy the existing association
+    // until the client has demonstrated reachability". So `accept` marks it
+    // (`may_replace_existing` is false), `accept_requiring_cookie` answers
+    // with a HelloRetryRequest instead, and the router keeps the old one.
+    let policy = || CookiePolicy::WhenNeeded(cookie_keys());
+    let mut a = Acceptor::with_config(server_config(), policy())
+        .with_time_provider(Arc::new(FixedTime(NOW_UNIX)));
+    let mut p = Pair::with_acceptor(
+        Acceptor::with_config(server_config(), policy())
+            .with_time_provider(Arc::new(FixedTime(NOW_UNIX))),
+        ClientConfig::new(),
+    );
+    // the budget of three times what the client sent paces the flight
+    for _ in 0..200 {
+        p.run();
+        if p.complete() {
+            break;
+        }
+        p.advance(Duration::from_millis(300));
+    }
+    assert!(p.complete());
+    let live = p.conn().client_random();
+
+    let (_, spoofed) = client_hello1(ClientConfig::new());
+    let (r, _) = accept(&mut a, &client_address(), &spoofed);
+    let Accept::New { hello, .. } = r else {
+        panic!("{r:?}")
+    };
+    assert!(!hello.address_validated);
+    assert!(!hello.may_replace_existing());
+    let (r, reply) = {
+        let mut out = vec![0u8; 4096];
+        let r = a.accept_requiring_cookie(
+            std::time::Instant::now(),
+            &client_address(),
+            &spoofed,
+            &mut out,
+        );
+        if let Accept::Reply(n) = r {
+            out.truncate(n);
+        }
+        (r, out)
+    };
+    assert!(matches!(r, Accept::Reply(_)), "{r:?}");
+    assert_eq!(
+        plain_handshake(&reply).unwrap().2,
+        HandshakeType::SERVER_HELLO
+    );
+
+    // the reference router keeps the live association
+    p.deliver(spoofed);
+    assert_eq!(p.conn().client_random(), live);
+    assert!(!p.conn().is_closed());
+    assert_eq!(
+        p.replies.len(),
+        1,
+        "a HelloRetryRequest to the address, nothing replaced"
+    );
+}
