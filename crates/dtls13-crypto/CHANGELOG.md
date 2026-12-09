@@ -10,7 +10,9 @@ the rules in docs/DESIGN.md ("Library hygiene").
 
 - The provider traits: `CryptoProvider`; AEAD (`AeadAlgorithm`, `AeadKey`)
   for AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 with their usage limits
-  (RFC 8446 §5.5, RFC 9147 §4.5.3); the DTLS 1.3 record number mask
+  (RFC 8446 §5.5, RFC 9147 §4.5.3), keyed by sequence number: the key holds
+  its IV (`NonceMode`, the TLS 1.3 XOR form or the DTLS 1.2 AES-GCM salt
+  form) and refuses to seal a sequence number twice (`SealCounter`); the DTLS 1.3 record number mask
   (`SnMaskAlgorithm`, `SnMaskKey`, RFC 9147 §4.2.3); hashes, HMAC and HKDF
   with SHA-256 and SHA-384; key exchange (`KxGroup`, `KxPending`) and ML-KEM
   (`Kem`, `KemDecapsulationKey`); signatures (`SignatureVerifier`,
@@ -23,8 +25,9 @@ the rules in docs/DESIGN.md ("Library hygiene").
   (`check_encapsulation_key`) run by the server whatever the provider does.
 - Input checks shared by providers: `check_ecdhe_share` (share length and
   uncompressed point form, RFC 8446 §4.2.8.2), `check_x25519_shared_secret`
-  (the all-zero result, RFC 8446 §7.4.2) and `check_expand` (the HKDF
-  limits of RFC 5869).
+  (the all-zero result, RFC 8446 §7.4.2), `check_expand` (the HKDF limits
+  of RFC 5869) and `check_signature_public_key` (uncompressed ECDSA keys;
+  canonical Ed25519 keys not of small order).
 - Secret containers `Secret`, `Tag` and `SharedSecret`, wiped on drop and
   never printed; `HashOutput` for public hash values.
 - Typed errors `CryptoError` and `KxError` that map to the alerts RFC 8446

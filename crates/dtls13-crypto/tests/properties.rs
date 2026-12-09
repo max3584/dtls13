@@ -6,7 +6,7 @@ use dtls13_codec::{NamedGroup, SignatureScheme};
 use dtls13_crypto::aws_lc_rs::PROVIDER;
 use dtls13_crypto::{
     AeadId, CryptoError, CryptoProvider, HashAlgorithm, KemAlgorithm, KxError, NONCE_LEN,
-    PrivateKeyDer, TAG_LEN, check_encapsulation_key,
+    NonceMode, PrivateKeyDer, TAG_LEN, check_encapsulation_key,
 };
 use proptest::prelude::*;
 
@@ -42,42 +42,89 @@ fn aead_key(id: AeadId, seed: u8) -> Box<dyn dtls13_crypto::AeadKey> {
         .map(|s| s.aead())
         .find(|a| a.id() == id)
         .unwrap();
-    alg.new_key(&vec![seed; id.key_len()]).unwrap()
+    let iv = NonceMode::xor(&[seed.wrapping_mul(3); NONCE_LEN]).unwrap();
+    alg.new_key(&vec![seed; id.key_len()], iv).unwrap()
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
     #[test]
-    fn aead_round_trip(id in aead_ids(), len in edge_len(), aad in proptest::collection::vec(any::<u8>(), 0..40), nonce in any::<[u8; NONCE_LEN]>(), seed in any::<u8>()) {
+    fn aead_round_trip(id in aead_ids(), len in edge_len(), aad in proptest::collection::vec(any::<u8>(), 0..40), nonce in any::<u64>(), seed in any::<u8>()) {
         let key = aead_key(id, seed);
         let msg: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
         let mut buf = msg.clone();
         buf.resize(len + TAG_LEN, 0);
-        prop_assert_eq!(key.seal_in_place(&nonce, &aad, &mut buf, len).unwrap(), len + TAG_LEN);
+        prop_assert_eq!(key.seal_in_place(nonce, &aad, &mut buf, len).unwrap(), len + TAG_LEN);
         if len > 0 {
             prop_assert_ne!(&buf[..len], msg.as_slice());
         }
-        let opened = key.open_in_place(&nonce, &aad, &mut buf).unwrap();
+        let opened = key.open_in_place(nonce, &aad, &mut buf).unwrap();
         prop_assert_eq!(&*opened, msg.as_slice());
     }
 
     #[test]
     fn aead_any_bit_flip_fails(id in aead_ids(), len in 0usize..64, bit in any::<prop::sample::Index>(), seed in any::<u8>()) {
         let key = aead_key(id, seed);
-        let nonce = [seed; NONCE_LEN];
+        let nonce = u64::from(seed);
         let mut buf = vec![0x5a; len + TAG_LEN];
-        key.seal_in_place(&nonce, b"aad", &mut buf, len).unwrap();
+        key.seal_in_place(nonce, b"aad", &mut buf, len).unwrap();
         let i = bit.index(buf.len() * 8);
         buf[i / 8] ^= 1 << (i % 8);
-        prop_assert_eq!(key.open_in_place(&nonce, b"aad", &mut buf), Err(CryptoError::OpenFailed));
+        prop_assert_eq!(key.open_in_place(nonce, b"aad", &mut buf), Err(CryptoError::OpenFailed));
+    }
+
+    /// A record opens only with the sequence number it was sealed with.
+    #[test]
+    fn aead_other_seq_fails(id in aead_ids(), seq in any::<u64>(), other in any::<u64>(), seed in any::<u8>()) {
+        prop_assume!(seq != other);
+        let key = aead_key(id, seed);
+        let mut buf = vec![1u8; 20 + TAG_LEN];
+        key.seal_in_place(seq, b"", &mut buf, 20).unwrap();
+        let mut copy = buf.clone();
+        prop_assert_eq!(key.open_in_place(other, b"", &mut copy), Err(CryptoError::OpenFailed));
+        prop_assert!(key.open_in_place(seq, b"", &mut buf).is_ok());
+    }
+
+    /// Sealing accepts a sequence number only if it is greater than every
+    /// one sealed before (model: the running maximum).
+    #[test]
+    fn aead_seal_never_reuses_a_sequence_number(id in aead_ids(), seqs in proptest::collection::vec(prop_oneof![0u64..20, Just(u64::MAX), any::<u64>()], 1..30)) {
+        let key = aead_key(id, 9);
+        let mut last: Option<u64> = None;
+        for seq in seqs {
+            let mut buf = [0u8; TAG_LEN];
+            let r = key.seal_in_place(seq, b"", &mut buf, 0);
+            let allowed = last.is_none_or(|l| seq > l);
+            if allowed {
+                prop_assert!(r.is_ok());
+                last = Some(seq);
+            } else {
+                prop_assert_eq!(r, Err(CryptoError::SequenceReused));
+            }
+        }
+    }
+
+    /// The XOR construction (RFC 8446 §5.3) and the DTLS 1.2 AES-GCM
+    /// construction (RFC 5288 §3), against a direct model.
+    #[test]
+    fn nonce_constructions(iv in any::<[u8; NONCE_LEN]>(), salt in any::<[u8; 4]>(), seq in any::<u64>()) {
+        let x = NonceMode::xor(&iv).unwrap().nonce(seq);
+        let mut want = iv;
+        for (i, b) in seq.to_be_bytes().iter().enumerate() {
+            want[4 + i] ^= b;
+        }
+        prop_assert_eq!(x, want);
+        let g = NonceMode::tls12_gcm(&salt).unwrap().nonce(seq);
+        prop_assert_eq!(&g[..4], &salt[..]);
+        prop_assert_eq!(&g[4..], &seq.to_be_bytes()[..]);
     }
 
     #[test]
     fn aead_open_never_panics(id in aead_ids(), data in proptest::collection::vec(any::<u8>(), 0..64)) {
         let key = aead_key(id, 1);
         let mut buf = data;
-        prop_assert_eq!(key.open_in_place(&[0; NONCE_LEN], b"", &mut buf), Err(CryptoError::OpenFailed));
+        prop_assert_eq!(key.open_in_place(0, b"", &mut buf), Err(CryptoError::OpenFailed));
     }
 
     #[test]

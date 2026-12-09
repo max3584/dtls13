@@ -47,8 +47,16 @@ impl Buf {
     }
 
     /// For values from the crate's own providers, whose lengths are known
-    /// (32 or 48 bytes): keeps at most `MAX_HASH_LEN` bytes, never fails.
+    /// (32 or 48 bytes) and never exceed `MAX_HASH_LEN`. Infallible so the
+    /// providers need no unreachable error paths: an input over
+    /// `MAX_HASH_LEN` bytes is a bug, caught by the `debug_assert` in tests,
+    /// and would be cut to `MAX_HASH_LEN` bytes in a release build.
     fn trusted(src: &[u8]) -> Self {
+        debug_assert!(
+            !src.is_empty() && src.len() <= MAX_HASH_LEN,
+            "trusted value of {} bytes",
+            src.len()
+        );
         let mut bytes = [0u8; MAX_HASH_LEN];
         let len = src.len().min(MAX_HASH_LEN);
         if let (Some(dst), Some(src)) = (bytes.get_mut(..len), src.get(..len)) {

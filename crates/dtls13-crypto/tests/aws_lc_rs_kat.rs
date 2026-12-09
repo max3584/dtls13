@@ -7,7 +7,9 @@
 //! The last tests record what aws-lc-rs itself checks, which the provider
 //! module documents (`dtls13_crypto::aws_lc_rs`).
 
-use aws_lc_rs::{agreement, kem};
+use aws_lc_rs::signature::KeyPair as _;
+use aws_lc_rs::{agreement, kem, signature};
+use dtls13_crypto::CryptoProvider as _;
 use dtls13_crypto::conformance::vectors::{self, Expect, Record, records};
 
 fn hex(rec: &Record<'_>, name: &str) -> Vec<u8> {
@@ -195,11 +197,12 @@ fn acvp_mlkem768_decapsulation() {
     assert!(modified > 0);
 }
 
+/// Documentation probe: aws-lc-rs 1.19 does not run the FIPS 203 §7.3
+/// decapsulation key check on import. The provider never imports a
+/// decapsulation key (it only generates them), so this pins the observed
+/// behaviour; if aws-lc-rs starts checking, update docs/DESIGN.md §3.6.
 #[test]
-fn acvp_mlkem768_decapsulation_key_check_on_import() {
-    // FIPS 203 §7.3 (hash check of the decapsulation key). The provider never
-    // imports a decapsulation key (it only generates them), so this records
-    // aws-lc-rs's behaviour rather than requiring the check.
+fn probe_aws_lc_rs_does_not_check_imported_decapsulation_keys() {
     let mut refused = 0;
     let mut invalid = 0;
     for rec in records(vectors::ACVP_MLKEM768_DK_CHECK).unwrap() {
@@ -213,8 +216,9 @@ fn acvp_mlkem768_decapsulation_key_check_on_import() {
         }
     }
     assert!(invalid > 0);
-    eprintln!(
-        "aws-lc-rs refused {refused} of {invalid} decapsulation keys that fail the FIPS 203 §7.3 check"
+    assert_eq!(
+        refused, 0,
+        "aws-lc-rs now refuses {refused} of {invalid} keys failing FIPS 203 §7.3"
     );
 }
 
@@ -248,12 +252,14 @@ fn aws_lc_rs_checks_the_encapsulation_key_only_when_encapsulating() {
     assert!(n > 0);
 }
 
+/// Documentation probe: AWS-LC's ECDH and ECDSA accept compressed points,
+/// which TLS forbids for key shares (RFC 8446 §4.2.8.2), and its Ed25519
+/// accepts a small-order public key. These are the reasons the provider
+/// checks them itself (conformance checks `ecdhe_invalid_points` and
+/// `signature_verify_rules`). If aws-lc-rs changes, update the provider
+/// documentation and docs/DESIGN.md §3.6.
 #[test]
-fn aws_lc_rs_accepts_compressed_points_which_tls_forbids() {
-    // The reason the provider checks the point form itself: AWS-LC's ECDH
-    // parses compressed points. Records the behaviour; whichever way it
-    // goes, the provider refuses them (conformance check
-    // `ecdhe_invalid_points`).
+fn probe_aws_lc_rs_accepts_what_this_crate_refuses() {
     let peer = agreement::PrivateKey::generate(&agreement::ECDH_P256).unwrap();
     let public = peer.compute_public_key().unwrap();
     let full = public.as_ref();
@@ -266,8 +272,43 @@ fn aws_lc_rs_accepts_compressed_points_which_tls_forbids() {
         (),
         |_| Ok(()),
     );
-    eprintln!(
-        "AWS-LC ECDH with a compressed P-256 point: {}",
-        if r.is_ok() { "accepted" } else { "refused" }
+    assert!(r.is_ok(), "AWS-LC ECDH now refuses compressed points");
+
+    // ECDSA verification with a compressed key
+    let rng = aws_lc_rs::rand::SystemRandom::new();
+    let pkcs8 =
+        signature::EcdsaKeyPair::generate_pkcs8(&signature::ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .unwrap();
+    let pair = signature::EcdsaKeyPair::from_pkcs8(
+        &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+        pkcs8.as_ref(),
+    )
+    .unwrap();
+    let sig = pair.sign(&rng, b"m").unwrap();
+    let full = pair.public_key().as_ref();
+    let mut compressed = vec![2 | (full[64] & 1)];
+    compressed.extend_from_slice(&full[1..33]);
+    let r = signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1, &compressed)
+        .verify(b"m", sig.as_ref());
+    assert!(r.is_ok(), "AWS-LC ECDSA now refuses compressed keys");
+
+    // Ed25519: A = identity, signature (R = identity, S = 0)
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let mut forged = [0u8; 64];
+    forged[0] = 1;
+    let r = signature::UnparsedPublicKey::new(&signature::ED25519, &identity)
+        .verify(b"any message", &forged);
+    assert!(r.is_ok(), "AWS-LC Ed25519 now refuses the identity key");
+    // ... which the provider refuses
+    let v = dtls13_crypto::aws_lc_rs::PROVIDER.signature_verifier();
+    assert_eq!(
+        v.verify(
+            dtls13_codec::SignatureScheme::ED25519,
+            &identity,
+            b"any message",
+            &forged
+        ),
+        Err(dtls13_crypto::CryptoError::BadSignature)
     );
 }

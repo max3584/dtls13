@@ -18,6 +18,8 @@ libfuzzer-sys = "0.4"
 bumpalo = "3"
 dtls13-codec = { path = "../crates/dtls13-codec" }
 dtls13-crypto = { path = "../crates/dtls13-crypto" }
+# to compare with AWS-LC's own ML-KEM key check directly
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 
 [workspace]
 members = ["."]

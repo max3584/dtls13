@@ -31,6 +31,21 @@
 //! - **HKDF-Extract** is computed as `HMAC(salt, IKM)` (RFC 5869 §2.2),
 //!   because aws-lc-rs keeps the extracted PRK opaque and the TLS 1.3 key
 //!   schedule needs the bytes.
+//! - **HMAC outputs** are written with `hmac::sign_to_buffer` straight into
+//!   a wiped buffer and copied into [`Tag`] or [`Secret`]: `hmac::Tag` is
+//!   `Copy` and not wiped, so it is not used (except on an unexpected
+//!   error). Copies left by aws-lc-rs internals (for example the PRK copy
+//!   inside `hkdf::Prk`) cannot be reached without `unsafe`; see
+//!   docs/DESIGN.md §5.6.
+//! - **Signature public keys.** AWS-LC's ECDSA accepts compressed points
+//!   and its Ed25519 accepts small-order keys (the identity key verifies
+//!   (R = identity, S = 0) for every message). The verifier runs
+//!   [`check_signature_public_key`] first and refuses both, and
+//!   non-canonical Ed25519 keys.
+//! - **AEAD nonces** are built by the key from the sequence number with its
+//!   [`NonceMode`], and a [`SealCounter`] refuses to seal twice with the
+//!   same or an older sequence number, which is what aws-lc-rs's
+//!   `Nonce::assume_unique_for_key` requires.
 
 use core::fmt;
 use std::sync::Arc;
@@ -38,10 +53,11 @@ use std::sync::Arc;
 use aws_lc_rs::signature::KeyPair as _;
 use aws_lc_rs::{aead, agreement, constant_time, digest, hkdf, hmac, kem, rand, signature};
 use dtls13_codec::{CipherSuite, NamedGroup, SignatureScheme};
+use zeroize::Zeroizing;
 
 use crate::aead::{
-    AeadAlgorithm, AeadId, AeadKey, NONCE_LEN, SN_MASK_LEN, SN_SAMPLE_LEN, SnMaskAlgorithm,
-    SnMaskId, SnMaskKey, TAG_LEN,
+    AeadAlgorithm, AeadId, AeadKey, NonceMode, SN_MASK_LEN, SN_SAMPLE_LEN, SealCounter,
+    SnMaskAlgorithm, SnMaskId, SnMaskKey, TAG_LEN,
 };
 use crate::error::{CryptoError, KxError};
 use crate::hash::{Hash, HashAlgorithm, HashContext, Hkdf, Hmac, HmacKey, check_expand};
@@ -50,8 +66,10 @@ use crate::kx::{
     X25519MlKem768, check_ecdhe_share, check_encapsulation_key, check_x25519_shared_secret,
 };
 use crate::provider::CryptoProvider;
-use crate::secret::{HashOutput, Secret, SharedSecret, Tag};
-use crate::sign::{PrivateKeyDer, SUPPORTED_SCHEMES, SignatureVerifier, SigningKey};
+use crate::secret::{HashOutput, MAX_HASH_LEN, Secret, SharedSecret, Tag};
+use crate::sign::{
+    PrivateKeyDer, SUPPORTED_SCHEMES, SignatureVerifier, SigningKey, check_signature_public_key,
+};
 use crate::suite::{Tls12Suite, Tls13Suite};
 
 /// The aws-lc-rs provider. Use [`PROVIDER`] or [`provider`].
@@ -182,20 +200,52 @@ impl fmt::Debug for AwsHmacKey {
 }
 
 impl AwsHmacKey {
-    fn tag(&self, data: &[&[u8]]) -> hmac::Tag {
-        let mut ctx = hmac::Context::with_key(&self.key);
-        for d in data {
-            ctx.update(d);
-        }
-        ctx.sign()
+    /// HMAC over the concatenation of `data`, written straight into `out`
+    /// with `hmac::sign_to_buffer`. `hmac::Tag` is `Copy` and not wiped, so
+    /// it is avoided; the caller wipes `out`.
+    fn tag_into<'o>(&self, data: &[&[u8]], out: &'o mut [u8; MAX_HASH_LEN]) -> &'o [u8] {
+        let written = match data {
+            [one] => hmac::sign_to_buffer(&self.key, one, out).map(|t| t.len()),
+            _ => {
+                // sign_to_buffer takes one slice: join the parts in a wiped
+                // buffer allocated once at its final size.
+                let len = data
+                    .iter()
+                    .map(|d| d.len())
+                    .fold(0usize, usize::saturating_add);
+                let mut joined = Zeroizing::new(Vec::with_capacity(len));
+                for d in data {
+                    joined.extend_from_slice(d);
+                }
+                hmac::sign_to_buffer(&self.key, &joined, out).map(|t| t.len())
+            }
+        };
+        let len = match written {
+            Ok(len) => len,
+            Err(_) => {
+                // Not expected (the buffer is large enough); fall back to the
+                // Tag API so that the function stays infallible.
+                let mut ctx = hmac::Context::with_key(&self.key);
+                for d in data {
+                    ctx.update(d);
+                }
+                let tag = ctx.sign();
+                let t = tag.as_ref();
+                if let Some(dst) = out.get_mut(..t.len()) {
+                    dst.copy_from_slice(t);
+                }
+                t.len()
+            }
+        };
+        out.get(..len).unwrap_or_default()
     }
 }
 
 impl HmacKey for AwsHmacKey {
     fn sign(&self, data: &[&[u8]]) -> Tag {
-        let tag = self.tag(data);
+        let mut buf = Zeroizing::new([0u8; MAX_HASH_LEN]);
         // HMAC-SHA256/384 tags are 32 or 48 bytes.
-        Tag::trusted(tag.as_ref())
+        Tag::trusted(self.tag_into(data, &mut buf))
     }
 }
 
@@ -248,8 +298,8 @@ impl Hkdf for AwsHkdf {
             alg: self.alg,
             key: hmac::Key::new(self.hmac.hmac, salt.unwrap_or(&[])),
         };
-        let tag = key.tag(&[ikm]);
-        Secret::trusted(tag.as_ref())
+        let mut buf = Zeroizing::new([0u8; MAX_HASH_LEN]);
+        Secret::trusted(key.tag_into(&[ikm], &mut buf))
     }
 
     fn expand(&self, prk: &Secret, info: &[&[u8]], out: &mut [u8]) -> Result<(), CryptoError> {
@@ -304,17 +354,22 @@ impl AeadAlgorithm for AwsAead {
         self.id
     }
 
-    fn new_key(&self, key: &[u8]) -> Result<Box<dyn AeadKey>, CryptoError> {
+    fn new_key(&self, key: &[u8], nonce: NonceMode) -> Result<Box<dyn AeadKey>, CryptoError> {
         if key.len() != self.id.key_len() {
             return Err(CryptoError::InvalidLength {
                 what: "AEAD key",
                 len: key.len(),
             });
         }
+        if !nonce.allows(self.id) {
+            return Err(CryptoError::UnsupportedAlgorithm);
+        }
         let key = aead::UnboundKey::new(self.alg, key).map_err(|_| CryptoError::BadKey)?;
         Ok(Box::new(AwsAeadKey {
             id: self.id,
             key: aead::LessSafeKey::new(key),
+            nonce,
+            sealed: SealCounter::new(),
         }))
     }
 }
@@ -322,6 +377,8 @@ impl AeadAlgorithm for AwsAead {
 struct AwsAeadKey {
     id: AeadId,
     key: aead::LessSafeKey,
+    nonce: NonceMode,
+    sealed: SealCounter,
 }
 
 impl fmt::Debug for AwsAeadKey {
@@ -335,7 +392,7 @@ impl fmt::Debug for AwsAeadKey {
 impl AeadKey for AwsAeadKey {
     fn seal_in_place(
         &self,
-        nonce: &[u8; NONCE_LEN],
+        seq: u64,
         aad: &[u8],
         buf: &mut [u8],
         plaintext_len: usize,
@@ -347,10 +404,13 @@ impl AeadKey for AwsAeadKey {
             .get_mut(..total)
             .ok_or(CryptoError::BufferTooSmall { needed: total })?;
         let (data, tag_out) = out.split_at_mut(plaintext_len);
+        // The counter guarantees that this nonce was never used for sealing
+        // with this key, which is what `assume_unique_for_key` requires.
+        self.sealed.claim(seq)?;
         let tag = self
             .key
             .seal_in_place_separate_tag(
-                aead::Nonce::assume_unique_for_key(*nonce),
+                aead::Nonce::assume_unique_for_key(self.nonce.nonce(seq)),
                 aead::Aad::from(aad),
                 data,
             )
@@ -361,7 +421,7 @@ impl AeadKey for AwsAeadKey {
 
     fn open_in_place<'b>(
         &self,
-        nonce: &[u8; NONCE_LEN],
+        seq: u64,
         aad: &[u8],
         buf: &'b mut [u8],
     ) -> Result<&'b mut [u8], CryptoError> {
@@ -370,7 +430,7 @@ impl AeadKey for AwsAeadKey {
         }
         self.key
             .open_in_place(
-                aead::Nonce::assume_unique_for_key(*nonce),
+                aead::Nonce::assume_unique_for_key(self.nonce.nonce(seq)),
                 aead::Aad::from(aad),
                 buf,
             )
@@ -689,6 +749,9 @@ impl SignatureVerifier for AwsVerifier {
         signature: &[u8],
     ) -> Result<(), CryptoError> {
         let alg = verification_alg(scheme).ok_or(CryptoError::UnsupportedAlgorithm)?;
+        // Uncompressed ECDSA points only; no small-order or non-canonical
+        // Ed25519 keys (AWS-LC accepts both).
+        check_signature_public_key(scheme, public_key)?;
         signature::UnparsedPublicKey::new(alg, public_key)
             .verify(message, signature)
             .map_err(|_| CryptoError::BadSignature)

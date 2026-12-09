@@ -186,7 +186,24 @@ impl Tls12Suite {
     pub fn fixed_iv_len(&self) -> usize {
         match self.aead.id() {
             AeadId::ChaCha20Poly1305 => 12,
-            _ => 4,
+            AeadId::Aes128Gcm | AeadId::Aes256Gcm => 4,
+        }
+    }
+
+    /// The [`NonceMode`](crate::NonceMode) for this suite's keys, from the
+    /// implicit IV of the key block: the salt form for AES-GCM (RFC 5288
+    /// §3), the XOR form for ChaCha20-Poly1305 (RFC 7905 §2). The 64-bit
+    /// value passed with each record is `epoch || seq` (and, when opening
+    /// AES-GCM records, the explicit nonce read from the record).
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidLength`] when `fixed_iv` is not
+    /// [`Tls12Suite::fixed_iv_len`] bytes.
+    pub fn nonce_mode(&self, fixed_iv: &[u8]) -> Result<crate::NonceMode, CryptoError> {
+        match self.aead.id() {
+            AeadId::ChaCha20Poly1305 => crate::NonceMode::xor(fixed_iv),
+            AeadId::Aes128Gcm | AeadId::Aes256Gcm => crate::NonceMode::tls12_gcm(fixed_iv),
         }
     }
 
@@ -195,7 +212,7 @@ impl Tls12Suite {
     pub fn explicit_nonce_len(&self) -> usize {
         match self.aead.id() {
             AeadId::ChaCha20Poly1305 => 0,
-            _ => 8,
+            AeadId::Aes128Gcm | AeadId::Aes256Gcm => 8,
         }
     }
 

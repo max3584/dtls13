@@ -1,6 +1,9 @@
 //! AEAD and the DTLS 1.3 record number mask.
 
-use core::fmt::Debug;
+use core::fmt::{self, Debug};
+use std::sync::{Mutex, PoisonError};
+
+use zeroize::Zeroize;
 
 use crate::error::CryptoError;
 
@@ -92,36 +95,176 @@ pub struct AeadLimits {
     pub max_failed: u64,
 }
 
+/// How a key turns the per-record sequence number into the AEAD nonce.
+///
+/// The key holds its IV (or salt) and builds every nonce itself, so callers
+/// pass a sequence number, never a nonce:
+///
+/// - [`NonceMode::xor`]: `nonce = iv XOR (0^32 || seq)`, the 64-bit value
+///   big-endian in the last 8 bytes. TLS 1.3 (RFC 8446 §5.3), DTLS 1.3
+///   (RFC 9147 §4: the 64-bit record sequence number, without the epoch)
+///   and DTLS 1.2 ChaCha20-Poly1305 (RFC 7905 §2: `epoch || seq`).
+/// - [`NonceMode::tls12_gcm`]: `nonce = salt || seq`, the 4-byte implicit
+///   salt from the key block followed by the 8-byte explicit nonce (RFC 5288
+///   §3). The sender uses `epoch || seq` as the explicit nonce and writes it
+///   into the record; the receiver passes the explicit nonce it read.
+///
+/// The IV is key material: it is wiped on drop and not printed.
+#[derive(Clone)]
+pub struct NonceMode(Mode);
+
+#[derive(Clone)]
+enum Mode {
+    Xor([u8; NONCE_LEN]),
+    Tls12Gcm([u8; 4]),
+}
+
+impl NonceMode {
+    /// The XOR construction with a 12-byte IV.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidLength`] when `iv` is not 12 bytes.
+    pub fn xor(iv: &[u8]) -> Result<Self, CryptoError> {
+        let iv: [u8; NONCE_LEN] = iv.try_into().map_err(|_| CryptoError::InvalidLength {
+            what: "AEAD IV",
+            len: iv.len(),
+        })?;
+        Ok(Self(Mode::Xor(iv)))
+    }
+
+    /// The DTLS 1.2 AES-GCM construction with a 4-byte implicit salt.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::InvalidLength`] when `salt` is not 4 bytes.
+    pub fn tls12_gcm(salt: &[u8]) -> Result<Self, CryptoError> {
+        let salt: [u8; 4] = salt.try_into().map_err(|_| CryptoError::InvalidLength {
+            what: "AES-GCM salt",
+            len: salt.len(),
+        })?;
+        Ok(Self(Mode::Tls12Gcm(salt)))
+    }
+
+    /// Whether this construction may be used with `aead`: the salt form
+    /// only with AES-GCM (RFC 5288); the XOR form with every AEAD.
+    pub fn allows(&self, aead: AeadId) -> bool {
+        match self.0 {
+            Mode::Xor(_) => true,
+            Mode::Tls12Gcm(_) => matches!(aead, AeadId::Aes128Gcm | AeadId::Aes256Gcm),
+        }
+    }
+
+    /// The nonce for sequence number (or explicit nonce) `seq`.
+    pub fn nonce(&self, seq: u64) -> [u8; NONCE_LEN] {
+        let s = seq.to_be_bytes();
+        match &self.0 {
+            Mode::Xor(iv) => {
+                let mut n = *iv;
+                // the last 8 of the 12 bytes
+                for (b, x) in n.iter_mut().skip(4).zip(s) {
+                    *b ^= x;
+                }
+                n
+            }
+            Mode::Tls12Gcm(salt) => {
+                let mut n = [0u8; NONCE_LEN];
+                for (b, x) in n.iter_mut().zip(salt.iter().chain(s.iter())) {
+                    *b = *x;
+                }
+                n
+            }
+        }
+    }
+}
+
+impl Drop for NonceMode {
+    fn drop(&mut self) {
+        match &mut self.0 {
+            Mode::Xor(iv) => iv.zeroize(),
+            Mode::Tls12Gcm(salt) => salt.zeroize(),
+        }
+    }
+}
+
+impl Debug for NonceMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self.0 {
+            Mode::Xor(_) => "NonceMode::Xor",
+            Mode::Tls12Gcm(_) => "NonceMode::Tls12Gcm",
+        };
+        f.debug_struct(name).finish_non_exhaustive()
+    }
+}
+
+/// Refuses a sealing sequence number that is not greater than every one
+/// used before with the same key, so that a nonce is never reused
+/// (RFC 5116 §3: "nonce reuse ... is catastrophic").
+///
+/// Providers keep one per [`AeadKey`] and call [`SealCounter::claim`]
+/// before sealing. A number is used up even if sealing then fails.
+#[derive(Debug, Default)]
+pub struct SealCounter(Mutex<Option<u64>>);
+
+impl SealCounter {
+    /// A counter that has seen no sequence number.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records `seq` as used.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::SequenceReused`] when `seq` is not greater than the
+    /// last sequence number claimed.
+    pub fn claim(&self, seq: u64) -> Result<(), CryptoError> {
+        // A poisoned lock still holds a valid Option<u64>.
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*last, Some(l) if seq <= l) {
+            return Err(CryptoError::SequenceReused);
+        }
+        *last = Some(seq);
+        Ok(())
+    }
+}
+
 /// An AEAD algorithm.
 pub trait AeadAlgorithm: Send + Sync + Debug {
     /// Which algorithm this is.
     fn id(&self) -> AeadId;
 
-    /// A key for sealing and opening.
+    /// A key for sealing and opening records, with the construction that
+    /// turns sequence numbers into nonces.
     ///
     /// # Errors
     ///
     /// [`CryptoError::InvalidLength`] when `key` is not
-    /// [`AeadId::key_len`] bytes.
-    fn new_key(&self, key: &[u8]) -> Result<Box<dyn AeadKey>, CryptoError>;
+    /// [`AeadId::key_len`] bytes; [`CryptoError::UnsupportedAlgorithm`] when
+    /// [`NonceMode::allows`] refuses this AEAD.
+    fn new_key(&self, key: &[u8], nonce: NonceMode) -> Result<Box<dyn AeadKey>, CryptoError>;
 }
 
-/// An AEAD key. Its `Debug` output must not show key material.
+/// An AEAD key with its nonce construction. Its `Debug` output must not
+/// show key material.
+///
+/// The key builds every nonce from `seq` with its [`NonceMode`], and refuses
+/// to seal twice with the same or an older `seq` ([`SealCounter`]), so the
+/// API cannot reuse a nonce. Opening takes any `seq`: the receiver passes
+/// the reconstructed sequence number (or the DTLS 1.2 explicit nonce).
 pub trait AeadKey: Send + Sync + Debug {
     /// Encrypts `buf[..plaintext_len]` in place and appends the tag, so that
     /// `buf[..plaintext_len + TAG_LEN]` holds the ciphertext and tag.
     /// Returns `plaintext_len + TAG_LEN`. Bytes after that are untouched.
     ///
-    /// The caller guarantees that `nonce` is never reused with this key
-    /// (TLS 1.3 derives it from the record sequence number, RFC 8446 §5.3).
-    ///
     /// # Errors
     ///
-    /// [`CryptoError::BufferTooSmall`] when `buf` is shorter than
-    /// `plaintext_len + TAG_LEN`.
+    /// [`CryptoError::SequenceReused`] when `seq` is not greater than every
+    /// `seq` sealed before with this key; [`CryptoError::BufferTooSmall`]
+    /// when `buf` is shorter than `plaintext_len + TAG_LEN`.
     fn seal_in_place(
         &self,
-        nonce: &[u8; NONCE_LEN],
+        seq: u64,
         aad: &[u8],
         buf: &mut [u8],
         plaintext_len: usize,
@@ -137,7 +280,7 @@ pub trait AeadKey: Send + Sync + Debug {
     /// in `buf` are unspecified.
     fn open_in_place<'b>(
         &self,
-        nonce: &[u8; NONCE_LEN],
+        seq: u64,
         aad: &[u8],
         buf: &'b mut [u8],
     ) -> Result<&'b mut [u8], CryptoError>;
@@ -186,6 +329,10 @@ pub trait SnMaskAlgorithm: Send + Sync + Debug {
 }
 
 /// A record number mask key. Its `Debug` output must not show key material.
+///
+/// The sample is the first 16 bytes of the record ciphertext, so the record
+/// layer must reject a record with less than 16 bytes of ciphertext as if
+/// it had failed deprotection, before asking for a mask (RFC 9147 §4.2.3).
 pub trait SnMaskKey: Send + Sync + Debug {
     /// The first [`SN_MASK_LEN`] bytes of the mask for `sample`. The record
     /// layer XORs the leading ones with the sequence number field.

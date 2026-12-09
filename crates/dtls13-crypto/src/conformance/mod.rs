@@ -22,7 +22,7 @@ use core::fmt;
 use dtls13_codec::{CipherSuite, NamedGroup, SignatureScheme};
 
 use crate::aead::{
-    AeadAlgorithm, AeadId, NONCE_LEN, SN_SAMPLE_LEN, SnMaskAlgorithm, SnMaskId, TAG_LEN,
+    AeadAlgorithm, AeadId, NONCE_LEN, NonceMode, SN_SAMPLE_LEN, SnMaskAlgorithm, SnMaskId, TAG_LEN,
 };
 use crate::error::{CryptoError, KxError};
 use crate::hash::{HashAlgorithm, Hkdf};
@@ -633,6 +633,34 @@ pub fn hkdf_limits(p: &dyn CryptoProvider) -> Result<usize, Failure> {
 
 // ------------------------------------------------------------------ AEAD
 
+/// The ways a 12-byte KAT nonce `n` is reached through the sequence-number
+/// API: `(mode, seq)` with `mode.nonce(seq) == n`.
+fn nonce_routes(id: AeadId, n: &[u8; NONCE_LEN]) -> Vec<(&'static str, NonceMode, u64)> {
+    let mut routes = Vec::new();
+    // XOR form with seq 0: the IV is the nonce.
+    if let Ok(m) = NonceMode::xor(n) {
+        routes.push(("xor, seq 0", m, 0));
+    }
+    // XOR form with a nonzero seq: IV = n XOR (0^32 || seq), so that the key
+    // must XOR seq into the last 8 bytes (RFC 8446 §5.3).
+    let seq = 0x0102_0304_a5b6_c7d8u64;
+    let mut iv = *n;
+    for (b, x) in iv.iter_mut().skip(4).zip(seq.to_be_bytes()) {
+        *b ^= x;
+    }
+    if let Ok(m) = NonceMode::xor(&iv) {
+        routes.push(("xor, seq != 0", m, seq));
+    }
+    // DTLS 1.2 AES-GCM: salt = n[..4], explicit nonce = n[4..] (RFC 5288 §3).
+    if matches!(id, AeadId::Aes128Gcm | AeadId::Aes256Gcm) {
+        let (salt, explicit) = n.split_at(4);
+        if let (Ok(m), Ok(e)) = (NonceMode::tls12_gcm(salt), <[u8; 8]>::try_from(explicit)) {
+            routes.push(("tls12 gcm", m, u64::from_be_bytes(e)));
+        }
+    }
+    routes
+}
+
 fn aead_case(
     p: &dyn CryptoProvider,
     id: AeadId,
@@ -654,41 +682,47 @@ fn aead_case(
             "valid case with a non-12-byte nonce",
         );
     };
-    let k = alg
-        .new_key(&key)
-        .map_err(|e| Failure::new(check, rec.id(), e.to_string()))?;
-    let mut sealed = [ct.as_slice(), tag.as_slice()].concat();
-    match rec.result() {
-        Expect::Valid => {
-            let mut buf = msg.clone();
-            buf.resize(msg.len().saturating_add(TAG_LEN), 0);
-            let len = k
-                .seal_in_place(&nonce, &aad, &mut buf, msg.len())
-                .map_err(|e| Failure::new(check, rec.id(), format!("seal: {e}")))?;
-            ensure(
-                len == sealed.len() && buf == sealed,
-                check,
-                rec.id(),
-                "seal output differs",
-            )?;
-            let opened = k
-                .open_in_place(&nonce, &aad, &mut sealed)
-                .map_err(|e| Failure::new(check, rec.id(), format!("open: {e}")))?;
-            ensure(
-                opened == msg.as_slice(),
-                check,
-                rec.id(),
-                "open output differs",
-            )
-        }
-        Expect::Invalid => ensure(
-            k.open_in_place(&nonce, &aad, &mut sealed) == Err(CryptoError::OpenFailed),
+    let sealed_want = [ct.as_slice(), tag.as_slice()].concat();
+    for (route, mode, seq) in nonce_routes(id, &nonce) {
+        let case = format!("{} ({route})", rec.id());
+        ensure(
+            mode.nonce(seq) == nonce,
             check,
-            rec.id(),
-            "invalid ciphertext opened",
-        ),
-        Expect::Acceptable => Ok(()),
+            case.clone(),
+            "nonce construction",
+        )?;
+        let k = alg
+            .new_key(&key, mode)
+            .map_err(|e| Failure::new(check, case.clone(), e.to_string()))?;
+        let mut sealed = sealed_want.clone();
+        match rec.result() {
+            Expect::Valid => {
+                let mut buf = msg.clone();
+                buf.resize(msg.len().saturating_add(TAG_LEN), 0);
+                let len = k
+                    .seal_in_place(seq, &aad, &mut buf, msg.len())
+                    .map_err(|e| Failure::new(check, case.clone(), format!("seal: {e}")))?;
+                ensure(
+                    len == sealed.len() && buf == sealed,
+                    check,
+                    case.clone(),
+                    "seal output differs",
+                )?;
+                let opened = k
+                    .open_in_place(seq, &aad, &mut sealed)
+                    .map_err(|e| Failure::new(check, case.clone(), format!("open: {e}")))?;
+                ensure(opened == msg.as_slice(), check, case, "open output differs")?;
+            }
+            Expect::Invalid => ensure(
+                k.open_in_place(seq, &aad, &mut sealed) == Err(CryptoError::OpenFailed),
+                check,
+                case,
+                "invalid ciphertext opened",
+            )?,
+            Expect::Acceptable => {}
+        }
     }
+    Ok(())
 }
 
 /// NIST CAVP GCM, RFC 8439 (and RFC 9001 A.5) and Wycheproof AEAD vectors,
@@ -728,29 +762,32 @@ pub fn aead_kat(p: &dyn CryptoProvider) -> Result<usize, Failure> {
     Ok(n)
 }
 
-/// Every single-bit change to the tag, the ciphertext, the AAD or the nonce,
-/// a different key, and every truncation make opening fail.
+/// Every single-bit change to the tag, the ciphertext or the AAD, another
+/// sequence number (so another nonce), a different key, and every
+/// truncation make opening fail.
 pub fn aead_tamper(p: &dyn CryptoProvider) -> Result<usize, Failure> {
     const C: &str = "aead_tamper";
     let mut n = 0usize;
     for id in ALL_AEADS {
         let alg = aead(p, id, C)?;
         let key: Vec<u8> = (1..=u8::try_from(id.key_len()).unwrap_or(32)).collect();
+        let mode = || {
+            NonceMode::xor(&[7u8; NONCE_LEN]).map_err(|e| Failure::new(C, "mode", e.to_string()))
+        };
         let k = alg
-            .new_key(&key)
+            .new_key(&key, mode()?)
             .map_err(|e| Failure::new(C, format!("{id:?}"), e.to_string()))?;
-        let nonce = [7u8; NONCE_LEN];
+        let seq = 1000u64;
         let aad = *b"dtls13 aad 13by";
         let msg = *b"seventeen bytes!!";
         let mut sealed = msg.to_vec();
         sealed.resize(msg.len().saturating_add(TAG_LEN), 0);
-        k.seal_in_place(&nonce, &aad, &mut sealed, msg.len())
+        k.seal_in_place(seq, &aad, &mut sealed, msg.len())
             .map_err(|e| Failure::new(C, format!("{id:?}"), e.to_string()))?;
         let case = |s: String| format!("{id:?} {s}");
-        let refused =
-            |key: &dyn crate::AeadKey, nonce: &[u8; NONCE_LEN], aad: &[u8], mut buf: Vec<u8>| {
-                key.open_in_place(nonce, aad, &mut buf) == Err(CryptoError::OpenFailed)
-            };
+        let refused = |key: &dyn crate::AeadKey, seq: u64, aad: &[u8], mut buf: Vec<u8>| {
+            key.open_in_place(seq, aad, &mut buf) == Err(CryptoError::OpenFailed)
+        };
         // ciphertext and tag bits
         for byte in 0..sealed.len() {
             for bit in 0..8u32 {
@@ -759,7 +796,7 @@ pub fn aead_tamper(p: &dyn CryptoProvider) -> Result<usize, Failure> {
                     *b ^= 1u8.rotate_left(bit);
                 }
                 ensure(
-                    refused(&*k, &nonce, &aad, t),
+                    refused(&*k, seq, &aad, t),
                     C,
                     case(format!("flip byte {byte} bit {bit}")),
                     "opened",
@@ -775,7 +812,7 @@ pub fn aead_tamper(p: &dyn CryptoProvider) -> Result<usize, Failure> {
                     *b ^= 1u8.rotate_left(bit);
                 }
                 ensure(
-                    refused(&*k, &nonce, &a, sealed.clone()),
+                    refused(&*k, seq, &a, sealed.clone()),
                     C,
                     case(format!("AAD byte {byte} bit {bit}")),
                     "opened",
@@ -784,51 +821,51 @@ pub fn aead_tamper(p: &dyn CryptoProvider) -> Result<usize, Failure> {
             }
         }
         ensure(
-            refused(
-                &*k,
-                &nonce,
-                aad.get(..14).unwrap_or_default(),
-                sealed.clone(),
-            ),
+            refused(&*k, seq, aad.get(..14).unwrap_or_default(), sealed.clone()),
             C,
             case("short AAD".into()),
             "opened",
         )?;
         ensure(
-            refused(
-                &*k,
-                &nonce,
-                &[aad.as_slice(), &[0]].concat(),
-                sealed.clone(),
-            ),
+            refused(&*k, seq, &[aad.as_slice(), &[0]].concat(), sealed.clone()),
             C,
             case("long AAD".into()),
             "opened",
         )?;
-        // nonce bits
-        for byte in 0..NONCE_LEN {
-            let mut nn = nonce;
-            if let Some(b) = nn.get_mut(byte) {
-                *b ^= 0x80;
-            }
+        // every bit of the sequence number changes the nonce
+        for bit in 0..64u32 {
             ensure(
-                refused(&*k, &nn, &aad, sealed.clone()),
+                refused(&*k, seq ^ (1u64 << bit), &aad, sealed.clone()),
                 C,
-                case(format!("nonce byte {byte}")),
+                case(format!("seq bit {bit}")),
                 "opened",
             )?;
             n = n.saturating_add(1);
         }
+        // the same key with another IV
+        let other_iv = alg
+            .new_key(
+                &key,
+                NonceMode::xor(&[8u8; NONCE_LEN])
+                    .map_err(|e| Failure::new(C, "mode", e.to_string()))?,
+            )
+            .map_err(|e| Failure::new(C, case("iv".into()), e.to_string()))?;
+        ensure(
+            refused(&*other_iv, seq, &aad, sealed.clone()),
+            C,
+            case("other IV".into()),
+            "opened",
+        )?;
         // another key
         let mut other = key.clone();
         if let Some(b) = other.last_mut() {
             *b ^= 1;
         }
         let k2 = alg
-            .new_key(&other)
+            .new_key(&other, mode()?)
             .map_err(|e| Failure::new(C, case("key".into()), e.to_string()))?;
         ensure(
-            refused(&*k2, &nonce, &aad, sealed.clone()),
+            refused(&*k2, seq, &aad, sealed.clone()),
             C,
             case("wrong key".into()),
             "opened",
@@ -837,7 +874,7 @@ pub fn aead_tamper(p: &dyn CryptoProvider) -> Result<usize, Failure> {
         for len in 0..sealed.len() {
             let t = sealed.get(..len).unwrap_or_default().to_vec();
             ensure(
-                refused(&*k, &nonce, &aad, t),
+                refused(&*k, seq, &aad, t),
                 C,
                 case(format!("truncated to {len}")),
                 "opened",
@@ -846,7 +883,7 @@ pub fn aead_tamper(p: &dyn CryptoProvider) -> Result<usize, Failure> {
         }
         // appended byte
         ensure(
-            refused(&*k, &nonce, &aad, [sealed.as_slice(), &[0]].concat()),
+            refused(&*k, seq, &aad, [sealed.as_slice(), &[0]].concat()),
             C,
             case("extended".into()),
             "opened",
@@ -854,7 +891,7 @@ pub fn aead_tamper(p: &dyn CryptoProvider) -> Result<usize, Failure> {
         // and the original still opens
         let mut ok = sealed.clone();
         let opened = k
-            .open_in_place(&nonce, &aad, &mut ok)
+            .open_in_place(seq, &aad, &mut ok)
             .map_err(|e| Failure::new(C, case("original".into()), e.to_string()))?;
         ensure(
             opened == msg.as_slice(),
@@ -862,18 +899,39 @@ pub fn aead_tamper(p: &dyn CryptoProvider) -> Result<usize, Failure> {
             case("original".into()),
             "round trip",
         )?;
-        n = n.saturating_add(3);
+        n = n.saturating_add(4);
     }
     Ok(n)
 }
 
-/// Key lengths, buffer sizes and round trips at the record size edges.
+/// Key and IV lengths, buffer sizes, round trips at the record size edges,
+/// and the sealing sequence rule: a key never seals twice with the same or
+/// an older sequence number, so the API cannot reuse a nonce.
 pub fn aead_bounds(p: &dyn CryptoProvider) -> Result<usize, Failure> {
     const C: &str = "aead_bounds";
     let mut n = 0usize;
     // RFC 8446 §5.2 and RFC 9147 §4: plaintext up to 2^14 bytes plus the
     // content type and up to 255 bytes of padding.
     const MAX_RECORD: usize = (1 << 14) + 256;
+    let mode = |iv: u8| {
+        NonceMode::xor(&[iv; NONCE_LEN]).map_err(|e| Failure::new(C, "mode", e.to_string()))
+    };
+    for len in [0usize, 11, 13, 16] {
+        ensure(
+            NonceMode::xor(&vec![0; len]).is_err(),
+            C,
+            format!("IV of {len} bytes"),
+            "accepted",
+        )?;
+    }
+    for len in [0usize, 3, 5, 8, 12] {
+        ensure(
+            NonceMode::tls12_gcm(&vec![0; len]).is_err(),
+            C,
+            format!("salt of {len} bytes"),
+            "accepted",
+        )?;
+    }
     for id in ALL_AEADS {
         let alg = aead(p, id, C)?;
         let case = |s: String| format!("{id:?} {s}");
@@ -887,7 +945,7 @@ pub fn aead_bounds(p: &dyn CryptoProvider) -> Result<usize, Failure> {
         ] {
             ensure(
                 matches!(
-                    alg.new_key(&vec![0u8; len]),
+                    alg.new_key(&vec![0u8; len], mode(1)?),
                     Err(CryptoError::InvalidLength { .. })
                 ),
                 C,
@@ -896,17 +954,36 @@ pub fn aead_bounds(p: &dyn CryptoProvider) -> Result<usize, Failure> {
             )?;
             n = n.saturating_add(1);
         }
+        // the salt form exists only for AES-GCM (RFC 5288 vs RFC 7905)
+        let salt =
+            NonceMode::tls12_gcm(&[1; 4]).map_err(|e| Failure::new(C, "salt", e.to_string()))?;
+        let r = alg.new_key(&vec![9u8; id.key_len()], salt);
+        if id == AeadId::ChaCha20Poly1305 {
+            ensure(
+                matches!(r, Err(CryptoError::UnsupportedAlgorithm)),
+                C,
+                case("salt form".into()),
+                "accepted for ChaCha20-Poly1305",
+            )?;
+        } else {
+            ensure(
+                r.is_ok(),
+                C,
+                case("salt form".into()),
+                "refused for AES-GCM",
+            )?;
+        }
         let k = alg
-            .new_key(&vec![9u8; id.key_len()])
+            .new_key(&vec![9u8; id.key_len()], mode(1)?)
             .map_err(|e| Failure::new(C, case("key".into()), e.to_string()))?;
-        let nonce = [1u8; NONCE_LEN];
+        let mut seq = 0u64;
         for len in [0usize, 1, 15, 16, 17, 255, 256, 1 << 14, MAX_RECORD] {
             let msg: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
             // one spare byte after the output must stay untouched
             let mut buf = msg.clone();
             buf.resize(len.saturating_add(TAG_LEN).saturating_add(1), 0xee);
             let out = k
-                .seal_in_place(&nonce, b"", &mut buf, len)
+                .seal_in_place(seq, b"", &mut buf, len)
                 .map_err(|e| Failure::new(C, case(format!("seal {len}")), e.to_string()))?;
             ensure(
                 out == len.saturating_add(TAG_LEN),
@@ -922,7 +999,7 @@ pub fn aead_bounds(p: &dyn CryptoProvider) -> Result<usize, Failure> {
             )?;
             buf.truncate(out);
             let opened = k
-                .open_in_place(&nonce, b"", &mut buf)
+                .open_in_place(seq, b"", &mut buf)
                 .map_err(|e| Failure::new(C, case(format!("open {len}")), e.to_string()))?;
             ensure(
                 opened == msg.as_slice(),
@@ -930,11 +1007,11 @@ pub fn aead_bounds(p: &dyn CryptoProvider) -> Result<usize, Failure> {
                 case(format!("open {len}")),
                 "round trip",
             )?;
-            // one byte too small
+            // one byte too small: refused before the sequence number is used
             let mut small = msg.clone();
             small.resize(len.saturating_add(TAG_LEN).saturating_sub(1), 0);
             ensure(
-                k.seal_in_place(&nonce, b"", &mut small, len)
+                k.seal_in_place(seq.saturating_add(1), b"", &mut small, len)
                     == Err(CryptoError::BufferTooSmall {
                         needed: len.saturating_add(TAG_LEN),
                     }),
@@ -942,28 +1019,73 @@ pub fn aead_bounds(p: &dyn CryptoProvider) -> Result<usize, Failure> {
                 case(format!("seal {len} into a short buffer")),
                 "not refused",
             )?;
+            seq = seq.saturating_add(1);
             n = n.saturating_add(3);
         }
         // plaintext_len beyond the buffer, and at usize::MAX: refused, no panic
         let mut buf = vec![0u8; 32];
         ensure(
-            k.seal_in_place(&nonce, b"", &mut buf, 33).is_err(),
+            k.seal_in_place(seq, b"", &mut buf, 33).is_err(),
             C,
             case("plaintext_len > buf".into()),
             "accepted",
         )?;
         ensure(
-            k.seal_in_place(&nonce, b"", &mut buf, usize::MAX).is_err(),
+            k.seal_in_place(seq, b"", &mut buf, usize::MAX).is_err(),
             C,
             case("plaintext_len = MAX".into()),
             "accepted",
         )?;
         // open of an empty buffer
         ensure(
-            k.open_in_place(&nonce, b"", &mut []) == Err(CryptoError::OpenFailed),
+            k.open_in_place(seq, b"", &mut []) == Err(CryptoError::OpenFailed),
             C,
             case("open empty".into()),
             "accepted",
+        )?;
+        // the sealing sequence rule, on a fresh key
+        let k = alg
+            .new_key(&vec![5u8; id.key_len()], mode(2)?)
+            .map_err(|e| Failure::new(C, case("key".into()), e.to_string()))?;
+        let seal = |seq: u64| {
+            let mut b = [0u8; TAG_LEN];
+            k.seal_in_place(seq, b"", &mut b, 0)
+        };
+        let steps: [(u64, bool); 8] = [
+            (5, true),
+            (5, false),
+            (4, false),
+            (0, false),
+            (6, true),
+            (1 << 40, true),
+            (u64::MAX, true),
+            (u64::MAX, false),
+        ];
+        for (seq, ok) in steps {
+            let r = seal(seq);
+            let good = if ok {
+                r.is_ok()
+            } else {
+                r == Err(CryptoError::SequenceReused)
+            };
+            ensure(good, C, case(format!("seal seq {seq}")), format!("{r:?}"))?;
+            n = n.saturating_add(1);
+        }
+        // opening is not restricted: an old record still opens
+        let k = alg
+            .new_key(&vec![5u8; id.key_len()], mode(2)?)
+            .map_err(|e| Failure::new(C, case("key".into()), e.to_string()))?;
+        let mut b = [0u8; TAG_LEN];
+        k.seal_in_place(3, b"", &mut b, 0)
+            .map_err(|e| Failure::new(C, case("seal".into()), e.to_string()))?;
+        let mut later = [0u8; TAG_LEN];
+        k.seal_in_place(9, b"", &mut later, 0)
+            .map_err(|e| Failure::new(C, case("seal".into()), e.to_string()))?;
+        ensure(
+            k.open_in_place(3, b"", &mut b).is_ok(),
+            C,
+            case("open old seq".into()),
+            "refused",
         )?;
         let l = id.limits();
         ensure(
@@ -972,7 +1094,7 @@ pub fn aead_bounds(p: &dyn CryptoProvider) -> Result<usize, Failure> {
             case("limits".into()),
             "failure limit is not 2^36",
         )?;
-        n = n.saturating_add(4);
+        n = n.saturating_add(5);
     }
     Ok(n)
 }
@@ -1758,7 +1880,16 @@ pub fn signature_verify_kat(p: &dyn CryptoProvider) -> Result<usize, Failure> {
             let msg = field(C, &rec, "msg")?;
             let sig = field(C, &rec, "sig")?;
             let r = v.verify(scheme, &public, &msg, &sig);
-            match rec.result() {
+            // Wycheproof calls signatures under a small-order Ed25519 key
+            // "acceptable"; this crate's policy refuses such keys
+            // (check_ed25519_public_key, docs/DESIGN.md §5.6), so they must
+            // fail here. Mixed-order keys stay "acceptable".
+            let expect = if rec.has_flag("SmallOrderPublicKey") {
+                Expect::Invalid
+            } else {
+                rec.result()
+            };
+            match expect {
                 Expect::Valid => ensure(r.is_ok(), C, rec.id(), format!("{scheme:?}: {r:?}"))?,
                 Expect::Invalid => ensure(
                     r == Err(CryptoError::BadSignature),
@@ -1867,6 +1998,36 @@ pub fn signature_verify_rules(p: &dyn CryptoProvider) -> Result<usize, Failure> 
             "truncated key",
         ),
     ];
+    let mut cases = cases;
+    // The compressed form of a valid P-256 key, with a valid signature: the
+    // same policy as for key shares (uncompressed only).
+    let full = field(C, a, "public")?;
+    let mut compressed = vec![2 | (full.last().copied().unwrap_or(0) & 1)];
+    compressed.extend_from_slice(full.get(1..33).unwrap_or_default());
+    cases.push((
+        SignatureScheme::ECDSA_SECP256R1_SHA256,
+        compressed,
+        field(C, a, "msg")?,
+        sig_of(a)?,
+        "compressed P-256 key",
+    ));
+    // A = identity, R = identity, S = 0 satisfies the cofactorless equation
+    // [S]B = R + [k]A for every message; small-order keys are refused
+    // (check_ed25519_public_key).
+    let mut identity = vec![0u8; 32];
+    if let Some(b) = identity.first_mut() {
+        *b = 1;
+    }
+    let forged = [identity.as_slice(), &[0u8; 32]].concat();
+    for msg in [b"".as_slice(), b"any message"] {
+        cases.push((
+            SignatureScheme::ED25519,
+            identity.clone(),
+            msg.to_vec(),
+            forged.clone(),
+            "identity key, (identity, 0) signature",
+        ));
+    }
     for (scheme, key, msg, sig, case) in &cases {
         let r = v.verify(*scheme, key, msg, sig);
         ensure(
@@ -2077,68 +2238,213 @@ pub fn signing_key_load(p: &dyn CryptoProvider) -> Result<usize, Failure> {
     Ok(n.saturating_add(1))
 }
 
-/// `Debug` of keys and secrets does not show key bytes (in hex, upper or
-/// lower case, or as a decimal list).
+/// Whether `text` shows any of `secret`: the hex of any 4 consecutive bytes
+/// (lower or upper case), or any 3 consecutive bytes as a decimal list
+/// (`[1, 2, 3]` or `1, 2, 3`).
+fn shows_secret(text: &str, secret: &[u8]) -> bool {
+    let lower = text.to_lowercase();
+    let hex_leak = secret.windows(4).any(|w| lower.contains(&encode_hex(w)));
+    let dec_leak = secret.windows(3).any(|w| {
+        let d: Vec<String> = w.iter().map(|b| b.to_string()).collect();
+        text.contains(&d.join(", ")) || text.contains(&d.join(","))
+    });
+    hex_leak || dec_leak
+}
+
+/// Whether `text` looks like it prints raw bytes at all: a run of 16 or
+/// more hex digits, or 4 or more numbers in a comma-separated list.
+fn shows_bytes(text: &str) -> bool {
+    let mut hex_run = 0usize;
+    for c in text.chars() {
+        hex_run = if c.is_ascii_hexdigit() {
+            hex_run.saturating_add(1)
+        } else {
+            0
+        };
+        if hex_run >= 16 {
+            return true;
+        }
+    }
+    let mut numbers = 0usize;
+    for part in text.split(',') {
+        let t = part.trim().trim_start_matches('[').trim_end_matches(']');
+        numbers = if !t.is_empty() && t.parse::<u16>().is_ok() {
+            numbers.saturating_add(1)
+        } else {
+            0
+        };
+        if numbers >= 4 {
+            return true;
+        }
+    }
+    false
+}
+
+/// `Debug` of keys and secrets shows no key bytes. Each secret is fresh
+/// random data (or a known private key from the vectors), and the output
+/// must not contain its hex or decimal bytes; objects
+/// whose secret is not visible through the traits (pending key exchanges,
+/// ML-KEM decapsulation keys) must not print byte strings at all.
 pub fn debug_redaction(p: &dyn CryptoProvider) -> Result<usize, Failure> {
     const C: &str = "debug_redaction";
-    let leaks = |s: &str, key: &[u8]| -> bool {
-        let hex = encode_hex(key);
-        let probe_hex = hex.get(..8).unwrap_or(&hex);
-        let dec: Vec<String> = key.iter().take(3).map(|b| b.to_string()).collect();
-        s.contains(probe_hex) || s.to_lowercase().contains(probe_hex) || s.contains(&dec.join(", "))
-    };
-    let key: Vec<u8> = (0xa1..=0xc0u8).collect(); // 32 distinctive bytes
+    let mut key = [0u8; 32];
+    p.fill_random(&mut key)
+        .map_err(|e| Failure::new(C, "random", e.to_string()))?;
+    let mut iv = [0u8; NONCE_LEN];
+    p.fill_random(&mut iv)
+        .map_err(|e| Failure::new(C, "random", e.to_string()))?;
     let mut n = 0usize;
-    let mut texts: Vec<(String, String)> = Vec::new();
+    // (case, Debug text, the secret it must not show)
+    let mut texts: Vec<(String, String, Vec<u8>)> = Vec::new();
     for id in ALL_AEADS {
         let k = aead(p, id, C)?
-            .new_key(key.get(..id.key_len()).unwrap_or_default())
+            .new_key(
+                key.get(..id.key_len()).unwrap_or_default(),
+                NonceMode::xor(&iv).map_err(|e| Failure::new(C, "iv", e.to_string()))?,
+            )
             .map_err(|e| Failure::new(C, "aead", e.to_string()))?;
-        texts.push((format!("{id:?} key"), format!("{k:?}")));
+        let text = format!("{k:?}");
+        texts.push((
+            format!("{id:?} key"),
+            text.clone(),
+            key.get(..id.key_len()).unwrap_or_default().to_vec(),
+        ));
+        texts.push((format!("{id:?} key IV"), text, iv.to_vec()));
     }
+    let mode = NonceMode::xor(&iv).map_err(|e| Failure::new(C, "iv", e.to_string()))?;
+    texts.push(("NonceMode".into(), format!("{mode:?}"), iv.to_vec()));
     for id in [SnMaskId::Aes128, SnMaskId::Aes256, SnMaskId::ChaCha20] {
         let k = sn_mask(p, id, C)?
             .new_key(key.get(..id.key_len()).unwrap_or_default())
             .map_err(|e| Failure::new(C, "mask", e.to_string()))?;
-        texts.push((format!("{id:?} mask key"), format!("{k:?}")));
+        texts.push((
+            format!("{id:?} mask key"),
+            format!("{k:?}"),
+            key.get(..id.key_len()).unwrap_or_default().to_vec(),
+        ));
     }
     for alg in ALL_HASHES {
         if let Some(h) = p.hmac(alg) {
+            let k = h.with_key(&key);
+            texts.push((format!("{alg:?} HMAC key"), format!("{k:?}"), key.to_vec()));
+            let tag = k.sign(&[b"m"]);
             texts.push((
-                format!("{alg:?} HMAC key"),
-                format!("{:?}", h.with_key(&key)),
+                format!("{alg:?} Tag"),
+                format!("{tag:?}"),
+                tag.as_bytes().to_vec(),
             ));
         }
-        let s = Secret::new(&key).map_err(|e| Failure::new(C, "secret", e.to_string()))?;
-        texts.push(("Secret".into(), format!("{s:?}")));
+        if let Some(h) = p.hkdf(alg) {
+            let prk = h.extract(None, &key);
+            texts.push((
+                format!("{alg:?} PRK"),
+                format!("{prk:?}"),
+                prk.secret_bytes().to_vec(),
+            ));
+        }
     }
-    for rec in parse(C, vectors::RFC8032_ED25519)?.iter().take(1) {
+    let s = Secret::new(&key).map_err(|e| Failure::new(C, "secret", e.to_string()))?;
+    texts.push(("Secret".into(), format!("{s:?}"), key.to_vec()));
+    let ss =
+        crate::SharedSecret::new(&key).map_err(|e| Failure::new(C, "shared", e.to_string()))?;
+    texts.push(("SharedSecret".into(), format!("{ss:?}"), key.to_vec()));
+    // signing keys from known private keys
+    for rec in parse(C, vectors::RFC8032_ED25519)?.iter().take(2) {
         let seed = field(C, rec, "private")?;
         let der = der::pkcs8_ed25519(&seed);
         let k = p
             .load_signing_key(PrivateKeyDer::Pkcs8(&der))
             .map_err(|e| Failure::new(C, "ed25519", e.to_string()))?;
-        let text = format!("{k:?} {:?}", PrivateKeyDer::Pkcs8(&der));
-        ensure(!leaks(&text, &seed), C, "Ed25519 signing key", text.clone())?;
-        n = n.saturating_add(1);
+        texts.push(("Ed25519 SigningKey".into(), format!("{k:?}"), seed.clone()));
+        texts.push((
+            "PrivateKeyDer".into(),
+            format!("{:?}", PrivateKeyDer::Pkcs8(&der)),
+            seed,
+        ));
     }
-    for (case, text) in &texts {
-        ensure(!leaks(text, &key), C, case.clone(), text.clone())?;
-        n = n.saturating_add(1);
+    for (curve, text) in [
+        (der::OID_P256, vectors::NIST_ECDSA_P256_SIGGEN),
+        (der::OID_P384, vectors::NIST_ECDSA_P384_SIGGEN),
+    ] {
+        for rec in parse(C, text)?.iter().take(2) {
+            let d = field(C, rec, "private")?;
+            let q = field(C, rec, "public")?;
+            let der = der::sec1(&d, curve, &q);
+            let k = p
+                .load_signing_key(PrivateKeyDer::Sec1(&der))
+                .map_err(|e| Failure::new(C, "ecdsa", e.to_string()))?;
+            texts.push(("ECDSA SigningKey".into(), format!("{k:?}"), d));
+        }
     }
-    // pending key exchanges hold private keys
+    // shared secrets from real exchanges
     for g in p.kx_groups() {
         let pending = g
             .start()
             .map_err(|e| Failure::new(C, "kx", e.to_string()))?;
+        let accepted = g
+            .accept(pending.share())
+            .map_err(|e| Failure::new(C, "kx", e.to_string()))?;
+        texts.push((
+            format!("{:?} KxAccepted", g.name()),
+            format!("{:?}", accepted.secret()),
+            accepted.secret().secret_bytes().to_vec(),
+        ));
         let text = format!("{pending:?}");
         ensure(
-            text.len() < 200,
+            !shows_bytes(&text),
             C,
-            format!("{:?}", g.name()),
-            format!("suspiciously long Debug: {text}"),
+            format!("{:?} KxPending", g.name()),
+            text,
         )?;
         n = n.saturating_add(1);
     }
+    if let Some(kem) = p.kem(KemAlgorithm::MlKem768) {
+        let dk = kem
+            .generate()
+            .map_err(|e| Failure::new(C, "kem", e.to_string()))?;
+        let text = format!("{dk:?}");
+        ensure(!shows_bytes(&text), C, "KemDecapsulationKey", text.clone())?;
+        ensure(
+            !shows_secret(&text, dk.encapsulation_key()),
+            C,
+            "KemDecapsulationKey",
+            text,
+        )?;
+        let enc = kem
+            .encapsulate(dk.encapsulation_key())
+            .map_err(|e| Failure::new(C, "kem", e.to_string()))?;
+        texts.push((
+            "Encapsulated".into(),
+            format!("{:?}", enc.secret()),
+            enc.secret().secret_bytes().to_vec(),
+        ));
+        n = n.saturating_add(1);
+    }
+    for (case, text, secret) in &texts {
+        ensure(!shows_secret(text, secret), C, case.clone(), text.clone())?;
+        ensure(!shows_bytes(text), C, case.clone(), text.clone())?;
+        n = n.saturating_add(1);
+    }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leak_detectors_catch_byte_renderings() {
+        let secret = [0x12u8, 0xab, 0x34, 0xcd, 0x56];
+        assert!(shows_secret("Key { k: 12ab34cd }", &secret));
+        assert!(shows_secret("Key { k: AB34CD56 }", &secret));
+        assert!(shows_secret("Key { k: [18, 171, 52] }", &secret));
+        assert!(shows_secret("171,52,205", &secret));
+        assert!(!shows_secret("Key { id: Aes128Gcm, .. }", &secret));
+        assert!(shows_bytes("x 0123456789abcdef y"));
+        assert!(shows_bytes("[1, 2, 3, 4]"));
+        assert!(!shows_bytes("Secret { len: 32, .. }"));
+        assert!(!shows_bytes(
+            "AwsEcdhePending { group: NamedGroup(29), .. }"
+        ));
+    }
 }

@@ -9,7 +9,7 @@ use dtls13_codec::{AlertDescription, CipherSuite, NamedGroup};
 use dtls13_crypto::{
     AeadAlgorithm, AeadId, AeadKey, CryptoError, Encapsulated, Hash, HashAlgorithm, HashContext,
     HashOutput, Hkdf, Hmac, HmacKey, Kem, KemAlgorithm, KemDecapsulationKey, KxAccepted, KxError,
-    KxGroup, KxPending, NONCE_LEN, SN_MASK_LEN, SN_SAMPLE_LEN, Secret, SharedSecret,
+    KxGroup, KxPending, NONCE_LEN, NonceMode, SN_MASK_LEN, SN_SAMPLE_LEN, Secret, SharedSecret,
     SnMaskAlgorithm, SnMaskId, SnMaskKey, Tag, Tls13Suite, X25519MlKem768,
 };
 
@@ -20,11 +20,14 @@ use dtls13_crypto::{
 struct FakeKem {
     ct_len: usize,
     fail_decap: bool,
+    // the length of the secret the decapsulation key returns
+    dk_ss_len: usize,
 }
 
 #[derive(Debug)]
 struct FakeDk {
     fail: bool,
+    ss_len: usize,
 }
 
 impl Kem for FakeKem {
@@ -44,6 +47,7 @@ impl Kem for FakeKem {
     fn generate(&self) -> Result<Box<dyn KemDecapsulationKey>, CryptoError> {
         Ok(Box::new(FakeDk {
             fail: self.fail_decap,
+            ss_len: self.dk_ss_len,
         }))
     }
 }
@@ -62,17 +66,26 @@ impl KemDecapsulationKey for FakeDk {
         if self.fail {
             return Err(KxError::DecapsulationFailed);
         }
-        Ok(SharedSecret::new(&[0x33; 32]).unwrap())
+        Ok(SharedSecret::new(&vec![0x33; self.ss_len]).unwrap())
     }
 }
 
 #[derive(Debug)]
 struct FakeX25519 {
     name: NamedGroup,
+    // return an all-zero shared secret, as a provider that skips the
+    // RFC 8446 §7.4.2 check would for a low-order point
+    zero: bool,
 }
 
 #[derive(Debug)]
-struct FakeXPending;
+struct FakeXPending {
+    zero: bool,
+}
+
+fn x25519_secret(zero: bool) -> SharedSecret {
+    SharedSecret::new(&[if zero { 0 } else { 0x66 }; 32]).unwrap()
+}
 
 fn x25519_value(share: &[u8]) -> Result<(), KxError> {
     if share.len() != 32 {
@@ -100,14 +113,11 @@ impl KxGroup for FakeX25519 {
             &[0x44; 32][..],
             "the X25519 part comes last in the client share"
         );
-        Ok(KxAccepted::new(
-            vec![0x55; 32],
-            SharedSecret::new(&[0x66; 32]).unwrap(),
-        ))
+        Ok(KxAccepted::new(vec![0x55; 32], x25519_secret(self.zero)))
     }
 
     fn start(&self) -> Result<Box<dyn KxPending>, CryptoError> {
-        Ok(Box::new(FakeXPending))
+        Ok(Box::new(FakeXPending { zero: self.zero }))
     }
 }
 
@@ -127,27 +137,36 @@ impl KxPending for FakeXPending {
             &[0x55; 32][..],
             "the X25519 part comes last in the server share"
         );
-        Ok(SharedSecret::new(&[0x66; 32]).unwrap())
+        Ok(x25519_secret(self.zero))
     }
 }
 
 static KEM: FakeKem = FakeKem {
     ct_len: 1088,
     fail_decap: false,
+    dk_ss_len: 32,
 };
 static KEM_SHORT_CT: FakeKem = FakeKem {
     ct_len: 1087,
     fail_decap: false,
+    dk_ss_len: 32,
 };
 static KEM_FAILING: FakeKem = FakeKem {
     ct_len: 1088,
     fail_decap: true,
+    dk_ss_len: 32,
 };
 static X: FakeX25519 = FakeX25519 {
     name: NamedGroup::X25519,
+    zero: false,
+};
+static X_ZERO: FakeX25519 = FakeX25519 {
+    name: NamedGroup::X25519,
+    zero: true,
 };
 static NOT_X: FakeX25519 = FakeX25519 {
     name: NamedGroup::SECP256R1,
+    zero: false,
 };
 static HYBRID: X25519MlKem768 = X25519MlKem768::new(&KEM, &X);
 
@@ -249,6 +268,42 @@ fn x25519_part_errors_pass_through() {
     );
 }
 
+/// RFC 10024 §4.3: both sides check the X25519 part for the all-zero
+/// secret themselves, even when the X25519 group does not.
+#[test]
+fn hybrid_refuses_an_all_zero_x25519_secret_on_both_sides() {
+    static H: X25519MlKem768 = X25519MlKem768::new(&KEM, &X_ZERO);
+    let client = [vec![0x11; 1184], vec![0x44; 32]].concat();
+    assert_eq!(H.accept(&client).unwrap_err(), KxError::InvalidPublicKey);
+    let pending = H.start().unwrap();
+    let server = [vec![0x22; 1088], vec![0x55; 32]].concat();
+    assert_eq!(
+        pending.finish(&server).unwrap_err(),
+        KxError::InvalidPublicKey
+    );
+}
+
+/// The client requires a 32-byte ML-KEM secret, as the server does.
+#[test]
+fn client_refuses_an_ml_kem_secret_of_the_wrong_length() {
+    for len in [1usize, 31, 33, 64] {
+        let kem: &'static FakeKem = Box::leak(Box::new(FakeKem {
+            ct_len: 1088,
+            fail_decap: false,
+            dk_ss_len: len,
+        }));
+        let h: &'static X25519MlKem768 = Box::leak(Box::new(X25519MlKem768::new(kem, &X)));
+        let pending = h.start().unwrap();
+        let server = [vec![0x22; 1088], vec![0x55; 32]].concat();
+        let err = pending.finish(&server).unwrap_err();
+        assert!(
+            matches!(err, KxError::Crypto(CryptoError::InvalidLength { len: l, .. }) if l == len),
+            "{len}: {err:?}"
+        );
+        assert_eq!(err.alert(), AlertDescription::INTERNAL_ERROR);
+    }
+}
+
 #[test]
 fn decapsulation_failure_is_internal_error() {
     static H: X25519MlKem768 = X25519MlKem768::new(&KEM_FAILING, &X);
@@ -332,6 +387,7 @@ fn alerts() {
             requested: 2,
         },
         CryptoError::RandomFailed,
+        CryptoError::SequenceReused,
     ] {
         assert_eq!(e.alert(), AlertDescription::INTERNAL_ERROR, "{e}");
         assert!(!e.to_string().is_empty());
@@ -386,7 +442,7 @@ impl AeadAlgorithm for FakeAead {
     fn id(&self) -> AeadId {
         self.0
     }
-    fn new_key(&self, _: &[u8]) -> Result<Box<dyn AeadKey>, CryptoError> {
+    fn new_key(&self, _: &[u8], _: NonceMode) -> Result<Box<dyn AeadKey>, CryptoError> {
         Err(CryptoError::UnsupportedAlgorithm)
     }
 }

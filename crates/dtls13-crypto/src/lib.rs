@@ -12,7 +12,7 @@
 //!
 //! | Need | Trait | Used for |
 //! |---|---|---|
-//! | AEAD | [`AeadAlgorithm`], [`AeadKey`] | Record protection (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305) |
+//! | AEAD | [`AeadAlgorithm`], [`AeadKey`], [`NonceMode`] | Record protection (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305), keyed by sequence number |
 //! | Record number mask | [`SnMaskAlgorithm`], [`SnMaskKey`] | RFC 9147 §4.2.3 (AES-ECB or ChaCha20) |
 //! | Hash | [`Hash`], [`HashContext`] | Transcript hash (SHA-256, SHA-384) |
 //! | HMAC | [`Hmac`], [`HmacKey`] | Finished, cookies, the DTLS 1.2 PRF |
@@ -51,9 +51,11 @@
 //! | HKDF-Expand PRK | at least `HashLen` bytes | RFC 5869 §2.3 |
 //! | HKDF-Expand output | 0 to `255 * HashLen` bytes | RFC 5869 §2.3 |
 //! | AEAD nonce, tag | [`NONCE_LEN`] (12), [`TAG_LEN`] (16) bytes | RFC 5116, RFC 8439 |
+//! | AEAD sealing sequence numbers | strictly increasing per key ([`SealCounter`]) | No nonce reuse (RFC 5116 §3) |
+//! | AEAD IV | 12 bytes ([`NonceMode::xor`]) or a 4-byte salt ([`NonceMode::tls12_gcm`]) | RFC 8446 §5.3, RFC 5288 §3, RFC 7905 §2 |
 //! | AEAD key use | [`AeadLimits`] | RFC 8446 §5.5, RFC 9147 §4.5.3 |
 //! | AEAD plaintext | none here beyond the primitive's own | The record layer enforces the record size (RFC 8446 §5.2) |
-//! | Signatures, public keys | the primitive's own formats; anything else is `BadSignature` | |
+//! | Signature public keys | uncompressed ECDSA points; canonical Ed25519 keys not of small order ([`check_signature_public_key`]) | docs/DESIGN.md §5.6 |
 //! | Key shares | exactly the group's length | RFC 8446 §4.2.8.2, RFC 10024 §4 |
 //!
 //! # Features
@@ -115,8 +117,8 @@ pub mod aws_lc_rs;
 pub mod conformance;
 
 pub use aead::{
-    AeadAlgorithm, AeadId, AeadKey, AeadLimits, NONCE_LEN, SN_MASK_LEN, SN_SAMPLE_LEN,
-    SnMaskAlgorithm, SnMaskId, SnMaskKey, TAG_LEN,
+    AeadAlgorithm, AeadId, AeadKey, AeadLimits, NONCE_LEN, NonceMode, SN_MASK_LEN, SN_SAMPLE_LEN,
+    SealCounter, SnMaskAlgorithm, SnMaskId, SnMaskKey, TAG_LEN,
 };
 pub use error::{CryptoError, KxError};
 pub use hash::{Hash, HashAlgorithm, HashContext, Hkdf, Hmac, HmacKey, check_expand};
@@ -126,7 +128,10 @@ pub use kx::{
 };
 pub use provider::CryptoProvider;
 pub use secret::{HashOutput, MAX_HASH_LEN, MAX_SHARED_SECRET_LEN, Secret, SharedSecret, Tag};
-pub use sign::{PrivateKeyDer, SUPPORTED_SCHEMES, SignatureVerifier, SigningKey};
+pub use sign::{
+    PrivateKeyDer, SUPPORTED_SCHEMES, SignatureVerifier, SigningKey, check_ed25519_public_key,
+    check_signature_public_key,
+};
 pub use suite::{Tls12Suite, Tls13Suite, tls12_suite_params, tls13_suite_params};
 
 /// The zeroize crate, re-exported so that providers wrap secrets the same

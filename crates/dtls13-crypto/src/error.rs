@@ -47,6 +47,9 @@ pub enum CryptoError {
     },
     /// The random number generator failed.
     RandomFailed,
+    /// A record was to be sealed with a sequence number that is not greater
+    /// than one already used with the key, which would reuse a nonce.
+    SequenceReused,
     /// The provider failed for a reason it does not report.
     Unspecified,
 }
@@ -85,6 +88,7 @@ impl fmt::Display for CryptoError {
                 )
             }
             Self::RandomFailed => write!(f, "random number generator failed"),
+            Self::SequenceReused => write!(f, "sequence number already used with this key"),
             Self::Unspecified => write!(f, "crypto provider failure"),
         }
     }

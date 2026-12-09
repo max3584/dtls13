@@ -81,6 +81,7 @@ dependencies = [
 name = "dtls13-fuzz"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "bumpalo",
  "dtls13-codec",
  "dtls13-crypto",

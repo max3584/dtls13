@@ -402,10 +402,11 @@ pub trait Tls13Suite: Send + Sync {
     /// Records that may be protected / may fail authentication per key (§5.4).
     fn limits(&self) -> AeadLimits;
 }
-pub trait AeadAlgorithm: Send + Sync { fn key_len(&self) -> usize; fn new_key(&self, key: &[u8]) -> Result<Box<dyn AeadKey>, CryptoError>; }
+pub trait AeadAlgorithm: Send + Sync { fn id(&self) -> AeadId; fn new_key(&self, key: &[u8], nonce: NonceMode) -> Result<Box<dyn AeadKey>, CryptoError>; }
+/// The key holds its IV and builds each nonce from `seq` (see "As implemented").
 pub trait AeadKey: Send + Sync {
-    fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], plaintext_len: usize) -> Result<usize, CryptoError>;
-    fn open_in_place<'b>(&self, nonce: &[u8; 12], aad: &[u8], buf: &'b mut [u8]) -> Result<&'b mut [u8], CryptoError>;
+    fn seal_in_place(&self, seq: u64, aad: &[u8], buf: &mut [u8], plaintext_len: usize) -> Result<usize, CryptoError>;
+    fn open_in_place<'b>(&self, seq: u64, aad: &[u8], buf: &'b mut [u8]) -> Result<&'b mut [u8], CryptoError>;
     fn tag_len(&self) -> usize;
 }
 pub trait SnMaskAlgorithm: Send + Sync { fn new_key(&self, key: &[u8]) -> Result<Box<dyn SnMaskKey>, CryptoError>; }
@@ -476,10 +477,35 @@ of scope for this project at first, but the traits must not assume aws-lc-rs.
 - `CryptoError` also has `OpenFailed` (every AEAD open failure),
   `BadSignature`, `InvalidLength`, `BufferTooSmall`, `OutputTooLong` and
   `RandomFailed`; `KxError` has `Crypto` for local failures.
-- The record number mask returns the two bytes DTLS uses.
+- The record number mask returns the two bytes DTLS uses. Records with
+  less than 16 bytes of ciphertext are rejected by the record layer before
+  a mask is computed (RFC 9147 §4.2.3).
+- **AEAD keys take sequence numbers, not nonces** (decided before the
+  record crate). A key is created with a `NonceMode` that holds its IV and
+  builds every nonce itself: `NonceMode::xor(iv)` gives `iv XOR (0^32 ||
+  seq)` (RFC 8446 §5.3; DTLS 1.3 passes the 64-bit record sequence number,
+  RFC 9147 §4; DTLS 1.2 ChaCha20-Poly1305 passes `epoch || seq`, RFC 7905
+  §2), and `NonceMode::tls12_gcm(salt)` gives `salt || seq` (RFC 5288 §3;
+  the sender passes `epoch || seq` and writes it as the explicit nonce, the
+  receiver passes the explicit nonce it read). Sealing refuses a sequence
+  number that is not greater than every one sealed before with the key
+  (`SealCounter`, `CryptoError::SequenceReused`), so the API cannot reuse a
+  nonce. There is no raw-nonce API: the known-answer tests reach each
+  published nonce through the sequence-number API (an IV equal to the nonce
+  with seq 0, an IV pre-XORed with a nonzero seq, and the salt form).
+- `CryptoError::SequenceReused` is added for that rule.
+- Signature public keys are checked by this crate before the provider
+  verifies (`check_signature_public_key`): ECDSA keys must be uncompressed
+  points (the same policy as key shares), and Ed25519 keys must be canonical
+  and not of small order (§5.6).
+- The hybrid group itself checks the X25519 part for the all-zero secret on
+  both sides (RFC 10024 §4.3) and requires a 32-byte ML-KEM secret on both
+  sides, whatever its components do.
 - The provider also returns HKDF per hash (`hkdf(alg)`) and the ML-KEM on its
   own (`kem(alg)`, optional).
-- What aws-lc-rs checks: `kem::EncapsulationKey::new` checks only the length;
+- What aws-lc-rs checks: its ECDSA accepts compressed public keys and its
+  Ed25519 accepts small-order public keys (both refused by this crate, see
+  above). `kem::EncapsulationKey::new` checks only the length;
   AWS-LC runs the FIPS 203 §7.2 modulus check inside encapsulation. The
   provider runs `check_encapsulation_key` first anyway. AWS-LC's ECDH
   accepts compressed points, which RFC 8446 §4.2.8.2 forbids, so the
@@ -538,7 +564,7 @@ impl RecordLayer {
     pub fn max_plaintext(&self, mtu: usize) -> usize;
 }
 pub struct Opened { pub content_type: ContentType, pub epoch: u64, pub seq: u64, pub plaintext: core::ops::Range<usize> }
-pub struct EpochKeys { /* Box<dyn AeadKey>, iv, Box<dyn SnMaskKey> (1.3) or salt (1.2 GCM) */ }
+pub struct EpochKeys { /* Box<dyn AeadKey> (holding its IV or salt as a NonceMode), Box<dyn SnMaskKey> (1.3) */ }
 
 /// RFC 4303 §3.4.3 style sliding window, as RFC 9147 §4.5.1 asks.
 pub struct ReplayWindow<const BITS: usize = 128> { /* right edge, bitmap */ }
@@ -548,6 +574,13 @@ impl<const BITS: usize> ReplayWindow<BITS> {
 }
 pub fn reconstruct_seq(next_expected: u64, wire: u16, wire_bits: u8) -> u64; // §4.2.2
 ```
+
+The record layer passes sequence numbers to the AEAD key, never nonces
+(§3.6, "As implemented"): for DTLS 1.3 the 64-bit record sequence number;
+for DTLS 1.2 `epoch || seq` when sealing (written as the AES-GCM explicit
+nonce) and, when opening, the explicit nonce read from the record (AES-GCM)
+or `epoch || seq` (ChaCha20-Poly1305). The key refuses to seal a sequence
+number twice, so a bug in the counters cannot reuse a nonce.
 
 **Error model.** `RecordError`: `Undecryptable` (any failure of deprotection,
 deliberately not detailed), `Replay`, `UnknownEpoch`, `TooShort`,
@@ -1152,6 +1185,28 @@ The protocol code must not branch on secrets:
   output or errors.
 - What is public and may be branched on: lengths, record numbers after
   deprotection, message types, the negotiated parameters.
+- Signature public keys: ECDSA keys must be uncompressed points, and
+  Ed25519 keys must be canonical (y < p) and **not of small order**.
+  Decided by the owner (M3 review): RFC 8032 §5.1.7 verification without
+  the cofactor accepts the signature (R = identity, S = 0) for every message
+  under the identity key, and aws-lc-rs accepts small-order keys. The
+  crate compares the key's y-coordinate with the five y values of the 8
+  small-order points and refuses y >= p (`check_ed25519_public_key`), the
+  "strict" policy of ed25519-dalek's `verify_strict`. Mixed-order keys are
+  left to the provider. Wycheproof's "acceptable" SmallOrderPublicKey cases
+  are must-reject in the conformance suite.
+- Known limits of wiping secrets (Rust and the provider, not fixable with
+  `forbid(unsafe_code)`):
+  - Moving a `Secret`, `Tag` or `SharedSecret` (returning it, putting it in
+    a struct) may leave a copy of its bytes on the stack that is not wiped:
+    only the final location is zeroized on drop. Keep secrets behind a
+    reference or a `Box` where it matters.
+  - aws-lc-rs's `hmac::Tag` is `Copy` and not wiped. The provider avoids it
+    and writes HMAC outputs (HKDF-Extract PRKs, Finished values, DTLS 1.2
+    P_hash blocks) with `hmac::sign_to_buffer` straight into a wiped buffer,
+    then copies them into a `Secret` or `Tag`; multi-part inputs are joined
+    in a wiped buffer first. aws-lc-rs's own internal copies (the PRK copied
+    into `hkdf::Prk` for HKDF-Expand, its EVP contexts) are out of reach.
 
 ### 5.7 Alerts
 

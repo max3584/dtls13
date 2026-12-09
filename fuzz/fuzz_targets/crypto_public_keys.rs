@@ -41,9 +41,15 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     if selector & 8 != 0 {
+        // Our FIPS 203 §7.2 check against AWS-LC's own, called directly (the
+        // provider's encapsulate runs our check first, so it cannot differ).
         let ours = check_encapsulation_key(KemAlgorithm::MlKem768, rest).is_ok();
-        let theirs = PROVIDER.kem(KemAlgorithm::MlKem768).unwrap().encapsulate(rest).is_ok();
+        let theirs = aws_lc_rs::kem::EncapsulationKey::new(&aws_lc_rs::kem::ML_KEM_768, rest)
+            .is_ok_and(|ek| ek.encapsulate().is_ok());
         assert_eq!(ours, theirs);
+        if ours {
+            assert!(PROVIDER.kem(KemAlgorithm::MlKem768).unwrap().encapsulate(rest).is_ok());
+        }
     }
     if selector & 16 != 0 {
         let scheme = SCHEMES[usize::from((selector >> 5) & 3)];

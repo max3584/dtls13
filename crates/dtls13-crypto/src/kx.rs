@@ -125,8 +125,17 @@ pub fn check_ecdhe_share(group: NamedGroup, share: &[u8]) -> Result<(), KxError>
 ///
 /// # Errors
 ///
-/// [`KxError::InvalidPublicKey`] when every byte is zero.
+/// [`KxError::InvalidPublicKey`] when every byte is zero;
+/// [`KxError::Crypto`] with [`CryptoError::InvalidLength`] when the secret
+/// is not 32 bytes (a provider bug, not the peer's fault).
 pub fn check_x25519_shared_secret(shared: &[u8]) -> Result<(), KxError> {
+    if shared.len() != 32 {
+        return Err(CryptoError::InvalidLength {
+            what: "X25519 shared secret",
+            len: shared.len(),
+        }
+        .into());
+    }
     let acc = shared.iter().fold(0u8, |acc, b| acc | b);
     if acc == 0 {
         Err(KxError::InvalidPublicKey)
@@ -360,6 +369,9 @@ impl KxGroup for X25519MlKem768 {
         check_encapsulation_key(Self::KEM, ek)?;
         // Both halves are validated before either secret is used.
         let x = self.x25519.accept(x)?;
+        // RFC 10024 §4.3 requires the all-zero check of the X25519 part; it
+        // is done here whatever the X25519 group does.
+        check_x25519_shared_secret(x.secret().secret_bytes())?;
         let enc = self.mlkem.encapsulate(ek)?;
         if enc.ciphertext().len() != Self::KEM.ciphertext_len()
             || enc.secret().len() != Self::KEM.shared_secret_len()
@@ -430,7 +442,17 @@ impl KxPending for HybridPending {
             .ok_or(KxError::InvalidPublicKey)?;
         let this = *self;
         let x_secret = this.x.finish(x)?;
+        // RFC 10024 §4.3: the all-zero check, whatever the X25519 group does.
+        check_x25519_shared_secret(x_secret.secret_bytes())?;
         let k_secret = this.dk.decapsulate(ct)?;
+        if k_secret.len() != X25519MlKem768::KEM.shared_secret_len() {
+            // The KEM returned a secret of the wrong size: a provider bug.
+            return Err(CryptoError::InvalidLength {
+                what: "ML-KEM shared secret",
+                len: k_secret.len(),
+            }
+            .into());
+        }
         Ok(SharedSecret::concat(
             k_secret.secret_bytes(),
             x_secret.secret_bytes(),
@@ -485,6 +507,12 @@ mod tests {
         let mut one = [0u8; 32];
         one[31] = 0x80;
         assert!(check_x25519_shared_secret(&one).is_ok());
+        for len in [0, 31, 33, 64] {
+            assert!(matches!(
+                check_x25519_shared_secret(&vec![1; len]),
+                Err(KxError::Crypto(CryptoError::InvalidLength { .. }))
+            ));
+        }
     }
 
     fn ek_with(c0: u16, c1: u16, at: usize) -> Vec<u8> {
