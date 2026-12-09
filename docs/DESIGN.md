@@ -198,7 +198,7 @@ dtls13-handshake ─> dtls13-codec, dtls13-crypto, dtls13-record, dtls13-fragmen
 dtls13-record ────> dtls13-codec, dtls13-crypto, dtls13-keys   (M5: see §3.7)
 dtls13-keys ──────> dtls13-codec, dtls13-crypto
 dtls13-cert ──────> dtls13-codec, dtls13-crypto       (+ optional rustls-webpki)
-dtls13-cookie ────> dtls13-crypto
+dtls13-cookie ────> dtls13-codec, dtls13-crypto       (M7: see §3.9)
 dtls13-fragment ──> dtls13-codec
 dtls13-crypto ────> dtls13-codec                      (+ optional aws-lc-rs)
 dtls13-codec ─────> (nothing)
@@ -1113,6 +1113,119 @@ pub struct CookieConfig { pub period: Duration, pub lifetime: Duration, pub max_
 **Error model.** `CookieError`: `Malformed`, `BadTag`, `Expired`, `FromFuture`,
 `UnknownPeriod`, `BufferTooSmall`. Callers must not tell the peer which one
 happened.
+
+**As implemented (M7).** Differences from the sketch above, and why. The
+rules were checked against the RFC texts (RFC 9147 §5, §5.1; RFC 6347
+§4.2.1; RFC 8446 §4.2.2, §4.4.1; RFC 9846 §4.1, §4.3.2; fetched
+2026-12-09).
+
+- **One typed call per version** instead of `mint(payload)` with a
+  `CookieContext { version, peer, bound }`: `mint_dtls13` /
+  `verify_dtls13` take and return an `HrrState` (cipher suite,
+  `selected_group`, `Hash(ClientHello1)`, and up to 64 bytes of `extra`
+  for anything else the server puts in its HelloRetryRequest), and
+  `mint_dtls12` / `verify_dtls12` take the `ClientHelloParams` RFC 6347
+  §4.2.1 lists. So a cookie cannot be made without what "Cookie binding
+  for DTLS 1.3" requires. The two versions differ in the domain label
+  that starts the tag input (`"dtls13 cookie hrr v1"`, `"dtls13 cookie
+  hvr v1"`) and in their layouts, so neither verifies as the other.
+- **No dependency on dtls13-keys** (both are level 2): `HrrState` holds
+  the suite's code point and the hash bytes, which the handshake gets
+  from `ClientHello1Hash::suite` / `as_bytes` and gives back to
+  `ClientHello1Hash::new`. The crate depends on dtls13-codec directly
+  (code points, `Reader` / `Writer`; §3.3 updated). A test-only
+  dev-dependency on dtls13-keys checks, on RFC 8448 §5 and the dimpl
+  DTLS 1.3 capture, that the transcript rebuilt from a cookie equals the
+  stateful one. Minting checks the hash length against the provider's
+  suite.
+- **Layout.** DTLS 1.3: `key_id (1) || issued_at (4) || cipher_suite (2)
+  || flags (1) || [selected_group (2)] || hash_len (1) || hash ||
+  extra_len (1) || extra || tag (16)`, 58 to 140 bytes (with `extra`
+  empty at most 76, "under 100" as planned). DTLS 1.2: `key_id (1) ||
+  issued_at (4) || tag (16)`, 21 bytes as planned, but the ClientHello
+  fields enter the tag directly, each with its length prefix, rather
+  than through a hash first (same binding, no hash context to allocate).
+  The tag is the first 16 bytes of HMAC-SHA256 over `label || client
+  address || everything before the tag` (DTLS 1.2: `label || address ||
+  key_id || issued_at || the fields`). Nothing in a cookie is secret
+  (the client knows ClientHello1), so it is authenticated, not encrypted
+  (RFC 8446 §4.2.2: "protected with some suitable integrity protection
+  algorithm").
+- **Keys and rotation.** A cookie starts with the id of its key (RFC
+  9147 §5.1: "[RFC7296] suggests adding a key identifier to cookies"),
+  so verifying costs one HMAC whatever the number of keys held. Two
+  modes: **by hand** (`with_secret`, `new` with a random secret;
+  `rotate` / `rotate_to` keep the old key as the previous one, a second
+  rotation or `retire_previous` drops it), and **on a schedule** as
+  sketched (`with_schedule`): key `g = unix_seconds / rotation_period`
+  is `HKDF-Expand(HKDF-Extract(seed), "dtls13 cookie" || g (8 bytes),
+  32)`, its id the low byte of `g`. The extract step makes any 32-byte
+  seed a proper PRK (RFC 5869 §2.3). **Acceptance does not depend on a
+  cache** (review of the M7 pull request): a cookie is minted with the
+  key of the generation of `now`, and checked with the key of the
+  generation of its issue time, which its age gives exactly (`issued =
+  now - age`, after the age check); its key id must be that
+  generation's. The set caches `g - 1`, `g` and `g + 1` around the time
+  of its last `refresh(&mut self, now)`; a generation it does not cache
+  is derived for the call (one HKDF-Expand and one HMAC key, a heap
+  allocation). So a minter or verifier that was not refreshed, or whose
+  clock differs from the other's within `max_skew`, still agrees, and
+  `refresh` (cheap within a period) is only an optimisation.
+  `rotation_period` must be at least `lifetime + max_skew` (1 hour by
+  default), so a fresh cookie is within one generation of `now`, which a
+  refreshed set caches. Minting and verifying stay `&self` and lock-free
+  (no interior mutability), so one `Arc<CookieKeys>` serves every
+  receive loop. With timestamps in every
+  cookie, rotation is defence in depth (RFC 9147 §5.1 offers the two as
+  alternatives); it bounds how long one key is in use.
+- **Address binding: IP and port only** (Q10); the "IP only" option of
+  the sketch is not a mode. `ClientAddress` encodes IPv4 + port, IPv6 +
+  port + scope id (the flow label is left out), and an IPv4-mapped IPv6
+  address as its IPv4 address (a dual-stack socket sees the same
+  client). `ClientAddress::opaque` (up to 64 bytes) covers other
+  transports and other choices, such as the IP alone, without a flag
+  that could be set by mistake.
+- **Time.** `UnixTime` (wall-clock seconds, passed in): several
+  instances must agree on a cookie's age, which `Instant` cannot do.
+  `issued_at` is 32 bits and ages are computed modulo 2^32, so the wrap
+  in 2106 does not matter. A cookie is accepted from `issued_at -
+  max_skew` to `issued_at + lifetime` inclusive; `lifetime` 30 s by
+  default (1 s to 1 h), `max_skew` 5 s (up to 60 s). The default
+  lifetime is shorter than the longest retransmission timeout (60 s, RFC
+  9147 §5.8.2): a DTLS 1.3 ClientHello2 retransmitted more than 30 s
+  after its cookie was issued gets illegal_parameter (§5.1, MUST) and the
+  client starts again. `CookieConfig` is `#[non_exhaustive]`: start from
+  `default()` and assign fields.
+- **Order of checks**: length and layout, key id, age (scheduled keys:
+  age, then key id), then the tag with
+  the provider's `ct_eq`. No HMAC is computed for a malformed, unknown-key
+  or stale cookie. None of these is a secret (the client sees the
+  cookie), and the error goes to the caller only.
+- **Errors**: `Malformed`, `UnknownKey` (the sketch's `UnknownPeriod`),
+  `Expired`, `FromFuture`, `BadTag`, all `Disposition::Invalid`, whose
+  `alert()` is illegal_parameter (RFC 9147 §5.1, MUST for DTLS 1.3); a
+  DTLS 1.2 server sends a new HelloVerifyRequest instead (RFC 6347
+  §4.2.1, SHOULD). `BufferTooSmall`, `InvalidInput`, `InvalidConfig`,
+  `Misuse` and `Crypto` are `Disposition::Refused`.
+- **No allocation**: the tag input is joined in a 512-byte stack buffer
+  and passed to the provider as one slice (the aws-lc-rs provider joins
+  multi-part HMAC input in a heap buffer), so minting and verifying
+  allocate nothing on the Rust heap (a test with a counting allocator);
+  only a DTLS 1.2 ClientHello with more than about 190 cipher suites falls
+  back to the multi-part call. Keys are built (and boxed) only at
+  construction and rotation (and, for scheduled keys, for a generation
+  the cache does not hold).
+- **Replay** (documented in the crate): a cookie verifies only from its
+  address and port and within its lifetime, so replaying it gains
+  nothing over asking for a fresh one from that address; the DTLS 1.2
+  cookie is bound to the ClientHello random, the DTLS 1.3 cookie to
+  `Hash(ClientHello1)`. A stateless server cannot see a second use;
+  what a verified cookie allows is the caller's admission policy (§4.1).
+- The fuzz target `cookie_verify` (§9.3) checks both versions: arbitrary
+  bytes never verify, and a genuine cookie with an arbitrary mask, from
+  an arbitrary address, at an arbitrary age, after 0 to 3 rotations,
+  verifies exactly when nothing changed, the address is the same, the
+  age is in range and the key is held.
 
 ### 3.10 `dtls13-keys`
 
@@ -2188,7 +2301,7 @@ captures:
 | `replay_window` | A sequence of u64 operations, checked against the model |
 | `fragment_reassembly` | A sequence of fragments into a `Reassembler` with small limits; checks the memory bound; honest protected fragments (any order, duplicates, overlaps) mixed with forged unprotected ones must give the original messages in order; an unprotected fragment is never fatal (M6) |
 | `fragment_flight` | Pushes, transmissions with chosen record sizes and ACKs of chosen records on a `Flight`, against a model of the acknowledged bytes: nothing acknowledged is sent again, the record cap holds (M6) |
-| `cookie_verify` | Arbitrary cookies and addresses into `verify` (must never accept) |
+| `cookie_verify` | Arbitrary cookies and addresses into `verify` (must never accept); genuine cookies under arbitrary masks, addresses, ages and rotations, accepted exactly when untouched, from their address, fresh and under a held key (M7) |
 | `acceptor` | Datagrams into `Acceptor::accept` (checks no allocation outside the pool, reply size) |
 | `server_handshake` | A structured sequence of datagrams and timer events into a `ServerConnection`, starting from a valid validated ClientHello, with the client side's keys known so the fuzzer can produce encrypted records |
 | `client_handshake` | Same for the client (later) |

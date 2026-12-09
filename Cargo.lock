@@ -95,6 +95,7 @@ name = "dtls13"
 version = "0.0.0"
 dependencies = [
  "dtls13-codec",
+ "dtls13-cookie",
  "dtls13-crypto",
  "dtls13-fragment",
  "dtls13-keys",
@@ -106,6 +107,17 @@ name = "dtls13-codec"
 version = "0.0.0"
 dependencies = [
  "proptest",
+]
+
+[[package]]
+name = "dtls13-cookie"
+version = "0.0.0"
+dependencies = [
+ "dtls13-codec",
+ "dtls13-crypto",
+ "dtls13-keys",
+ "proptest",
+ "zeroize",
 ]
 
 [[package]]

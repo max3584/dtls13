@@ -5,8 +5,9 @@
 //! protocol crates behind cargo features. So far it has the wire codec,
 //! [`codec`], the crypto provider traits, [`crypto`] (with the aws-lc-rs
 //! provider behind the default feature `aws-lc-rs`), key derivation,
-//! [`keys`], the record layer, [`record`], and handshake fragmentation,
-//! flights and retransmission, [`fragment`]; the handshake and the rest
+//! [`keys`], the record layer, [`record`], handshake fragmentation,
+//! flights and retransmission, [`fragment`], and stateless cookies,
+//! [`cookie`]; the handshake and the rest
 //! follow (see
 //! [docs/DESIGN.md](https://github.com/max3584/dtls13/blob/main/docs/DESIGN.md),
 //! "Milestones").
@@ -39,3 +40,8 @@ pub use dtls13_record as record;
 /// timer and ACK bookkeeping (the
 /// [`dtls13-fragment`](https://docs.rs/dtls13-fragment) crate).
 pub use dtls13_fragment as fragment;
+
+/// Stateless cookies for the DTLS 1.3 HelloRetryRequest and the DTLS 1.2
+/// HelloVerifyRequest (the [`dtls13-cookie`](https://docs.rs/dtls13-cookie)
+/// crate).
+pub use dtls13_cookie as cookie;

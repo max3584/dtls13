@@ -69,6 +69,15 @@ name = "dtls13-codec"
 version = "0.0.0"
 
 [[package]]
+name = "dtls13-cookie"
+version = "0.0.0"
+dependencies = [
+ "dtls13-codec",
+ "dtls13-crypto",
+ "zeroize",
+]
+
+[[package]]
 name = "dtls13-crypto"
 version = "0.0.0"
 dependencies = [
@@ -91,6 +100,7 @@ dependencies = [
  "aws-lc-rs",
  "bumpalo",
  "dtls13-codec",
+ "dtls13-cookie",
  "dtls13-crypto",
  "dtls13-fragment",
  "dtls13-keys",

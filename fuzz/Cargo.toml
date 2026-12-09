@@ -21,6 +21,7 @@ dtls13-crypto = { path = "../crates/dtls13-crypto" }
 dtls13-keys = { path = "../crates/dtls13-keys" }
 dtls13-record = { path = "../crates/dtls13-record" }
 dtls13-fragment = { path = "../crates/dtls13-fragment" }
+dtls13-cookie = { path = "../crates/dtls13-cookie" }
 # to compare with AWS-LC's own ML-KEM key check directly
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 
@@ -100,6 +101,13 @@ bench = false
 [[bin]]
 name = "fragment_flight"
 path = "fuzz_targets/fragment_flight.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cookie_verify"
+path = "fuzz_targets/cookie_verify.rs"
 test = false
 doc = false
 bench = false
