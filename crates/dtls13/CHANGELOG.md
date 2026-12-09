@@ -14,3 +14,4 @@ the rules in docs/DESIGN.md ("Library hygiene").
 - `dtls13::keys`, a re-export of `dtls13-keys`.
 - `dtls13::record`, a re-export of `dtls13-record`.
 - `dtls13::fragment`, a re-export of `dtls13-fragment`.
+- `dtls13::cookie`, a re-export of `dtls13-cookie`.

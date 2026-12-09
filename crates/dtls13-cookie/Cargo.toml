@@ -1,0 +1,35 @@
+[package]
+name = "dtls13-cookie"
+description = "Stateless, address-bound cookies for DTLS 1.3 HelloRetryRequest (RFC 9147 §5.1) and DTLS 1.2 HelloVerifyRequest (RFC 6347 §4.2.1), with key rotation, sans-I/O"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["dtls", "tls", "cookie", "dos", "sans-io"]
+categories = ["cryptography", "network-programming"]
+# Nothing is published before the first release (docs/DESIGN.md, "Library hygiene").
+publish = false
+
+[dependencies]
+# Code points (cipher suites, groups, versions, alerts) and the byte reader
+# and writer for the cookie layout.
+dtls13-codec = { version = "0.0.0", path = "../dtls13-codec" }
+# Only the traits (HMAC, HKDF, random, constant-time comparison): the crate
+# works with any provider, so it does not turn on the aws-lc-rs provider.
+dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", default-features = false }
+# Apache-2.0 OR MIT. Secrets are wiped when they are dropped.
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+# The tests run against the aws-lc-rs provider.
+dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", features = ["aws-lc-rs"] }
+# To check that a cookie carries what the stateless transcript needs
+# (`ClientHello1Hash`, `Transcript::after_hello_retry`). A test-only edge:
+# the library does not depend on dtls13-keys (docs/DESIGN.md §3.3, §3.9).
+dtls13-keys = { version = "0.0.0", path = "../dtls13-keys" }
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

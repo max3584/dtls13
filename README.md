@@ -7,8 +7,9 @@ draft-ietf-tls-ecdhe-mlkem) on top of DTLS 1.3.
 
 **Status: in development. The wire codec (`dtls13-codec`), the crypto
 provider traits with the aws-lc-rs provider (`dtls13-crypto`), key
-derivation (`dtls13-keys`), the record layer (`dtls13-record`) and handshake
-fragmentation, flights and retransmission (`dtls13-fragment`) exist so far;
+derivation (`dtls13-keys`), the record layer (`dtls13-record`), handshake
+fragmentation, flights and retransmission (`dtls13-fragment`) and stateless
+cookies (`dtls13-cookie`) exist so far;
 nothing here can run a handshake yet.**
 
 ## Why
