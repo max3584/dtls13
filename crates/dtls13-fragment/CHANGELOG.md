@@ -8,6 +8,9 @@ the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Added
 
+- `Reassembler::received_bytes`: the bytes received so far of the
+  messages held (the pending ClientHello pool of dtls13-handshake ranks
+  its hellos by it).
 - `Reassembler` (RFC 9147 §5.2, §5.5; RFC 6347 §4.2.3): handshake fragments
   in any order, duplicated or overlapping, become complete messages in
   `message_seq` order (`Message`, with the header bytes the DTLS 1.3 and

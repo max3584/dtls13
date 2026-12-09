@@ -102,6 +102,7 @@ pub use error::{Disposition, Error};
 pub use pool::{
     DEFAULT_POOL_BYTES, DEFAULT_POOL_BYTES_PER_ADDRESS, DEFAULT_POOL_HELLO_LEN,
     DEFAULT_POOL_HELLOS_PER_ADDRESS, DEFAULT_POOL_LIFETIME, ENTRY_OVERHEAD, PoolConfig,
+    STALE_AFTER,
 };
 pub use server::{
     Event, Incoming, KEY_UPDATE_RESERVE, KeyUpdateDirection, MAX_INCOMING_RECORDS, Negotiated,

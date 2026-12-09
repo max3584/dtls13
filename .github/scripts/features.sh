@@ -25,6 +25,12 @@ for entry in "${crates[@]}"; do
   echo "::endgroup::"
 done
 
+# the handshake's tests without `mlkem` (the hybrid group is then not a
+# default; the tests set the groups they need)
+echo "::group::dtls13-handshake tests without mlkem"
+"$cargo" test --locked -p dtls13-handshake --no-default-features --features aws-lc-rs
+echo "::endgroup::"
+
 # the facade: all sixteen combinations
 for server in "" server; do
   for aws in "" aws-lc-rs; do

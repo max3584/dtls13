@@ -921,9 +921,14 @@ impl ServerSide {
         let mut b = ServerConfig::builder_with_provider(det.clone())
             .with_single_cert(key)
             .with_time_provider(Arc::new(FixedTime(NOW_UNIX)));
-        if let Some(g) = case.groups {
-            b = b.with_groups(g);
-        }
+        // the groups of the `mlkem` feature's DEFAULT_GROUPS unless the case
+        // sets its own, so that the recordings replay without the feature
+        b = b.with_groups(case.groups.unwrap_or(&[
+            NamedGroup::X25519_MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::SECP256R1,
+            NamedGroup::SECP384R1,
+        ]));
         match case.client_auth {
             ClientAuth::None => {}
             ClientAuth::Optional => b = b.with_client_cert_verifier(verifier(false)),

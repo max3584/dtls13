@@ -64,6 +64,13 @@ fn server_with_key(sim: &Sim, mtu: usize, key: &str) -> ServerEndpoint {
     let config = Arc::new(
         ServerConfig::builder()
             .with_single_cert(server_key(key))
+            // DEFAULT_GROUPS with the `mlkem` feature, whatever the features
+            .with_groups(&[
+                dtls13_codec::NamedGroup::X25519_MLKEM768,
+                dtls13_codec::NamedGroup::X25519,
+                dtls13_codec::NamedGroup::SECP256R1,
+                dtls13_codec::NamedGroup::SECP384R1,
+            ])
             .with_time_provider(Arc::new(SimTime(sim.clock())))
             .with_mtu(mtu)
             .with_timer(patient_timer())

@@ -291,6 +291,13 @@ pub struct ServerConnection {
     /// body), kept during the handshake to recognise a retransmission of
     /// one of its later fragments (they do not carry the random).
     own_client_hello: Option<(u16, Box<[u8]>)>,
+    /// A fragment of that `message_seq` came with other bytes: the hello
+    /// may have been joined wrongly in the pool, so its fragments now go
+    /// to the acceptor ([`Acceptor::route`](crate::Acceptor::route)).
+    own_client_hello_disowned: bool,
+    /// A record of the client deprotected: the client derived our keys,
+    /// so the ClientHello is confirmed and is never disowned.
+    client_has_keys: bool,
     events: VecDeque<Event>,
     alert: Option<PendingAlert>,
     deadline: Option<Instant>,
@@ -700,6 +707,8 @@ impl ServerConnection {
             alpn: neg.alpn,
             client_random: hello.ch.random,
             own_client_hello: Some((message_seq, client_hello.into())),
+            own_client_hello_disowned: false,
+            client_has_keys: false,
             events: VecDeque::new(),
             alert: None,
             deadline: now.checked_add(config.handshake_timeout),
@@ -901,6 +910,10 @@ impl ServerConnection {
             self.stats.records_received += 1;
             if opened.is_protected() {
                 self.last_activity = now;
+                // the client has our keys, so it took our ServerHello: the
+                // ClientHello we were made from is its own
+                self.own_client_hello_disowned = false;
+                self.client_has_keys = true;
             }
             let rn = RecordNumber {
                 epoch: opened.epoch,
@@ -984,13 +997,9 @@ impl ServerConnection {
     }
 
     /// Whether `frag` is a fragment of the ClientHello this connection was
-    /// made from. During the handshake, a fragment of the same
-    /// `message_seq` must have the same length and the same bytes, wherever
-    /// it starts: a ClientHello reassembled from the pool may have taken
-    /// bytes of another hello of the same length (unprotected fragments,
-    /// docs/DESIGN.md §7.2), and then the client's retransmission differs
-    /// and goes to the acceptor, whose validated connection replaces this
-    /// one. Otherwise (an earlier ClientHello, or after the handshake) a
+    /// made from: during the handshake, a fragment of the same
+    /// `message_seq`, the same length and the same bytes, wherever it
+    /// starts; otherwise (an earlier ClientHello, or after the handshake) a
     /// first fragment with the connection's random.
     pub(crate) fn owns_client_hello(&self, frag: &HandshakeFragment<'_>) -> bool {
         if let Some((seq, body)) = &self.own_client_hello
@@ -1006,8 +1015,55 @@ impl ServerConnection {
         frag.fragment_offset == 0 && wire::client_hello_random(frag) == Some(self.client_random)
     }
 
+    /// Whether [`Acceptor::route`](crate::Acceptor::route) sends `frag`
+    /// to this connection. During the handshake, every fragment of the
+    /// connection's ClientHello `message_seq` comes here, so that the
+    /// connection can compare its bytes (a fragment of another length is
+    /// another hello, for the acceptor); once one of the same length
+    /// differs (the hello was joined wrongly in the pool, docs/DESIGN.md
+    /// §7.2, or forged), none does any more: all the fragments of the
+    /// client's next retransmission go to the acceptor, whose validated
+    /// connection replaces this one (RFC 9147 §5.11). Once a record of the
+    /// client deprotected, the client has the keys of this connection's
+    /// ServerHello, so its hello is confirmed: then only fragments with its
+    /// bytes come here. Otherwise a first fragment with
+    /// the connection's random (a retransmitted earlier ClientHello, or
+    /// one after the handshake).
+    pub(crate) fn claims_client_hello(&self, frag: &HandshakeFragment<'_>) -> bool {
+        if let Some((seq, body)) = &self.own_client_hello
+            && *seq == frag.message_seq
+        {
+            if frag.length as usize != body.len() {
+                return false;
+            }
+            // once the client has our keys the hello is confirmed: only
+            // its own bytes come here, another hello of the same length
+            // (a new association) goes to the acceptor
+            if self.client_has_keys {
+                return self.owns_client_hello(frag);
+            }
+            return !self.own_client_hello_disowned;
+        }
+        frag.fragment_offset == 0 && wire::client_hello_random(frag) == Some(self.client_random)
+    }
+
     /// A ClientHello reached this connection.
     fn on_client_hello(&mut self, now: Instant, frag: &HandshakeFragment<'_>) {
+        if let Some((seq, body)) = &self.own_client_hello
+            && *seq == frag.message_seq
+            && !self.owns_client_hello(frag)
+        {
+            // Another hello with our message_seq. Of the same length and
+            // before the client showed it has our keys, the hello we were
+            // made from may have been joined wrongly in the pool: from now
+            // on its fragments go to the acceptor (claims_client_hello).
+            // Of another length it is another hello (or a forgery): it
+            // changes nothing.
+            if frag.length as usize == body.len() && !self.client_has_keys {
+                self.own_client_hello_disowned = true;
+            }
+            return;
+        }
         if self.owns_client_hello(frag) {
             // The client retransmitted its ClientHello: our flight may be
             // lost (RFC 9147 §5.8.1, case 3). Anyone can replay it, so the

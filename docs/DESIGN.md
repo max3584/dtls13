@@ -2350,7 +2350,7 @@ and `memory_usage()` reports the sum. Defaults (to tune with measurements):
 | ClientHello size | 8 KiB | A hybrid ClientHello is around 1.4 KB; two hybrid shares about 2.7 KB |
 | Other handshake messages from the client | 16 KiB (Certificate), 1 KiB (others) | Client certificate chains are the only large message |
 | Reassembly buffer per connection | 24 KiB, of which 8 KiB for messages past the next one | One flight; messages more than 8 ahead of `next_seq` are dropped (M6: 8, not 4, see §3.8 "As implemented") |
-| Pending ClientHello pool (acceptor, before validation) | 2 fragments and 8 KiB per address, 1 MiB in total, 2 s lifetime, oldest evicted first. As implemented (M10, §7, "As implemented"): 4 hellos and 16 KiB per address (the fewest bytes received evicted first), hellos up to 8 KiB, 1 MiB in total with 1 KiB charged per hello on top of its length (the oldest evicted first), 10 s from the first fragment | Fragmented hybrid ClientHellos (§7) must be reassembled before the cookie can be computed or checked |
+| Pending ClientHello pool (acceptor, before validation) | 2 fragments and 8 KiB per address, 1 MiB in total, 2 s lifetime, oldest evicted first. As implemented (M10, §7, "As implemented"): 4 hellos and 16 KiB per address, hellos up to 8 KiB, 1 MiB in total with 2 KiB charged per hello on top of its length (the measured heap stays within the charge), 10 s from the first fragment; a new hello takes room only from one with a smaller share of its claim received, or from one older than 2 s | Fragmented hybrid ClientHellos (§7) must be reassembled before the cookie can be computed or checked |
 | Outgoing flight | Shared `Arc` for the Certificate message; per-connection bytes only for ServerHello, EncryptedExtensions, CertificateVerify, Finished (about 1.5 KB with a hybrid share) | |
 | ACK tracker | 64 record numbers | ACKs are best effort (RFC 9147 §7) |
 | Epochs kept for reading | 3 (previous, in use, next; M5, §3.7) | RFC 9147 §8 requires keeping pre-update keys until the new ones are used; the next epoch's keys are installed when the peer's KeyUpdate arrives |
@@ -2663,13 +2663,43 @@ checked against the RFC texts (RFC 10024 §4, §7; RFC 9147 §5.1, §5.5,
   counts for one hello at most, so all replies to an address stay within
   three times all it sent). Nothing is sent for a fragment.
   - **Bounds.** Each pending hello is charged its claimed length plus
-    `ENTRY_OVERHEAD` (1 KiB: the map entry, the reassembler and its 32
-    ranges at most) before its buffer is allocated. Defaults: hellos up
-    to 8 KiB (`DEFAULT_MAX_CLIENT_HELLO_LEN`, Q2), 4 hellos and 16 KiB of
-    claimed length per address, 1 MiB in all (at most 1024 hellos), 10 s
-    from the first fragment, however many follow. To make room, a new
-    hello evicts within its address the hello with the fewest bytes
-    received (the oldest of those), then the oldest of any address.
+    `ENTRY_OVERHEAD` before its buffer is allocated (whole and zeroed,
+    the claimed length). `ENTRY_OVERHEAD` is 2 KiB: everything but the
+    body (the reassembler with its limits, message slot and up to 32
+    ranges; the entries in the pool's maps and their spare capacity),
+    measured with a counting allocator at about 1.8 KB for the costliest
+    hello (`tests/pool_memory.rs`: with the pool full of the costliest
+    hellos, the live heap stays within the bytes charged, and once they
+    expire the maps give their memory back). It was 1 KiB at first; the
+    review of the M10 pull request measured about twice the charge.
+    Defaults: hellos up to 8 KiB (`DEFAULT_MAX_CLIENT_HELLO_LEN`, Q2), 4
+    hellos and 16 KiB of claimed length per address, 1 MiB in all (at
+    most 512 hellos; about 290 of OpenSSL's 1.5 KB hellos), 10 s from the
+    first fragment, however many follow.
+  - **Eviction: by share received, not by age** (review of the M10 pull
+    request). A hello's *score* is the share of its claimed length
+    received so far (the bytes the reassembler holds). A new hello, scored
+    by its first fragment, may evict, first within its address and then
+    in the whole pool: any hello older than `STALE_AFTER` (2 s; a genuine
+    hello is usually whole within a round trip, or waits for a
+    retransmission), the oldest first; otherwise the hello with the
+    lowest score, the newest among equal scores, and only if it scores
+    below the new one. A tie keeps the hello already there, and a new
+    hello that deserves no room is refused and evicts nothing. The first
+    version evicted the oldest hello of the pool: a 26-byte datagram
+    with a one-byte fragment claiming 8 KiB was charged 9 KiB (about
+    350 times what it cost to send), and 114 of them between the two
+    fragments of a genuine hello pushed it out (on the wire about 3 KB;
+    a 100 Mbit/s flood emptied the pool every 0.6 ms). Now such claims
+    score near zero and a genuine fragment of a path's MTU (a large
+    share of its hello) outranks any number of them (the test
+    `a_flood_between_the_fragments_of_a_hello`, up to 20,000 claims).
+    To keep a genuine hello out, a flood must send hellos that score
+    higher, that is most of what they claim, which costs about what is
+    charged, and must renew them every 2 s (`STALE_AFTER`): about 0.5
+    MB/s to hold the whole pool. Within an address the first version
+    also evicted the older of two equal hellos, usually the genuine one,
+    and never the new one.
   - **Why 10 s, not 2 s** (§5.4 said 2 s). A client resends its
     ClientHello after 1, 3 and 7 s (RFC 9147 §5.8.2), and the fragments of
     every resend join the pending hello; with 2 s, a hello whose fragments
@@ -2678,19 +2708,17 @@ checked against the RFC texts (RFC 10024 §4, §7; RFC 9147 §5.1, §5.5,
     complete with 10 s. The lifetime does not raise the memory bound
     (the byte limits do); it only says how long a hello waits when
     nothing presses on the pool.
-  - **Why the length is part of the key and the fewest bytes go first**
-    (an earlier version replaced a pending hello by any fragment that
-    claimed another length, the reassembler's "last writer wins"). Found
-    in the simulator: forged ClientHello fragments of other lengths reset
-    the genuine hello again and again, and at a 300-byte MTU it never
-    completed. Now a forgery of another length is another pending hello;
-    to push the genuine one out of its address's four slots, a forger
-    must send more bytes for each of its hellos than the client sent for
-    its own.
+  - **Why the length is part of the key** (an earlier version replaced
+    a pending hello by any fragment that claimed another length, the
+    reassembler's "last writer wins"). Found in the simulator: forged
+    ClientHello fragments of other lengths reset the genuine hello again
+    and again, and at a 300-byte MTU it never completed. Now a forgery of
+    another length is another pending hello, ranked as above.
   - **Security analysis.** The pool is the only state the acceptor keeps
     before an address is validated, and it is unauthenticated.
     *Memory*: bounded as above, whatever arrives (proptests and the fuzz
-    target `acceptor_pool` check the bounds after every step).
+    target `acceptor_pool` check the bounds after every step;
+    `tests/pool_memory.rs` the real heap).
     *Amplification*: no reply before a hello is whole; the reply is the
     one the whole hello gets (a proptest: any fragmentation, order and
     duplicates of a genuine hello give the HelloRetryRequest the whole
@@ -2698,11 +2726,7 @@ checked against the RFC texts (RFC 10024 §4, §7; RFC 9147 §5.1, §5.5,
     *State*: a pending hello never answers anything by itself and is
     never trusted: a whole hello goes through the cookie check like any
     other, so the pool cannot make a connection without a cookie bound to
-    the address. *Floods*: fragments from many (spoofed) addresses evict
-    the oldest pending hellos; a genuine fragmented hello then completes
-    only if its fragments arrive before 1 MiB of other claims (the test
-    `a_flood_of_fragments_stays_within_the_pool`: 3000 addresses claiming
-    8 KiB each, then a genuine hello completes). Unfragmented hellos are
+    the address. *Floods*: see "Eviction" above. Unfragmented hellos are
     never affected. An operator under such a flood can shrink the
     lifetime or the per-hello limit, or turn the pool off (`max_bytes`
     0). *Residual risk*, as for every unprotected flight (§3.8, "As
@@ -2711,26 +2735,42 @@ checked against the RFC texts (RFC 10024 §4, §7; RFC 9147 §5.1, §5.5,
     missing range with garbage; the hello is then garbage (dropped as
     malformed, or answered with a HelloRetryRequest whose cookie binds
     the garbage, so ClientHello2 gets illegal_parameter, or a connection
-    whose keys the client does not share, so the client's handshake
-    times out). Such an attacker can also forge the server's
-    unprotected ServerHello or alerts towards the client, so the pool
-    adds no new capability. The same mixing can join fragments of two
-    genuine hellos of the same address, `message_seq` and length, for
-    example a client that restarts from the same port within 10 s of an
-    earlier attempt (seen in the simulator; the restarted client's
-    handshake fails once).
-  - **Routing** (`Acceptor::route`, review of the plan). A
-    retransmitted ClientHello fragment other than the first carries no
-    random, so M9's rule (same random, to the connection) sent it to the
-    acceptor. A connection now keeps its ClientHello during the
-    handshake (at most one hello, freed when the handshake completes),
-    and `route` sends a fragment of the same `message_seq` to the
-    connection only if its bytes are the hello's; any other ClientHello
-    fragment goes to `accept_requiring_cookie`. So a connection made
-    from a hello that the pool joined wrongly (above) is replaced as soon
-    as the client's retransmission, which then differs, comes back
-    validated (RFC 9147 §5.11). After the handshake a first fragment is
-    recognised by its random, as before.
+    made from a hello the client never sent, which the routing below
+    replaces once the client retransmits). Such an attacker can also
+    forge the server's unprotected ServerHello or alerts towards the
+    client, so the pool adds no new capability. The same mixing can join
+    fragments of two genuine hellos of the same address, `message_seq`
+    and length, for example a client that restarts from the same port
+    within 10 s of an earlier attempt (seen in the simulator).
+  - **Routing** (`Acceptor::route`). A retransmitted ClientHello
+    fragment other than the first carries no random, so M9's rule (same
+    random, to the connection) sent it to the acceptor. A connection now
+    keeps its ClientHello during the handshake (at most one hello, freed
+    when the handshake completes). Until a record of the client
+    deprotects, `route` sends every fragment of that `message_seq` and
+    length to the connection, which compares its bytes: a match is a
+    retransmission (the flight is resent, rate-limited); the first
+    mismatch makes the connection *disown* its hello, and from then on
+    all of that hello's fragments go to `accept_requiring_cookie`. So a
+    connection made from a hello that the pool joined wrongly is
+    replaced by the validated connection of the client's next whole
+    retransmission (RFC 9147 §5.11; the test
+    `a_wrongly_joined_hello_is_replaced`, the review's probe). The first
+    plan (route by bytes alone) did not recover: the fragments that
+    matched went to the bad connection and only the one that differed
+    to the pool, which never completed it (review of the M10 pull
+    request). A restarted client of the same port and hello length is
+    handled the same way (`a_restart_during_the_handshake_replaces_the_connection`,
+    one retransmission later). Once a record of the client deprotects,
+    the client has the keys of this connection's ServerHello, so its
+    hello is confirmed: only fragments with its bytes go to the
+    connection, and nothing disowns it (a forged fragment, then a
+    replayed ClientHello2, cannot reset a handshake the client is
+    completing). Fragments of another length go to the acceptor. Cost:
+    one forged fragment of the exact length before the client has the
+    keys makes the next retransmission build a new connection. After
+    the handshake a first fragment is recognised by its random, as
+    before.
   - **SO_REUSEPORT.** The pool is per acceptor, and an acceptor per
     receive loop: the kernel hashes a client's 4-tuple to one socket, so
     all of a hello's fragments reach the same pool.

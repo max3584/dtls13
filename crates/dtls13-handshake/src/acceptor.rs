@@ -174,7 +174,8 @@ pub enum Accept {
 ///
 /// The pool is the only thing it keeps per client: fragments of a
 /// ClientHello that came in several records, until the hello is whole
-/// (bounded per address and in all, oldest first out, 10 s at most; see
+/// (bounded per address and in all, the smallest share received or the
+/// stale out first, 10 s at most; see
 /// [`PoolConfig`] and docs/DESIGN.md §7.2). A ClientHello in one record
 /// never touches it. With several receive loops (SO_REUSEPORT), the
 /// kernel sends one client's datagrams to one socket, so each loop's
@@ -296,9 +297,16 @@ impl Acceptor {
     /// - no connection: [`Route::Accept`], for [`accept`](Self::accept);
     /// - a connection, and the datagram is not a ClientHello, or is (a
     ///   fragment of) the connection's own ClientHello (a retransmission,
-    ///   which the connection answers by resending its flight: a first
-    ///   fragment with its [`client_random`](ServerConnection::client_random),
-    ///   or, during the handshake, a later fragment with the same bytes):
+    ///   which the connection answers by resending its flight): during the
+    ///   handshake a fragment of the connection's ClientHello
+    ///   `message_seq` and length, which the connection compares byte for
+    ///   byte (once one differs, before the client showed it has the
+    ///   connection's keys, the next ones take the last path: the hello
+    ///   may have been joined wrongly from unprotected fragments, and the
+    ///   client's retransmission then makes a validated connection that
+    ///   replaces this one; once it has them, only the hello's own bytes);
+    ///   otherwise a first fragment with the connection's
+    ///   [`client_random`](ServerConnection::client_random):
     ///   [`Route::Connection`], for [`ServerConnection::handle_datagram`];
     /// - a connection, and a ClientHello with another random (a new
     ///   association, RFC 9147 §5.11): [`Route::AcceptRequiringCookie`],
@@ -315,7 +323,7 @@ impl Acceptor {
         match wire::first_client_hello(datagram) {
             None => Route::Connection,
             Some((_, frag)) => {
-                if conn.owns_client_hello(&frag) {
+                if conn.claims_client_hello(&frag) {
                     Route::Connection
                 } else {
                     Route::AcceptRequiringCookie

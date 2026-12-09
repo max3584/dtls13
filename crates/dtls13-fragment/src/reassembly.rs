@@ -366,6 +366,24 @@ impl Reassembler {
             .sum()
     }
 
+    /// The bytes received so far of the messages held (the sum of their
+    /// received ranges; at most [`buffered_bytes`](Self::buffered_bytes)).
+    pub fn received_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .map(|s| {
+                if s.complete {
+                    s.body.len()
+                } else {
+                    s.ranges
+                        .iter()
+                        .map(|&(a, b)| b.saturating_sub(a))
+                        .sum::<usize>()
+                }
+            })
+            .sum()
+    }
+
     /// True if nothing is buffered.
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()

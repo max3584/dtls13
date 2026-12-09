@@ -8,14 +8,17 @@
 //! (M10)"):
 //!
 //! - **Bounded memory.** Each pending hello is charged its claimed length
-//!   plus [`ENTRY_OVERHEAD`] bytes before anything is allocated. A
-//!   fragment whose hello would not fit evicts pending hellos: first of
-//!   its own address (at most [`PoolConfig::max_hellos_per_address`]
-//!   hellos and [`PoolConfig::max_bytes_per_address`] claimed bytes per
-//!   address), the one that received the fewest bytes first, so a forger
-//!   who knows the address must send more than the genuine client did to
-//!   push its hello out; then the oldest of any address
-//!   ([`PoolConfig::max_bytes`] in all).
+//!   plus [`ENTRY_OVERHEAD`] bytes (everything but its body, measured)
+//!   before anything is allocated, within [`PoolConfig::max_bytes`] in
+//!   all and [`PoolConfig::max_hellos_per_address`] hellos and
+//!   [`PoolConfig::max_bytes_per_address`] claimed bytes per address.
+//!   To find room, a new hello may evict, first within its address, then
+//!   in the whole pool, any hello older than [`STALE_AFTER`] (the oldest
+//!   first), else the hello with the smallest share of its claim
+//!   received, and only if that share is smaller than the new hello's
+//!   first fragment's: a flood of tiny fragments claiming long hellos
+//!   cannot push out a genuine hello, whose fragments are a large share
+//!   of it. A tie keeps the hello already there.
 //!   A hello lives [`PoolConfig::lifetime`] (10 s) from its first fragment,
 //!   however many fragments follow, so a trickle cannot keep it alive.
 //! - **No reply.** Nothing is sent for a fragment; a whole hello is then
@@ -30,7 +33,8 @@
 //!   `message_seq` belong to another pending hello, so a forgery of
 //!   another length cannot disturb the genuine hello.
 
-use std::collections::{HashMap, VecDeque};
+use core::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use dtls13_codec::{HandshakeFragment, HandshakeType};
@@ -40,9 +44,13 @@ use dtls13_fragment::{Message, Protection, Push, Reassembler, ReassemblyLimits};
 use crate::error::Error;
 
 /// The bytes each pending hello is charged besides its claimed length:
-/// the map entry, the reassembler and its bookkeeping (at most 32 byte
-/// ranges), rounded up.
-pub const ENTRY_OVERHEAD: usize = 1024;
+/// everything but its body, measured with a counting allocator
+/// (`tests/pool_memory.rs`) for the costliest hello (32 received ranges,
+/// the most a message may have): the reassembler (its limits, its
+/// message slot and ranges), the entries in the pool's maps and their
+/// spare capacity, about 1.8 KB, rounded up. The body itself is the
+/// claimed length, allocated (and zeroed) whole with the first fragment.
+pub const ENTRY_OVERHEAD: usize = 2048;
 
 /// Default [`PoolConfig::max_bytes`]: 1 MiB.
 pub const DEFAULT_POOL_BYTES: usize = 1024 * 1024;
@@ -65,6 +73,13 @@ pub const DEFAULT_POOL_LIFETIME: Duration = Duration::from_secs(10);
 
 /// The longest lifetime accepted.
 const MAX_LIFETIME: Duration = Duration::from_secs(60);
+
+/// How long a pending hello is protected by its score: a hello still
+/// pending after 2 s (a genuine one is usually whole within a round trip,
+/// or waits for a retransmission) may be evicted for any new one, the
+/// oldest first, so hellos that score high but never complete cannot hold
+/// the pool for the whole lifetime.
+pub const STALE_AFTER: Duration = Duration::from_secs(2);
 
 /// The most ClientHello fragments taken from one datagram (honest clients
 /// send one).
@@ -145,33 +160,50 @@ struct Key {
 
 #[derive(Debug)]
 struct Entry {
-    id: u64,
+    key: Key,
     created: Instant,
-    /// The claimed length of the hello.
-    length: usize,
     reassembler: Reassembler,
     /// Bytes of the datagrams that added to the hello: the anti-
     /// amplification budget of the reply (RFC 9147 §5.1).
     received: usize,
     /// The highest record sequence number that added to the hello.
     record_seq: u64,
-    /// Fragment bytes that added to the hello (the eviction order within
-    /// an address).
-    progress: usize,
+    /// The score under which the hello is in `Pool::rank`.
+    ranked: u32,
 }
 
 impl Entry {
-    fn cost(&self) -> usize {
-        self.length.saturating_add(ENTRY_OVERHEAD)
+    fn length(&self) -> usize {
+        self.key.length as usize
     }
+
+    fn cost(&self) -> usize {
+        self.length().saturating_add(ENTRY_OVERHEAD)
+    }
+
+    /// The share of the hello received (the bytes held now: a
+    /// conflicting fragment that replaced the message counts only for
+    /// what it brought).
+    fn score(&self) -> u32 {
+        score(self.reassembler.received_bytes(), self.length())
+    }
+}
+
+/// How much of a hello of `length` claimed bytes `progress` bytes are, in
+/// units of 2^-20: the eviction order. A fragment that claims a long
+/// hello for a few bytes scores low, a genuine fragment of a path's MTU
+/// scores high.
+fn score(progress: usize, length: usize) -> u32 {
+    let p = progress.min(length) as u64;
+    u32::try_from((p << 20) / (length.max(1) as u64)).unwrap_or(u32::MAX)
 }
 
 #[derive(Debug, Default)]
 struct AddressUse {
     /// Claimed bytes.
     bytes: usize,
-    /// The address's hellos, oldest first.
-    hellos: Vec<(u64, Key)>,
+    /// The ids of the address's hellos.
+    hellos: Vec<u64>,
 }
 
 /// A whole ClientHello out of the pool.
@@ -200,10 +232,14 @@ pub(crate) enum Pooled {
 pub(crate) struct Pool {
     config: PoolConfig,
     limits: ReassemblyLimits,
-    entries: HashMap<Key, Entry>,
-    /// Every entry's (id, key), in creation (and so expiry) order; ids of
-    /// entries already gone are skipped.
-    order: VecDeque<(u64, Key)>,
+    /// The hellos by id (ids grow, so a smaller id is an older hello).
+    entries: HashMap<u64, Entry>,
+    index: HashMap<Key, u64>,
+    /// Ids in creation (and so expiry) order; ids already gone are
+    /// skipped.
+    order: VecDeque<u64>,
+    /// (score, newest first): the global eviction order.
+    rank: BTreeSet<(u32, Reverse<u64>)>,
     addresses: HashMap<ClientAddress, AddressUse>,
     next_id: u64,
     bytes: usize,
@@ -216,7 +252,9 @@ impl Pool {
             config,
             limits,
             entries: HashMap::new(),
+            index: HashMap::new(),
             order: VecDeque::new(),
+            rank: BTreeSet::new(),
             addresses: HashMap::new(),
             next_id: 0,
             bytes: 0,
@@ -237,20 +275,28 @@ impl Pool {
         self.entries.len()
     }
 
-    /// Drops the hellos older than the lifetime.
+    /// Drops the hellos older than the lifetime, and gives back the
+    /// memory of the maps once they are mostly empty (after a flood).
     pub(crate) fn expire(&mut self, now: Instant) {
-        while let Some(&(id, key)) = self.order.front() {
-            match self.entries.get(&key) {
-                Some(e) if e.id == id => {
-                    if now.saturating_duration_since(e.created) < self.config.lifetime {
-                        break;
-                    }
-                    self.remove(key);
+        while let Some(&id) = self.order.front() {
+            if let Some(e) = self.entries.get(&id) {
+                if now.saturating_duration_since(e.created) < self.config.lifetime {
+                    break;
                 }
-                _ => {}
+                self.remove(id);
             }
             self.order.pop_front();
         }
+        self.shrink();
+    }
+
+    /// Whether hello `id` is past the time a hello normally needs, so that
+    /// it may be evicted whatever its score.
+    fn is_stale(&self, id: u64, now: Instant) -> bool {
+        let protect = STALE_AFTER.min(self.config.lifetime);
+        self.entries
+            .get(&id)
+            .is_some_and(|e| now.saturating_duration_since(e.created) >= protect)
     }
 
     /// Takes one ClientHello fragment that is not a whole hello from
@@ -280,60 +326,72 @@ impl Pool {
             message_seq: frag.message_seq,
             length: frag.length,
         };
-        let created = if self.entries.contains_key(&key) {
-            false
-        } else {
-            if !self.make_room(key) {
-                return Pooled::Refused;
+        let (id, created) = match self.index.get(&key) {
+            Some(&id) => (id, false),
+            None => {
+                if !self.make_room(key, score(frag.fragment.len(), length), now) {
+                    return Pooled::Refused;
+                }
+                let Ok(reassembler) =
+                    Reassembler::starting_at(self.limits.clone(), frag.message_seq)
+                else {
+                    return Pooled::Refused;
+                };
+                let id = self.next_id;
+                self.next_id = self.next_id.wrapping_add(1);
+                let entry = Entry {
+                    key,
+                    created: now,
+                    reassembler,
+                    received: 0,
+                    record_seq,
+                    ranked: 0,
+                };
+                self.bytes = self.bytes.saturating_add(entry.cost());
+                let usage = self.addresses.entry(*peer).or_default();
+                usage.bytes = usage.bytes.saturating_add(length);
+                usage.hellos.push(id);
+                self.rank.insert((entry.ranked, Reverse(id)));
+                self.entries.insert(id, entry);
+                self.index.insert(key, id);
+                self.order.push_back(id);
+                self.compact();
+                (id, true)
             }
-            let Ok(reassembler) = Reassembler::starting_at(self.limits.clone(), frag.message_seq)
-            else {
-                return Pooled::Refused;
-            };
-            let id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(1);
-            let entry = Entry {
-                id,
-                created: now,
-                length,
-                reassembler,
-                received: 0,
-                record_seq,
-                progress: 0,
-            };
-            self.bytes = self.bytes.saturating_add(entry.cost());
-            let usage = self.addresses.entry(*peer).or_default();
-            usage.bytes = usage.bytes.saturating_add(length);
-            usage.hellos.push((id, key));
-            self.entries.insert(key, entry);
-            self.order.push_back((id, key));
-            self.compact();
-            true
         };
-        let Some(entry) = self.entries.get_mut(&key) else {
+        let Some(entry) = self.entries.get_mut(&id) else {
             return Pooled::Refused;
         };
+        let before = entry.ranked;
         match entry.reassembler.push(frag, Protection::Unprotected) {
             Ok(Push::Buffered { new_bytes, .. }) => {
                 if new_bytes {
                     entry.received = entry.received.saturating_add(datagram_len);
                     entry.record_seq = entry.record_seq.max(record_seq);
-                    entry.progress = entry.progress.saturating_add(frag.fragment.len());
+                }
+                let after = entry.score();
+                if after != before {
+                    entry.ranked = after;
+                    self.rank.remove(&(before, Reverse(id)));
+                    self.rank.insert((after, Reverse(id)));
                 }
             }
             Ok(_) | Err(_) => {
                 if created {
-                    self.remove(key);
+                    self.remove(id);
                 }
                 return Pooled::Refused;
             }
         }
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return Pooled::Refused;
+        };
         if !entry.reassembler.has_ready() {
             return Pooled::Pending;
         }
         let message = entry.reassembler.pop();
         let (received, record_seq) = (entry.received, entry.record_seq);
-        self.remove(key);
+        self.remove(id);
         match message {
             Some(message) => Pooled::Complete(Completed {
                 message,
@@ -344,52 +402,102 @@ impl Pool {
         }
     }
 
-    /// Evicts until a new hello `key` fits: first the hellos of its
-    /// address that received the fewest bytes (the oldest of those), then
-    /// the oldest of any address.
-    fn make_room(&mut self, key: Key) -> bool {
+    /// Evicts until a new hello `key`, whose first fragment scores
+    /// `incoming`, fits; `false` (and nothing evicted for it) if it does
+    /// not deserve the room. Hellos past [`STALE_AFTER`] go first, the
+    /// oldest first; then the hello with the lowest score, the newest
+    /// among equal scores, but only if it scores below the incoming
+    /// fragment: a tie keeps the hello already there. First within the
+    /// address, then in the whole pool.
+    fn make_room(&mut self, key: Key, incoming: u32, now: Instant) -> bool {
         let length = key.length as usize;
         let cost = length.saturating_add(ENTRY_OVERHEAD);
         if cost > self.config.max_bytes || length > self.config.max_bytes_per_address {
             return false;
         }
-        while let Some(usage) = self.addresses.get(&key.peer) {
-            let full = usage.hellos.len() >= self.config.max_hellos_per_address
-                || usage.bytes.saturating_add(length) > self.config.max_bytes_per_address;
-            if !full {
-                break;
+        // decide first, evict after: a refused hello evicts nothing
+        let mut victims: Vec<u64> = Vec::new();
+        if let Some(usage) = self.addresses.get(&key.peer) {
+            let mut count = usage.hellos.len();
+            let mut bytes = usage.bytes;
+            let mut candidates: Vec<u64> = usage.hellos.clone();
+            while count >= self.config.max_hellos_per_address
+                || bytes.saturating_add(length) > self.config.max_bytes_per_address
+            {
+                let Some(victim) = self.pick(&candidates, incoming, now) else {
+                    return false;
+                };
+                candidates.retain(|&c| c != victim);
+                count = count.saturating_sub(1);
+                bytes = bytes.saturating_sub(self.entries.get(&victim).map_or(0, Entry::length));
+                victims.push(victim);
             }
-            let entries = &self.entries;
-            let Some(&(_, victim)) = usage
-                .hellos
-                .iter()
-                .min_by_key(|(id, k)| (entries.get(k).map_or(0, |e| e.progress), *id))
-            else {
-                break;
-            };
-            self.remove(victim);
         }
-        while self.bytes.saturating_add(cost) > self.config.max_bytes {
-            let Some((id, old)) = self.order.pop_front() else {
-                return false;
+        let mut freed: usize = victims
+            .iter()
+            .filter_map(|v| self.entries.get(v))
+            .map(Entry::cost)
+            .sum();
+        let mut stale = self.order.iter().copied();
+        let mut ranked = self.rank.iter().map(|&(s, Reverse(id))| (s, id));
+        while self.bytes.saturating_sub(freed).saturating_add(cost) > self.config.max_bytes {
+            // the oldest hellos past STALE_AFTER, then the lowest scores
+            let next_stale = stale
+                .by_ref()
+                .find(|id| self.entries.contains_key(id) && !victims.contains(id));
+            let victim = match next_stale.filter(|&id| self.is_stale(id, now)) {
+                Some(id) => id,
+                None => {
+                    let Some((s, id)) = ranked.by_ref().find(|(_, id)| !victims.contains(id))
+                    else {
+                        return false;
+                    };
+                    if s >= incoming {
+                        return false;
+                    }
+                    id
+                }
             };
-            if self.entries.get(&old).is_some_and(|e| e.id == id) {
-                self.remove(old);
-            }
+            freed = freed.saturating_add(self.entries.get(&victim).map_or(0, Entry::cost));
+            victims.push(victim);
+        }
+        for v in victims {
+            self.remove(v);
         }
         true
     }
 
-    fn remove(&mut self, key: Key) {
-        let Some(entry) = self.entries.remove(&key) else {
+    /// The hello among `candidates` to evict for a new one that scores
+    /// `incoming`: the oldest stale one, else the lowest score (newest
+    /// first among equals) if it scores below `incoming`.
+    fn pick(&self, candidates: &[u64], incoming: u32, now: Instant) -> Option<u64> {
+        if let Some(&id) = candidates
+            .iter()
+            .filter(|&&id| self.is_stale(id, now))
+            .min()
+        {
+            return Some(id);
+        }
+        candidates
+            .iter()
+            .filter_map(|&id| self.entries.get(&id).map(|e| (e.ranked, Reverse(id))))
+            .min()
+            .filter(|&(s, _)| s < incoming)
+            .map(|(_, Reverse(id))| id)
+    }
+
+    fn remove(&mut self, id: u64) {
+        let Some(entry) = self.entries.remove(&id) else {
             return;
         };
+        self.index.remove(&entry.key);
+        self.rank.remove(&(entry.ranked, Reverse(id)));
         self.bytes = self.bytes.saturating_sub(entry.cost());
-        if let Some(usage) = self.addresses.get_mut(&key.peer) {
-            usage.bytes = usage.bytes.saturating_sub(entry.length);
-            usage.hellos.retain(|&(id, _)| id != entry.id);
+        if let Some(usage) = self.addresses.get_mut(&entry.key.peer) {
+            usage.bytes = usage.bytes.saturating_sub(entry.length());
+            usage.hellos.retain(|&h| h != id);
             if usage.hellos.is_empty() {
-                self.addresses.remove(&key.peer);
+                self.addresses.remove(&entry.key.peer);
             }
         }
     }
@@ -399,8 +507,28 @@ impl Pool {
     fn compact(&mut self) {
         if self.order.len() > self.entries.len().saturating_mul(2).saturating_add(64) {
             let entries = &self.entries;
-            self.order
-                .retain(|(id, key)| entries.get(key).is_some_and(|e| e.id == *id));
+            self.order.retain(|id| entries.contains_key(id));
+        }
+    }
+
+    /// Gives back the maps' memory when they hold far fewer hellos than
+    /// their capacity (after a flood).
+    fn shrink(&mut self) {
+        fn spare(cap: usize, len: usize) -> bool {
+            cap > len.saturating_mul(4).saturating_add(16)
+        }
+        if spare(self.entries.capacity(), self.entries.len()) {
+            self.entries.shrink_to_fit();
+        }
+        if spare(self.index.capacity(), self.index.len()) {
+            self.index.shrink_to_fit();
+        }
+        if spare(self.addresses.capacity(), self.addresses.len()) {
+            self.addresses.shrink_to_fit();
+        }
+        if spare(self.order.capacity(), self.entries.len()) {
+            self.compact();
+            self.order.shrink_to_fit();
         }
     }
 
@@ -410,16 +538,23 @@ impl Pool {
         let bytes: usize = self.entries.values().map(Entry::cost).sum();
         assert_eq!(bytes, self.bytes);
         assert!(self.bytes <= self.config.max_bytes);
+        assert_eq!(self.index.len(), self.entries.len());
+        assert_eq!(self.rank.len(), self.entries.len());
+        for (id, e) in &self.entries {
+            assert_eq!(self.index.get(&e.key), Some(id));
+            assert_eq!(e.ranked, e.score());
+            assert!(self.rank.contains(&(e.ranked, Reverse(*id))));
+            assert!(e.reassembler.buffered_bytes() <= e.length());
+        }
         for (peer, usage) in &self.addresses {
             let mine: Vec<&Entry> = self
                 .entries
-                .iter()
-                .filter(|(k, _)| k.peer == *peer)
-                .map(|(_, e)| e)
+                .values()
+                .filter(|e| e.key.peer == *peer)
                 .collect();
             assert_eq!(mine.len(), usage.hellos.len());
             assert!(usage.hellos.len() <= self.config.max_hellos_per_address);
-            assert_eq!(mine.iter().map(|e| e.length).sum::<usize>(), usage.bytes);
+            assert_eq!(mine.iter().map(|e| e.length()).sum::<usize>(), usage.bytes);
             assert!(usage.bytes <= self.config.max_bytes_per_address);
         }
         assert_eq!(
@@ -429,9 +564,6 @@ impl Pool {
                 .sum::<usize>(),
             self.entries.len()
         );
-        for e in self.entries.values() {
-            assert!(e.reassembler.buffered_bytes() <= e.length);
-        }
     }
 }
 
@@ -563,22 +695,44 @@ mod tests {
     }
 
     #[test]
-    fn within_an_address_the_least_progress_goes_first() {
+    fn within_an_address_the_lowest_score_goes_first() {
         let mut p = Pool::new(PoolConfig::default());
         let now = Instant::now();
-        // the genuine hello: 1000 bytes received
+        let has = |p: &Pool, len: u32| p.index.keys().any(|k| k.length == len);
+        // the genuine hello: 1000 of 1500 bytes received
         let _ = p.push(now, &peer(0), 0, &frag(0, 1500, 0, &[1; 1000]), 1100);
-        // forgeries of other lengths, small
+        // forgeries of other lengths, small: they fill the other three
+        // slots, then lose to each other, never to the genuine hello
         for len in 2000..2010u32 {
             let _ = p.push(now, &peer(0), 0, &frag(0, len, 0, &[1; 10]), 30);
             p.check();
-            assert!(p.entries.keys().any(|k| k.length == 1500));
+            assert!(has(&p, 1500));
         }
-        // a forger who sends more than the genuine client did wins
-        for len in 3000..3004u32 {
-            let _ = p.push(now, &peer(0), 0, &frag(0, len, 0, &[1; 1001]), 1100);
-        }
-        assert!(!p.entries.keys().any(|k| k.length == 1500));
+        // a tie keeps the hello already there
+        assert!(matches!(
+            p.push(now, &peer(0), 0, &frag(0, 3000, 0, &[1; 2000]), 30),
+            Pooled::Pending
+        ));
+        assert!(matches!(
+            p.push(now, &peer(0), 0, &frag(0, 1500, 0, &[2; 1000]), 30),
+            Pooled::Pending
+        ));
+        assert!(has(&p, 1500) && has(&p, 3000));
+        // a forger who sends more of its claim than the client did wins
+        let _ = p.push(now, &peer(0), 0, &frag(0, 1400, 0, &[1; 1300]), 1400);
+        let _ = p.push(now, &peer(0), 0, &frag(0, 1401, 0, &[1; 1300]), 1400);
+        let _ = p.push(now, &peer(0), 0, &frag(0, 1402, 0, &[1; 1300]), 1400);
+        // (the newest of two equal scores went first: the 3000-byte one)
+        assert!(has(&p, 1500) && !has(&p, 3000));
+        let _ = p.push(now, &peer(0), 0, &frag(0, 1403, 0, &[1; 1300]), 1400);
+        assert!(!has(&p, 1500));
+        p.check();
+        // after STALE_AFTER any hello may go, the oldest first
+        let later = now + STALE_AFTER;
+        assert!(matches!(
+            p.push(later, &peer(0), 0, &frag(0, 100, 0, &[1; 1]), 30),
+            Pooled::Pending
+        ));
         p.check();
     }
 
@@ -589,12 +743,14 @@ mod tests {
             max_bytes_per_address: 2000,
             max_hellos_per_address: 2,
             max_hello_len: 1000,
-            lifetime: Duration::from_secs(2),
+            lifetime: Duration::from_secs(5),
         };
-        let key = |i, seq| Key {
-            peer: peer(i),
-            message_seq: seq,
-            length: 1000,
+        let has = |p: &Pool, i: u16, seq: u16| {
+            p.index.contains_key(&Key {
+                peer: peer(i),
+                message_seq: seq,
+                length: 1000,
+            })
         };
         let mut p = Pool::new(config);
         let now = Instant::now();
@@ -602,15 +758,24 @@ mod tests {
             let _ = p.push(now, &peer(0), 0, &frag(seq, 1000, 0, &[1; 10]), 30);
             p.check();
         }
-        // the third hello of the address evicted its first (same progress)
+        // the third hello of the address scores the same: refused
         assert_eq!(p.len(), 2);
-        assert!(!p.entries.contains_key(&key(0, 0)));
-        // two more addresses: the oldest of all goes
+        assert!(has(&p, 0, 0) && has(&p, 0, 1) && !has(&p, 0, 2));
+        // one that scores higher takes the slot of the newest
+        let _ = p.push(now, &peer(0), 0, &frag(3, 1000, 0, &[1; 20]), 30);
+        assert!(has(&p, 0, 0) && !has(&p, 0, 1) && has(&p, 0, 3));
+        // two more addresses: the third fits, the fourth must score
+        // higher than the lowest of all
         let _ = p.push(now, &peer(1), 0, &frag(0, 1000, 0, &[1; 10]), 30);
-        let _ = p.push(now, &peer(2), 0, &frag(0, 1000, 0, &[1; 10]), 30);
+        assert_eq!(p.len(), 3);
+        assert!(matches!(
+            p.push(now, &peer(2), 0, &frag(0, 1000, 0, &[1; 10]), 30),
+            Pooled::Refused
+        ));
+        let _ = p.push(now, &peer(2), 0, &frag(0, 1000, 0, &[1; 500]), 30);
         p.check();
         assert_eq!(p.len(), 3);
-        assert!(!p.entries.contains_key(&key(0, 1)));
+        assert!(has(&p, 2, 0) && !has(&p, 1, 0));
         // too long for the pool
         assert!(matches!(
             p.push(now, &peer(3), 0, &frag(0, 1001, 0, &[1; 10]), 30),
@@ -637,6 +802,7 @@ mod tests {
         assert_eq!(p.len(), 0);
         assert_eq!(p.bytes(), 0);
         assert!(p.order.is_empty());
+        assert!(p.rank.is_empty());
         p.check();
     }
 

@@ -427,25 +427,92 @@ fn forged_fragments_do_not_disturb_the_genuine_hello() {
     assert!(p.complete());
 }
 
+fn spoofed(i: u32) -> dtls13_cookie::ClientAddress {
+    dtls13_cookie::ClientAddress::from(std::net::SocketAddr::from((
+        [10, (i >> 16) as u8, (i >> 8) as u8, i as u8],
+        1000,
+    )))
+}
+
 #[test]
 fn a_flood_of_fragments_stays_within_the_pool() {
-    // docs/DESIGN.md §5.4: 1 MiB in all; the oldest hellos go first, so a
-    // genuine hello that arrives after a flood still completes
+    // docs/DESIGN.md §5.4: 1 MiB in all. Once the pool is full, a new
+    // hello must score higher (a larger share of its claimed length) than
+    // the lowest pending one; so a genuine hello that arrives after a
+    // flood of small claims still completes
     let mut p = Pair::new(server_config(), hybrid_client());
     let now = p.now;
     let max = p.acceptor.pool_config().max_bytes;
     let mut out = vec![0u8; 4096];
+    let mut kept = 0;
     for i in 0..3000u32 {
-        let peer = dtls13_cookie::ClientAddress::from(std::net::SocketAddr::from((
-            [198, 51, (i >> 8) as u8, i as u8],
-            1000,
-        )));
         let d = fragment(0, 0, 8000, 0, &[1; 100]);
-        let r = p.acceptor.accept(now, &peer, &d, &mut out);
-        assert!(matches!(r, Accept::Pending));
+        match p.acceptor.accept(now, &spoofed(i), &d, &mut out) {
+            Accept::Pending => kept += 1,
+            Accept::Drop(DropReason::Fragmented) => {}
+            other => panic!("{other:?}"),
+        }
         assert!(p.acceptor.pending_bytes() <= max);
     }
-    assert_eq!(p.acceptor.pending_hellos(), max / (8000 + ENTRY_OVERHEAD));
+    assert_eq!(kept, max / (8000 + ENTRY_OVERHEAD));
+    assert_eq!(p.acceptor.pending_hellos(), kept);
+    p.run();
+    assert!(p.complete());
+}
+
+#[test]
+fn a_flood_between_the_fragments_of_a_hello() {
+    // the review's probe: 26-byte datagrams from spoofed addresses, each a
+    // one-byte fragment claiming 8 KiB, between the genuine hello's
+    // fragments. With the oldest evicted first, 114 of them pushed the
+    // genuine hello out; ranked by the share received, it stays
+    let mut out = vec![0u8; 4096];
+    for n in [100u32, 114, 1000, 20_000] {
+        let mut p = Pair::new(server_config(), hybrid_client());
+        let ch1 = p.client_output();
+        let now = p.now;
+        p.deliver(ch1[0].clone());
+        let d = fragment(0, 0, 8192, 0, &[1]);
+        assert_eq!(d.len(), 26);
+        for i in 0..n {
+            let _ = p.acceptor.accept(now, &spoofed(i), &d, &mut out);
+            assert!(p.acceptor.pending_bytes() <= p.acceptor.pool_config().max_bytes);
+        }
+        for x in &ch1[1..] {
+            p.deliver(x.clone());
+        }
+        assert_eq!(p.replies.len(), 1, "{n}: the genuine hello was pushed out");
+        p.run();
+        assert!(p.complete(), "{n}");
+    }
+}
+
+#[test]
+fn stale_hellos_give_way() {
+    // hellos that score high but never complete hold the pool for
+    // STALE_AFTER at most: after that a new hello may take their room
+    let mut p = Pair::new(server_config(), hybrid_client());
+    let max = p.acceptor.pool_config().max_bytes;
+    let mut out = vec![0u8; 4096];
+    let body = vec![1u8; 1400];
+    let mut i = 0;
+    while p.acceptor.pending_bytes() + 1500 + ENTRY_OVERHEAD <= max {
+        let d = fragment(0, 0, 1500, 0, &body);
+        let _ = p.acceptor.accept(p.now, &spoofed(i), &d, &mut out);
+        i += 1;
+    }
+    // full of hellos 93 % received: a genuine first fragment (about 80 %
+    // of its hello) is refused ...
+    let ch1 = p.client_output();
+    p.deliver(ch1[0].clone());
+    assert_eq!(p.acceptor.pending_hellos(), i as usize);
+    assert!(p.drops.contains(&DropReason::Fragmented));
+    // ... until they are older than STALE_AFTER
+    p.now += dtls13_handshake::STALE_AFTER;
+    for x in ch1 {
+        p.deliver(x);
+    }
+    assert_eq!(p.replies.len(), 1);
     p.run();
     assert!(p.complete());
 }
@@ -456,17 +523,26 @@ fn one_address_holds_at_most_four_hellos() {
     let now = Instant::now();
     for seq in 0..10u16 {
         let (r, _) = accept(&mut a, now, &fragment(0, seq, 1500, 0, &[1; 100]));
-        assert!(matches!(r, Accept::Pending));
+        // the fifth and later score no higher: refused, the first four stay
+        if seq < 4 {
+            assert!(matches!(r, Accept::Pending));
+        } else {
+            assert!(matches!(r, Accept::Drop(DropReason::Fragmented)));
+        }
         assert!(a.pending_hellos() <= 4);
     }
-    // and at most 16 KiB of claimed bytes
-    let (r, _) = accept(&mut a, now, &fragment(0, 20, 8192, 0, &[1; 100]));
+    // a hello with a larger share received takes the room of the newest
+    let (r, _) = accept(&mut a, now, &fragment(0, 20, 1500, 0, &[1; 1000]));
     assert!(matches!(r, Accept::Pending));
-    let (r, _) = accept(&mut a, now, &fragment(0, 21, 8192, 0, &[1; 100]));
+    assert_eq!(a.pending_hellos(), 4);
+    // and at most 16 KiB of claimed bytes
+    let (r, _) = accept(&mut a, now, &fragment(0, 21, 8192, 0, &[1; 8000]));
+    assert!(matches!(r, Accept::Pending));
+    let (r, _) = accept(&mut a, now, &fragment(0, 22, 8192, 0, &[1; 8100]));
     assert!(matches!(r, Accept::Pending));
     assert!(a.pending_bytes() <= 2 * (8192 + ENTRY_OVERHEAD));
     // past the longest hello taken
-    let (r, _) = accept(&mut a, now, &fragment(0, 22, 8193, 0, &[1; 100]));
+    let (r, _) = accept(&mut a, now, &fragment(0, 23, 8193, 0, &[1; 100]));
     assert!(matches!(r, Accept::Drop(DropReason::Fragmented)));
 }
 
@@ -532,14 +608,6 @@ fn a_retransmitted_fragment_goes_to_its_connection() {
     for d in &ch2 {
         assert_eq!(Acceptor::route(d, Some(conn)), Route::Connection);
     }
-    // the same fragment with one byte changed is not the connection's
-    let mut forged = ch2[1].clone();
-    let n = forged.len();
-    forged[n - 1] ^= 1;
-    assert_eq!(
-        Acceptor::route(&forged, Some(conn)),
-        Route::AcceptRequiringCookie
-    );
     // given to the connection, a retransmitted later fragment resends its
     // flight and is no new association
     let before = p.conn().stats().retransmissions;
@@ -549,6 +617,23 @@ fn a_retransmitted_fragment_goes_to_its_connection() {
         !p.events
             .contains(&dtls13_handshake::Event::NewAssociationRequested)
     );
+    // the same fragment with one byte changed goes to the connection too,
+    // which compares it: from then on the hello's fragments go to the
+    // acceptor
+    let mut forged = ch2[1].clone();
+    let n = forged.len();
+    forged[n - 1] ^= 1;
+    assert_eq!(
+        Acceptor::route(&forged, p.conn.as_deref()),
+        Route::Connection
+    );
+    p.deliver(forged);
+    for d in &ch2 {
+        assert_eq!(
+            Acceptor::route(d, p.conn.as_deref()),
+            Route::AcceptRequiringCookie
+        );
+    }
     // once the handshake is over only the first fragment (its random)
     // identifies the hello
     p.run();
@@ -559,6 +644,56 @@ fn a_retransmitted_fragment_goes_to_its_connection() {
         Acceptor::route(&ch2[1], Some(conn)),
         Route::AcceptRequiringCookie
     );
+}
+
+#[test]
+fn a_wrongly_joined_hello_is_replaced() {
+    // the review's probe: a forged fragment of the right length fills the
+    // missing range of ClientHello2 with garbage, so the connection is
+    // made from a hello the client never sent and the client cannot
+    // decrypt its flight. The client's retransmission differs from that
+    // hello: the connection disowns it, the next retransmission goes to
+    // the pool whole, and its validated connection replaces the bad one
+    let mut p = Pair::new(server_config(), hybrid_client());
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    p.server_to_client();
+    let ch2 = p.client_output();
+    assert!(ch2.len() >= 2);
+    let (_, mseq, _, _) = plain_handshake(&ch2[0]).unwrap();
+    let last = &ch2[ch2.len() - 1];
+    let recs = plain_records(last);
+    let f = dtls13_codec::handshake_fragments(&recs[0].3)
+        .next()
+        .unwrap()
+        .unwrap();
+    let (len, off, flen) = (
+        f.length as usize,
+        f.fragment_offset as usize,
+        f.fragment.len(),
+    );
+    for d in &ch2[..ch2.len() - 1] {
+        p.deliver(d.clone());
+    }
+    // the genuine bytes but for the last 32: the X25519 share, the last
+    // share of the test client's key_share, the last extension
+    let mut forged = f.fragment.to_vec();
+    forged[flen - 32..].fill(0x42);
+    p.deliver(fragment(99, mseq, len, off, &forged));
+    let bad = p.conn().client_random();
+    assert_eq!(bad, p.client.random());
+    // the genuine last fragment differs from the hello the connection has
+    p.deliver(last.clone());
+    for _ in 0..6 {
+        p.advance(Duration::from_secs(8));
+        p.run();
+        if p.client.is_done() {
+            break;
+        }
+    }
+    assert!(p.client.is_done(), "{:?}", p.client.state);
+    assert!(p.complete());
 }
 
 #[test]
@@ -580,6 +715,7 @@ fn without_a_cookie_the_budget_counts_every_fragment() {
     // the bytes of all the hello's datagrams (RFC 9147 §5.1)
     let config = Arc::new(
         server_builder("server-ed25519")
+            .with_groups(&[NamedGroup::X25519_MLKEM768, NamedGroup::X25519])
             .with_mtu(1400)
             .build()
             .unwrap(),
@@ -741,4 +877,33 @@ mod properties {
             prop_assert_eq!(a.pending_bytes(), 0);
         }
     }
+}
+
+#[test]
+fn a_restart_during_the_handshake_replaces_the_connection() {
+    // a client that restarts from the same address and port before the
+    // server's flight arrived: its ClientHello2 has the length of the old
+    // one, so the connection compares it, disowns its own hello, and the
+    // restarted client's retransmission makes the connection that
+    // replaces the old one (RFC 9147 §5.11)
+    let mut p = Pair::new(server_config(), hybrid_client());
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    p.server_to_client();
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    let _ = p.server_output();
+    let old = p.conn().client_random();
+    p.client = TestClient::new(provider(), hybrid_client());
+    for _ in 0..4 {
+        p.run();
+        if p.client.is_done() {
+            break;
+        }
+        p.advance(Duration::from_secs(2));
+    }
+    assert!(p.client.is_done(), "{:?}", p.client.state);
+    assert_ne!(p.conn().client_random(), old);
 }
