@@ -219,7 +219,7 @@ impl Acceptor {
     }
 
     /// Sets the bounds of the pending ClientHello pool (default
-    /// [`PoolConfig::default`]: 1 MiB, 2 hellos and 16 KiB per address,
+    /// [`PoolConfig::default`]: 1 MiB, 4 hellos and 16 KiB per address,
     /// hellos up to 8 KiB, 10 s). Hellos pending now are dropped.
     ///
     /// # Errors
