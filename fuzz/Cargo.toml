@@ -20,6 +20,7 @@ dtls13-codec = { path = "../crates/dtls13-codec" }
 dtls13-crypto = { path = "../crates/dtls13-crypto" }
 dtls13-keys = { path = "../crates/dtls13-keys" }
 dtls13-record = { path = "../crates/dtls13-record" }
+dtls13-fragment = { path = "../crates/dtls13-fragment" }
 # to compare with AWS-LC's own ML-KEM key check directly
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 
@@ -85,6 +86,20 @@ bench = false
 [[bin]]
 name = "replay_window"
 path = "fuzz_targets/replay_window.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fragment_reassembly"
+path = "fuzz_targets/fragment_reassembly.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fragment_flight"
+path = "fuzz_targets/fragment_flight.rs"
 test = false
 doc = false
 bench = false

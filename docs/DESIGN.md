@@ -845,6 +845,196 @@ pub struct AckTracker { /* received record numbers to acknowledge, bounded */ }
 changes bytes already received; maps to illegal_parameter, RFC 9147 §5.5),
 `TooFarAhead`.
 
+**As implemented (M6).** Differences from the sketch above, and why. The
+rules were checked against the RFC texts (RFC 9147 §4.2.1, §5.2, §5.5,
+§5.7, §5.8, §7; RFC 6347 §4.2.3, §4.2.4; fetched 2026-12-09) and RFC
+9147's errata.
+
+- **Errors carry a `Disposition`** (`Drop`, `Fatal`, `Refused`), as in
+  the record layer (§3.7). `Fatal`, with an alert: `MessageTooLarge`
+  (illegal_parameter, as OpenSSL does for an excessive message size),
+  `InconsistentLength`, `InconsistentType` (split out of
+  `InconsistentLength`), `ConflictingBytes`, `AckEpochTooHigh` (all
+  illegal_parameter) and `FragmentOutOfRange` (decode_error; the codec
+  never decodes such a fragment, so only a hand-built one gets here).
+  `Drop`, no alert, and the record must not be acknowledged (RFC 9147 §7,
+  "MUST NOT acknowledge records containing handshake messages or
+  fragments which have not been processed or buffered"): `BufferLimit`,
+  `TooFragmented` and `TooFarAhead`. RFC 9147 §5.2 lets a receiver discard
+  a future message ("SHOULD queue the message but MAY discard it"), so a
+  full buffer is not the peer's fault; the peer sends the fragment again,
+  and the handshake deadline (§5.5) ends a handshake that never fits.
+  `Refused`: `SequenceExhausted`, `FlightFull`, `BufferTooSmall`,
+  `InvalidConfig`. Every error leaves the state as it was (checked by the
+  fuzz target): a fragment replaces or evicts messages only once every
+  check passed.
+- **`Reassembler::push(frag, Protection)` knows whether the record was
+  authenticated** (added after the review of the M6 pull request).
+  `Protection::Unprotected` is for records anyone on the path can forge:
+  DTLS 1.3 epoch 0 (ClientHello, ServerHello, HelloRetryRequest) and every
+  DTLS 1.2 handshake record before Finished. An epoch-blind reassembler let
+  a forged first fragment fix a message's type and length, so that the
+  genuine message then ended the connection with a fatal
+  InconsistentLength; and a forged fragment counted as the start of the
+  peer's next flight, which stops our retransmissions (implicit ACK) and
+  hangs the handshake. The rules now:
+  - an unprotected fragment never causes a fatal error: where a protected
+    one would (length or type mismatch, changed bytes, too large, past the
+    end), it is dropped as `UnprotectedRejected` (RFC 6347 §4.1.2.7 and
+    RFC 9147 §4.5.2 discard bad records silently);
+  - a message's bytes come all from protected or all from unprotected
+    records (retransmissions use the original epoch, RFC 9147 §4.2.1); an
+    unprotected fragment for a message with protected bytes is dropped,
+    and a protected fragment replaces a message whose bytes are all
+    unprotected;
+  - when unprotected fragments disagree with each other, either may be the
+    forgery: the newer one replaces the message (last writer wins), so a
+    genuine copy always displaces an earlier forgery and a message sent in
+    one fragment completes as soon as one genuine copy arrives (an earlier
+    version discarded both, which let a forgery sent before every copy
+    block the message for good);
+  - to find room, a protected message evicts any unprotected messages and
+    an unprotected message evicts unprotected messages farther ahead than
+    itself, the farthest first (all or nothing), so forged messages far
+    ahead cannot hold the ahead budget against genuine closer ones;
+  - `has_started` counts protected messages only;
+  - `refuse_unprotected` (one way) refuses unprotected fragments from the
+    point where every message the peer may still send is protected, and
+    discards unprotected messages already buffered, so that a forged
+    unprotected message that completes first is never delivered in place
+    of the genuine protected one.
+
+  Residual risk, while a flight is unprotected (DTLS 1.2 up to
+  ChangeCipherSpec; the DTLS 1.3 ServerHello and HelloRetryRequest): an
+  attacker who slips a conflicting forgery between two genuine fragments
+  of a multi-fragment message, every time, keeps it from completing until
+  the handshake deadline; forged messages held at sequence numbers closer
+  to the next one keep the ahead budget from later genuine messages until
+  the genuine copies of those closer messages replace them; a forged
+  message that completes before the genuine one, or a forged fragment of
+  the right type and length that fills the missing range of a genuine
+  partial message with garbage, is delivered (the handshake then fails on
+  it, as with any unauthenticated DTLS 1.2 message). None of these ends
+  the connection by itself or costs more than the limits.
+- **`Reassembler::push` returns `Push`**: `Old { message_seq }` (below
+  `next_receive_seq`, discarded, §5.2 "MUST be discarded") or
+  `Buffered { new_bytes, complete, out_of_order }`. `out_of_order` is the
+  ACK trigger of §7.1 ("not the next expected message or ... not the
+  next piece of the current message"). Whether an `Old` fragment means
+  that the peer retransmitted a flight we answered (§5.8.1 case 3) or is
+  part of the flight still being received (and its record may be
+  acknowledged) depends on where the peer's flight started, which the
+  handshake layer knows. `Reassembler::starting_at` starts at another
+  `message_seq` (a connection created from ClientHello 1 after a
+  stateless HelloRetryRequest).
+- **`pop` returns a `Message`** (`msg_type`, `message_seq`, owned
+  `body`) rather than the codec's `HandshakeMessage`, which is the decoded
+  body. `Message::tls_header` (DTLS 1.3 transcript, §5.2) and
+  `Message::dtls12_header` (DTLS 1.2 transcript as if unfragmented, RFC
+  6347 §4.2.6) give the bytes the transcript needs before the body.
+- **`ReassemblyLimits`** has per-type message limits (defaults from §5.4
+  and Q2: ClientHello 8 KiB, Certificate 16 KiB, others 1 KiB; and 4 KiB
+  for ServerHello, EncryptedExtensions, CertificateRequest and
+  NewSessionTicket, which a client receives and which pass 1 KiB with a
+  hybrid share or certificate_authorities), 24 KiB buffered in all, and a
+  new bound, `max_ahead_bytes` (8 KiB), on messages past the next one.
+  `validate` requires `largest message limit + max_ahead_bytes <=
+  max_buffered_bytes`, so the next expected message always fits whatever
+  is buffered ahead of it: without the reserve, unprotected epoch-0
+  fragments claiming long future messages could fill the buffer and stall
+  the handshake, and evicting buffered fragments instead could drop bytes
+  already acknowledged, which the peer would never resend (§7.2).
+- **`max_messages_ahead` is 8**, not 4 as §5.4 first said: a DTLS 1.3
+  server flight has up to six messages (ServerHello to Finished), and with
+  4 a client that receives the Finished first would drop it.
+- **Memory is accounted by the claimed `length`**: a message's buffer is
+  allocated whole when its first fragment is accepted, after the limits
+  are checked, so the cost is bounded by the limits and the copy is
+  linear. Received ranges are a sorted list of at most 32 disjoint ranges
+  per message (`MAX_RANGES_PER_MESSAGE`); a fragment that would make a
+  33rd is dropped (`TooFragmented`): honest senders send contiguous
+  ranges, so holes come only from lost fragments.
+- **`Fragmenter` is a value** (`Fragmenter::new(max_len)`, where
+  `max_len` counts the 12-byte header) with `fragments` and
+  `fragments_in(range)`, yielding the codec's `HandshakeFragment`. An
+  empty message is one empty fragment.
+- **`Flight`** takes messages as `push(epoch, msg_type, message_seq,
+  Arc<[u8]>)` and, for DTLS 1.2, `push_change_cipher_spec(epoch)`
+  (flights 5 and 6 of RFC 6347 §4.2.4 contain it, and it must be resent
+  in its place). Instead of `next_records(&mut SendBudget)`, a
+  transmission is `begin_transmission(now)` followed by
+  `next_record(out) -> Option<RecordPayload { epoch, content_type, len
+  }>`: the flight writes one record's payload, packing fragments of
+  consecutive messages of one epoch (§5.5: several messages may share a
+  record), and the caller seals it and reports its record number with
+  `record_sent` (DTLS 1.3, §7.2: "track which messages appear in which
+  records"). The anti-amplification budget (§5.2) stays with the
+  handshake layer, which simply stops calling `next_record`. The record
+  size is the caller's per call, so a retransmission after a PMTU change
+  uses smaller, overlapping fragments (RFC 9147 §5.5).
+- **At most 10 records per transmission for DTLS 1.3**
+  (`FlightConfig::dtls13`, the default; §5.8.3), **no cap for DTLS 1.2**
+  (`FlightConfig::dtls12`): DTLS 1.2 has no ACKs, so a capped flight
+  would wait a full timeout for its rest and the retransmission limit
+  would cover only half as many full resends (review of the M6 pull
+  request). A transmission sends what is neither acknowledged nor sent
+  yet in the current round; a round ends when every unacknowledged byte
+  was sent once. `round_pending` says that the cap cut a round short, so
+  the caller may begin the next transmission early.
+- **`on_ack(now, ack_epoch, records)`** returns `AckOutcome { newly_acked,
+  complete, rtt_sample }`. An ACK naming a record of a higher epoch than
+  its own is refused (`AckEpochTooHigh`): RFC 9147 §7 requires ACK records
+  in an epoch "equal to or higher than the record which is being
+  acknowledged", and erratum 8108 (reported) asks the receiver to
+  terminate with illegal_parameter. The RTT sample is the time since the
+  transmission that carried the newly acknowledged records (the shortest),
+  given only while no byte was sent twice (§5.8.2), so a flight over the
+  cap still gives one. `acknowledge_all` is the implicit acknowledgement
+  by the peer's next flight (§7.2). Sent fragments are indexed by record
+  number (an ACK costs O(n log m)); past `max_tracked_fragments` (256)
+  the oldest records are forgotten whole, an ACK for them has no effect,
+  and their bytes are sent again. ACKs in epoch 0 are not authenticated; the
+  handshake layer decides whether to apply them.
+- **`RetransmitTimer`**: `arm` (a new flight; idle reset after 10 times
+  the value, §5.8.2 MAY), `on_timeout -> TimerAction::{Wait, Retransmit,
+  GiveUp}` (doubles up to the cap and re-arms itself; gives up after
+  `max_retransmissions`, 7), `disarm`, `on_rtt_sample` (1.5 x RTT),
+  `reset` (DTLS 1.2: "the value may be reset to the initial value" after a
+  flight without loss), `ack_delay` (a quarter of the value, §7.1). New: a
+  floor of 100 ms under RTT-based values (RFC 9147 has none; a tiny or
+  forged sample must not make the timer spin) and a cap of 1 hour on any
+  configured value, so `now + value` never overflows. The cap may be set
+  below 60 s (Q2 keeps 60 s by default; RFC 9147 §5.8.2 allows profiles).
+- **`on_peer_retransmit(now) -> bool`** rate-limits resends caused by the
+  peer's retransmissions to one per timer value (§5.5 of this document),
+  counted per flight (`arm` starts the count again).
+  Unlike RFC 9147 §5.8.1 case 3 ("adjusts and re-arms the retransmit
+  timer") it neither doubles the value, nor counts towards the limit, nor
+  moves the deadline: those retransmissions may be replays of unprotected
+  epoch-0 messages by anyone, which must neither end nor delay the
+  handshake.
+- **`AckTracker`** keeps up to 64 record numbers, sorted, and evicts one
+  already carried by an ACK first; `record` returns whether the new
+  record is kept. `write_ack(ack_epoch, out)` names only
+  records of epoch `ack_epoch` or lower (§7) and, when `out` is short,
+  records not yet acknowledged first (§7.1); an empty ACK is possible.
+  `schedule`, `deadline`, `is_due`, `cancel` and `clear` (the peer's next
+  flight started) handle when.
+- **`SendSequence`** (new) hands out `message_seq` from 0 (or from where a
+  stateless HelloRetryRequest left it) and refuses to wrap (erratum 8048,
+  reported: "Implementations MUST NOT allow message_seq to wrap"). The
+  reassembler likewise treats everything as old once message 65535 was
+  delivered.
+- **The state machine of §5.8.1** (PREPARING, SENDING, WAITING, FINISHED)
+  is not a type here: the handshake layer composes it from `Flight`,
+  `RetransmitTimer`, `Reassembler` and `AckTracker`, as the crate's
+  simulation test does (§9.1).
+- **RFC 9147 errata** (checked 2026-12-09, as in §3.7): 8048 (§5.2,
+  message_seq must not wrap) is followed; 8108 (§7.2, an ACK naming a
+  higher epoch) is followed; 8107 (§7, no ACKs in epoch 1) concerns the
+  epoch the handshake layer seals an ACK in; it does not arise without
+  early data.
+
 ### 3.9 `dtls13-cookie`
 
 **Responsibility.** Create and check stateless cookies bound to the client
@@ -1159,6 +1349,26 @@ when the handshake no longer needs epoch 0; end the grace period of old
 read keys with `retire_read`; close the connection on a fatal record
 error, sending its alert if any.
 
+Left to this crate by the fragment layer (TODO for M8, see §3.8 "As
+implemented (M6)"): pass each fragment's `Protection` (unprotected for
+DTLS 1.3 epoch 0 and DTLS 1.2 epoch 0); call
+`Reassembler::refuse_unprotected` as soon as every message the peer may
+still send is protected (a DTLS 1.3 server once it has the last
+ClientHello; a DTLS 1.3 client once a ServerHello that is not a
+HelloRetryRequest was delivered; a DTLS 1.2 endpoint once its state
+machine accepts the peer's ChangeCipherSpec, that is after every earlier
+message of the peer's flight was popped, never on the mere arrival of a
+ChangeCipherSpec record, which is unprotected and may be forged or
+reordered); take the implicit
+acknowledgement of our flight from `has_started` (protected fragments)
+or, for an unprotected peer flight, from the first message `pop`
+delivers, never from an unprotected fragment alone; acknowledge a record
+that carried unprotected fragments only once its messages were delivered
+(an unprotected message may still be discarded, and the peer never
+resends acknowledged bytes); treat `Push::Old` as a retransmission of the
+peer's previous flight only for messages of a flight we already answered;
+use `FlightConfig::dtls12` for DTLS 1.2 flights.
+
 Checks left to this crate by the codec (TODO when the state machines are
 written): `pre_shared_key` must be the last extension of a ClientHello, and
 servers MUST check that and fail with illegal_parameter (RFC 8446 §4.2.11),
@@ -1453,7 +1663,7 @@ and `memory_usage()` reports the sum. Defaults (to tune with measurements):
 |---|---|---|
 | ClientHello size | 8 KiB | A hybrid ClientHello is around 1.4 KB; two hybrid shares about 2.7 KB |
 | Other handshake messages from the client | 16 KiB (Certificate), 1 KiB (others) | Client certificate chains are the only large message |
-| Reassembly buffer per connection | 24 KiB | One flight; messages more than 4 ahead of `next_seq` are dropped |
+| Reassembly buffer per connection | 24 KiB, of which 8 KiB for messages past the next one | One flight; messages more than 8 ahead of `next_seq` are dropped (M6: 8, not 4, see §3.8 "As implemented") |
 | Pending ClientHello pool (acceptor, before validation) | 2 fragments and 8 KiB per address, 1 MiB in total, 2 s lifetime, oldest evicted first | Fragmented hybrid ClientHellos (§7) must be reassembled before the cookie can be computed or checked |
 | Outgoing flight | Shared `Arc` for the Certificate message; per-connection bytes only for ServerHello, EncryptedExtensions, CertificateVerify, Finished (about 1.5 KB with a hybrid share) | |
 | ACK tracker | 64 record numbers | ACKs are best effort (RFC 9147 §7) |
@@ -1833,6 +2043,23 @@ The owner allows thick test coverage. The plan below is deliberately broad.
   flight is never retransmitted and an unacknowledged fragment always is.
 - Timer: the doubling schedule, cap, RTT update and idle reset (RFC 9147
   §5.8.2), with simulated `Instant`s.
+- As done in M6: the rules of RFC 9147 §5.2, §5.5, §5.8 and §7 one test
+  each, quoting the sentence; reassembly in any order with duplicates and
+  overlaps, missing fragments, interleaved messages, conflicting bytes and
+  the memory bounds as property tests; the Fragmenter's exact cover;
+  random ACK subsets (acknowledged bytes never resent, unacknowledged ones
+  always); the timer schedule, cap, RTT, idle reset and the peer-resend
+  rate limit on simulated time; the unprotected handshake messages of the
+  dimpl 0.9.0 captures of `dtls13-codec` reassembled, refragmented,
+  shuffled and reassembled again; and a seeded two-party simulation (1000
+  seeds; loss up to 40 %, duplication, reordering, a changing path MTU,
+  and forged unprotected fragments in half the seeds) in which every
+  recovery path (timeout, partial ACK, the peer's retransmission, the
+  repeated final ACK) is taken. After the review: the forged-first-
+  fragment probe and the other unprotected-fragment rules as regression
+  tests, a property test mixing forged unprotected fragments into
+  genuine protected ones, DTLS 1.2 flights sent whole, RTT samples for
+  flights over the cap. Details in `crates/dtls13-fragment/tests/README.md`.
 
 **dtls13-cookie**
 
@@ -1959,7 +2186,8 @@ captures:
 | `record_open` | Datagrams into a `RecordLayer` with fixed keys, and (M5 review) sessions of datagrams and key events (installs, retirements, integrity-limit drops, the end of the layer) with the epoch invariants checked after each step; anything accepted must be in the table of what the sealer made (M5) |
 | `record_roundtrip` | Sealed records delivered in any order with duplicates: each opens once, to what was sealed (M5) |
 | `replay_window` | A sequence of u64 operations, checked against the model |
-| `fragment_reassembly` | A sequence of fragments into a `Reassembler` with small limits; checks the memory bound |
+| `fragment_reassembly` | A sequence of fragments into a `Reassembler` with small limits; checks the memory bound; honest protected fragments (any order, duplicates, overlaps) mixed with forged unprotected ones must give the original messages in order; an unprotected fragment is never fatal (M6) |
+| `fragment_flight` | Pushes, transmissions with chosen record sizes and ACKs of chosen records on a `Flight`, against a model of the acknowledged bytes: nothing acknowledged is sent again, the record cap holds (M6) |
 | `cookie_verify` | Arbitrary cookies and addresses into `verify` (must never accept) |
 | `acceptor` | Datagrams into `Acceptor::accept` (checks no allocation outside the pool, reply size) |
 | `server_handshake` | A structured sequence of datagrams and timer events into a `ServerConnection`, starting from a valid validated ClientHello, with the client side's keys known so the fuzzer can produce encrypted records |
