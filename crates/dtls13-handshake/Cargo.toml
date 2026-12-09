@@ -32,6 +32,9 @@ dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", features = ["aws
 dtls13-cert = { version = "0.0.0", path = "../dtls13-cert", features = ["webpki"] }
 dtls13-sim = { version = "0.0.0", path = "../dtls13-sim" }
 proptest = { version = "1", default-features = false, features = ["std"] }
+# The deterministic provider of the OpenSSL recordings (tests/common/interop.rs):
+# ECDHE with fixed server keys.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 
 [package.metadata.docs.rs]
 all-features = true

@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod client;
+pub mod interop;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
@@ -15,7 +16,7 @@ use dtls13_cert::pki_types::CertificateDer;
 use dtls13_cookie::{ClientAddress, CookieConfig, CookieKeys, CookieSecret};
 use dtls13_crypto::{CryptoProvider, PrivateKeyDer};
 use dtls13_handshake::{
-    Accept, Acceptor, CookiePolicy, DropReason, Event, ServerConfig, ServerConfigBuilder,
+    Accept, Acceptor, CookiePolicy, DropReason, Event, Route, ServerConfig, ServerConfigBuilder,
     ServerConnection, TimeProvider,
 };
 use dtls13_sim::{Endpoint, SimClock};
@@ -152,14 +153,8 @@ impl Pair {
     /// Delivers one datagram from the client to the server side.
     pub fn deliver(&mut self, mut d: Vec<u8>) {
         let now = self.now;
-        let route_to_conn = match &self.conn {
-            Some(c) => {
-                !Acceptor::is_client_hello(&d)
-                    || Acceptor::client_hello_random(&d) == Some(c.client_random())
-            }
-            None => false,
-        };
-        if route_to_conn {
+        let route = Acceptor::route(&d, self.conn.as_deref());
+        if route == Route::Connection {
             let conn = self.conn.as_mut().unwrap();
             let got: Vec<Vec<u8>> = conn
                 .handle_datagram(now, &mut d)
@@ -170,7 +165,7 @@ impl Pair {
             let mut out = vec![0u8; 2048];
             // RFC 9147 §5.11: a ClientHello for an address with a connection
             // must prove the address before it can replace that connection
-            let r = if self.conn.is_some() {
+            let r = if route == Route::AcceptRequiringCookie {
                 self.acceptor
                     .accept_requiring_cookie(now, &self.peer, &d, &mut out)
             } else {
@@ -182,7 +177,7 @@ impl Pair {
                     self.replies.push(out);
                 }
                 Accept::New { conn, hello } => {
-                    if self.conn.is_none() || hello.may_replace_existing() {
+                    if route == Route::Accept || hello.may_replace_existing() {
                         self.conn = Some(conn);
                     }
                 }
@@ -375,14 +370,8 @@ impl ServerEndpoint {
 impl Endpoint for ServerEndpoint {
     fn handle_datagram(&mut self, now: Instant, from: usize, d: &mut [u8]) {
         *self.received_bytes.entry(from).or_default() += d.len();
-        let to_conn = match self.conns.get(&from) {
-            Some(c) => {
-                !Acceptor::is_client_hello(d)
-                    || Acceptor::client_hello_random(d) == Some(c.client_random())
-            }
-            None => false,
-        };
-        if to_conn {
+        let route = Acceptor::route(d, self.conns.get(&from).map(|c| &**c));
+        if route == Route::Connection {
             let echo = self.echo;
             let c = self.conns.get_mut(&from).unwrap();
             let got: Vec<Vec<u8>> = c.handle_datagram(now, d).map(<[u8]>::to_vec).collect();
@@ -400,7 +389,7 @@ impl Endpoint for ServerEndpoint {
             let mut out = vec![0u8; 2048];
             // RFC 9147 §5.11: an address with a connection must prove itself
             // (a cookie) before a new association replaces the old one
-            let existing = self.conns.contains_key(&from);
+            let existing = route == Route::AcceptRequiringCookie;
             let r = if existing {
                 self.acceptor
                     .accept_requiring_cookie(now, &addr(from), d, &mut out)

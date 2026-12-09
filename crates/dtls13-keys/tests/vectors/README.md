@@ -106,9 +106,15 @@ https://mailarchive.ietf.org/arch/msg/tls/fzVCzk-z3FShgGJ6DOXqM1ydxms/
 The widely used TLS 1.2 PRF vectors; RFC 5246 has none. The same values
 come out of `openssl kdf TLS1-PRF`.
 
-## Missing: OpenSSL 4.1 DTLS 1.3 handshakes
+## OpenSSL 4.1 DTLS 1.3 handshakes
 
-docs/DESIGN.md §9.1 also plans recorded OpenSSL 4.1 DTLS 1.3 handshakes with
-key logs. No distribution ships OpenSSL 4.1 yet (see the codec's
-`tests/vectors/README.md`); they come with the interop workflow (milestone
-M9).
+docs/DESIGN.md §9.1 also planned recorded OpenSSL 4.1 DTLS 1.3 handshakes
+with key logs. They came with the interop workflow (milestone M9) in
+another form: `dtls13-handshake` replays twenty recorded handshakes of
+OpenSSL 4.1.1's client against its server
+(`../../dtls13-handshake/tests/vectors/openssl/`), byte for byte, with the
+server's key exchange made deterministic. In each, OpenSSL verified the
+server's Finished and decrypted its records, and the server, with this
+crate's key schedule, decrypted OpenSSL's records and verified its
+Finished, so the schedule (with the `"dtls13"` prefix, `sn_key` and
+KeyUpdates) is checked against OpenSSL there.

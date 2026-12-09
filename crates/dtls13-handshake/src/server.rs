@@ -1600,6 +1600,20 @@ impl ServerConnection {
         }
     }
 
+    /// An upper bound of the bytes the first transmission of the flight
+    /// takes on the wire at the current MTU: the message bodies, plus, for
+    /// every fragment, its handshake header (12 bytes) and the larger of
+    /// the record overheads (13 bytes for DTLSPlaintext; at most 5 header
+    /// bytes, the content type and a 16-byte tag for DTLSCiphertext), with
+    /// 40 bytes per fragment to spare.
+    pub(crate) fn first_flight_bound(&self) -> usize {
+        const PER_FRAGMENT: usize = 40;
+        let bytes = self.flight.bytes();
+        let room = self.mtu.saturating_sub(PER_FRAGMENT).max(1);
+        let fragments = self.flight.len().saturating_add(bytes.div_ceil(room));
+        bytes.saturating_add(fragments.saturating_mul(PER_FRAGMENT))
+    }
+
     // ------------------------------------------------------------ timers
 
     /// When [`handle_timeout`](Self::handle_timeout) should be called next:

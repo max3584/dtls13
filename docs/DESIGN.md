@@ -1,6 +1,7 @@
 # dtls13 design
 
-Status: draft for review. Nothing here is implemented yet.
+Status: being implemented, milestone by milestone (§10). Where the code
+differs from the plan, the section has an "As implemented" note.
 
 This document describes how the dtls13 crates are split, what each one does,
 the API a user drives, the security rules, and how everything is tested. It is
@@ -1753,8 +1754,10 @@ client certificates and KeyUpdate.) The rules were checked against the RFC texts
   ClientHello1's record sequence number and the ServerHello's record
   ClientHello2's (`advance_write_seq(0, ..)`), as RFC 6347 §4.2.1 asks of
   DTLS 1.2; any number is valid for the client, and this keeps the
-  server's epoch-0 numbers unique without state. The OpenSSL 4.1 check
-  stays for M9.
+  server's epoch-0 numbers unique without state. OpenSSL 4.1.1 does the
+  same as a server (checked in M9: its HelloRetryRequest has record
+  number 0, its ServerHello record number 1, those of ClientHello1 and
+  ClientHello2), and its client takes ours.
 - **Reply sizes.** For every realistic hello (with a key share, the
   dimpl capture) the HelloRetryRequest is smaller than the ClientHello.
   A hello without any key share gets a HelloRetryRequest with a
@@ -1929,9 +1932,8 @@ client certificates and KeyUpdate.) The rules were checked against the RFC texts
   between runs (DER), so a seed replays to the same trace only with an
   Ed25519 server key; the tests check that.
 - **Interop.** dimpl 0.9.0's DTLS 1.3 client completes handshakes with
-  this server (checked by hand, `tests/README.md`); the OpenSSL 4.1 test
-  is written but ignored until M9 builds OpenSSL 4.1 (no distribution
-  ships it yet, and none was available here).
+  this server (checked by hand, `tests/README.md`); OpenSSL 4.1 came with
+  M9 (§3.13 and §9.5, "As implemented (M9)").
 
 ### 3.13 `dtls13` (facade)
 
@@ -1952,6 +1954,54 @@ crate directly.
 Modules: `dtls13::codec`, `dtls13::crypto`, `dtls13::keys`, `dtls13::cert`,
 `dtls13::server`, `dtls13::client`, and the common types (`Event`, `Error`,
 `Config` types) at the root.
+
+**As implemented (M9).** Differences from the plan, and why; the
+interop results are in §9.5.
+
+- **Features: `server`, `aws-lc-rs`, `webpki`**, all default. A feature
+  comes with what it turns on, so that none is a no-op: `client` with the
+  client (M13), `dtls12` with the DTLS 1.2 state machines (M11), `mlkem`
+  with the hybrid groups in the default configuration (M10; the group can
+  already be configured by hand). `std` is left out rather than reserved:
+  no_std is not a goal (Q7), and a feature that does nothing would be
+  part of the API all the same.
+- **Modules.** `dtls13::server` is `dtls13-handshake` (all of it) plus the
+  cookie and certificate types a server needs (`CookieKeys`,
+  `CookieConfig`, `CookieSecret`, `ClientAddress`, `CertifiedKey`,
+  `ClientCertVerifier`, `ResolvesServerCert`); `Error`, `Event` and
+  `ServerConfig` are also at the root. The protocol crates stay
+  re-exported as `codec`, `crypto`, `keys`, `record`, `fragment`,
+  `cookie`, `cert` (the plan named only some). The re-export
+  `dtls13::handshake` of M8 became `dtls13::server`.
+- **`Acceptor::route` and `Route`** (new, in `dtls13-handshake`): the
+  routing rules of §3.12 "As implemented (M8)" in one cheap call, from
+  the datagram and the connection the address has: `Connection` (not a
+  ClientHello, or one with the connection's own random), `Accept` (no
+  connection) or `AcceptRequiringCookie` (a new association, RFC 9147
+  §5.11, whose connection may replace the old one). The facade's
+  documentation, the echo example and the tests' routers use it, so the
+  rule that was easy to get wrong (a retransmitted ClientHello2 sent to
+  the acceptor makes a second connection) lives in one place.
+- **The documentation** of the facade is the landing page: the sans-I/O
+  shape, a complete echo server on a blocking socket (compiled as a
+  doctest, not run: it binds a socket and reads key files), the routing
+  rules with their reasons, and the features.
+- **`CookiePolicy::WhenNeeded` changed** (found with OpenSSL 4.1, §9.5):
+  a ClientHello without a cookie gets a connection only when the server's
+  whole first flight fits in three times the datagram
+  (`first_flight_bound`: the message bytes plus 40 bytes per fragment at
+  the MTU, an upper bound); otherwise the cookie exchange. Before, the
+  connection sent what the budget of §5.2 allowed and waited for more
+  bytes from the client. A client need not acknowledge a partial flight
+  (RFC 9147 §7.3: "the use of the ACK message is optional, because the
+  peer will retransmit in any case"), OpenSSL 4.1.1's does not, and the
+  server's timer was not armed while the budget held the flight back:
+  both sides waited until the handshake deadline. Arming the timer would
+  not have helped, since the budget would still hold the flight. With
+  OpenSSL's default hello (1480 bytes, with its X25519MLKEM768 share) the
+  flight fits and there is no HelloRetryRequest; an X25519-only hello
+  (240 bytes) gets one. Retransmissions of an unvalidated connection stay
+  within the budget (the client's retransmissions extend it).
 
 ---
 
@@ -2145,6 +2195,14 @@ loop, a `HashMap<SocketAddr, ServerConnection>`, `set_read_timeout` driven by
 the earliest `poll_timeout()`, and every application datagram sent back. It is
 also the smallest test that the public API is usable without tokio.
 
+As implemented (M9): as above, with `Acceptor::route` for the routing,
+`CookieKeys::with_schedule` (keys that rotate on their own), the
+certificate chain and key from PEM or DER files, `--client-ca` and
+`--require-client-cert` for client certificates (`WebPkiClientVerifier`),
+`--mtu` and `--when-needed`. The interop workflow runs it with each server
+key type against three `openssl s_client -dtls1_3` at once, with client
+certificates.
+
 ---
 
 ## 5. Security design
@@ -2171,7 +2229,7 @@ also the smallest test that the public API is usable without tokio.
 - Record sequence numbers: in 1.2, the HVR and the first ServerHello reuse the
   ClientHello's record sequence number (RFC 6347 §4.2.1). For 1.3 after a
   stateless HRR, RFC 9147 has no rule; M8 does the same as 1.2 (§3.12, "As
-  implemented (M8)"); OpenSSL 4.1's behaviour is to check in M9.
+  implemented (M8)"), and so does OpenSSL 4.1.1 (checked in M9).
 - The HRR also carries the group choice (§7): if the client did not send a share
   for our preferred common group, the cookie round trip asks for it at no extra
   cost.
@@ -2185,7 +2243,12 @@ also the smallest test that the public API is usable without tokio.
   every pre-validation path.
 - With `CookiePolicy::Never`, the connection keeps a send budget of 3 x bytes
   received until the handshake completes, and stalls (waits for more client
-  datagrams or the timer) when the budget runs out.
+  datagrams or the timer) when the budget runs out. As implemented
+  (`CookiePolicy::WhenNeeded`, M8 and M9): a connection without a cookie is
+  made only when its whole first flight fits in the budget; a larger
+  flight gets the cookie exchange, because a client that does not
+  acknowledge partial flights (OpenSSL 4.1) would wait for the rest
+  forever (§3.13, "As implemented (M9)").
 - No alert is sent in reply to a record that fails deprotection (RFC 9147
   §4.5.2).
 
@@ -2654,7 +2717,8 @@ The owner allows thick test coverage. The plan below is deliberately broad.
   Finished and reproduces dimpl's DTLS-SRTP keying material; the TLS 1.2
   PRF against the Birr-Pixton vectors (IETF TLS list, 2009), and EMS, key
   block, Finished and exporters against Python and `openssl kdf
-  TLS1-PRF`. The OpenSSL 4.1 captures remain for M9. Details in
+  TLS1-PRF`. The OpenSSL 4.1 handshakes came in M9 as the replayed
+  recordings of `dtls13-handshake` (§9.5). Details in
   `crates/dtls13-keys/tests/vectors/README.md`.
 - Transcript: DTLS 1.3 transcript equals the TLS 1.3 transcript of the same
   messages (headers stripped); DTLS 1.2 transcript includes the DTLS fields as
@@ -2806,6 +2870,79 @@ and reordering. X25519MLKEM768 over DTLS 1.3 is tested against OpenSSL 4.1
 The interop jobs are not required checks at first (they depend on external
 builds); they become required once stable.
 
+**As done in M9 (OpenSSL 4.1.1, our server against its client).** The
+workflow `.github/workflows/interop.yml` (job `openssl`, not required)
+builds OpenSSL 4.1.1 from `openssl-4.1.1.tar.gz` of the GitHub release
+(SHA-256 `cb6a1080...db8fc62`, the same on openssl.org; `no-shared`,
+`build_programs` only, cached), then:
+
+- `dtls13-handshake`'s `tests/openssl.rs`: 20 cases, each `openssl
+  s_client -dtls1_3` against the server over UDP on the loopback with an
+  echo: OpenSSL's defaults; X25519, secp256r1, secp384r1; ECDSA P-256,
+  P-384 and Ed25519 server keys; the three suites; a HelloRetryRequest
+  asking for another group (every case but one goes through the cookie
+  HelloRetryRequest); `CookiePolicy::WhenNeeded` with a large and a small
+  hello; client certificates (P-256 and Ed25519 mandatory, optional and
+  not sent); a KeyUpdate of the server (update_requested) and of the
+  client (`{keyup:req}` in s_client's advanced command mode); MTUs of 200
+  (server) and 400 (client) bytes; chosen lost datagrams (the server's
+  whole first flight, the client's final flight, the server's final ACK,
+  the server's KeyUpdate) and random loss of one datagram in five both
+  ways (a small loss "proxy" inside the test). All 20 pass. Each case
+  checks the negotiated suite and group, the HelloRetryRequest, the
+  client certificate and the KeyUpdates, and replays its own recording.
+- the echo example with each server key type and three clients at once.
+
+**Recorded-handshake vectors.** Each live case writes a recording of the
+server side (every call on the acceptor and the connection with its time,
+every datagram out, the data and events); the 20 recordings are in
+`crates/dtls13-handshake/tests/vectors/openssl/` and `tests/recorded.rs`
+replays them on every `cargo test`, comparing every datagram the server
+sends byte for byte. The server is made deterministic by the test harness,
+not by the library: a test provider with fixed ECDHE server keys and a
+counter for randomness, the recorded ECDSA signatures returned in order
+(each verified over what the replayed server signs), a fixed cookie
+secret and wall clock, and the recorded times. OpenSSL's side needs
+nothing: its datagrams are in the file. So the vectors check the whole
+server (codec, key schedule, record layer, fragments, ACKs, timers)
+against what OpenSSL accepted, and a deliberate change of the server's
+output means recording again (the workflow uploads fresh recordings as
+the artifact `openssl-recordings`). The keylog-based check of
+`dtls13-keys` (§9.1) is covered by this: OpenSSL verified our Finished
+and CertificateVerify and decrypted our records in every recording.
+
+**Found.**
+
+- Our bug: `CookiePolicy::WhenNeeded` stalled with OpenSSL (§3.13, "As
+  implemented (M9)"); fixed, with a regression test in `acceptor.rs` and
+  the cases `no_cookie` and `no_cookie_small_hello`.
+- OpenSSL 4.1.1 offers X25519MLKEM768 in DTLS 1.3 by default (first in
+  supported_groups, with a share, and a second share for X25519); its
+  default ClientHello is 1480 bytes, so on a path with a 1500-byte MTU it
+  would be fragmented, which the acceptor drops until the pool of M10.
+- OpenSSL 4.1.1's client stops sending application data in two
+  situations, both reproduced with the instrumented client and kept out
+  of the matrix (the matrix drops other datagrams instead):
+  1. When its ACK of the server's KeyUpdate is lost, it receives the
+     server's retransmitted KeyUpdate, acknowledges it and completes its
+     own KeyUpdate, and then never sends the next application data.
+     Reproduced between OpenSSL's own s_server and s_client with a
+     dropping UDP proxy, so it is not ours.
+  2. When the server's first flight datagram (ServerHello to
+     CertificateVerify) is lost but the next one (Finished) arrives, the
+     client buffers that Finished, completes the handshake from the
+     retransmission, then receives the retransmitted Finished while it
+     waits for the ACK of its own; after our ACK of its Finished its state
+     machine leaves the ACK state for a pending write (apparently the ACK
+     it owes for the retransmission, `ack_for_retransmit`) and never gets
+     to "negotiation finished" (seen with the client's state machine
+     instrumented;
+     OpenSSL's own s_server packs its flight differently and was not seen
+     to trigger it). Our server's behaviour there (resending the whole
+     flight on timeout or on the client's retransmitted ClientHello,
+     RFC 9147 §5.8) is what RFC 9147 asks. Both are worth reporting to
+     OpenSSL; issues #32891 and #33715 are close but not the same.
+
 ### 9.6 State-machine learning and protocol fuzzers (later)
 
 DTLS-Fuzzer and model learning (as in the published DTLS state machine
@@ -2822,8 +2959,10 @@ exist, so the threshold does not block early scaffolding.
 
 ### 9.8 CI jobs
 
-Now: `fmt`, `clippy`, `test`, `deny`, `doc`, `msrv` (all required candidates).
-Later: `coverage`, `fuzz` (short), `interop` (OpenSSL 4.1, dimpl, webrtc-rs,
+Now: `fmt`, `clippy`, `test`, `deny`, `doc`, `msrv` (all required candidates),
+and since M9 the separate workflow `interop.yml` with the job `openssl` (not
+required yet).
+Later: `coverage`, `fuzz` (short), more `interop` peers (dimpl, webrtc-rs,
 wolfSSL), `sim` (many seeds, nightly), `semver-checks` (cargo-semver-checks
 from the first release).
 
@@ -2912,7 +3051,7 @@ draft).
 
 - ~~The rule for record sequence numbers of the ServerHello after a stateless
   HRR in DTLS 1.3~~: checked in M8, RFC 9147 has none (§3.12, "As
-  implemented (M8)"); OpenSSL 4.1's behaviour remains for M9.
+  implemented (M8)"); OpenSSL 4.1.1 numbers them as we do (M9).
 - ~~RFC 9846 §9.3's exact new requirements for TLS 1.2~~: checked in M4.
   §9.3 is "Protocol Invariants" (rules for extensible fields that apply to
   every version) and does not mention extended master secret; RFC 9325
@@ -2922,7 +3061,8 @@ draft).
 - ~~The licences aws-lc-sys declares~~: verified in M3. aws-lc-sys 0.47
   declares ISC, Apache-2.0, MIT and BSD-3-Clause (with MIT-0 only as an
   alternative); "OpenSSL" is not needed (deny.toml has the reasoning).
-- Whether OpenSSL 4.1 offers X25519MLKEM768 in DTLS 1.3 by default.
+- ~~Whether OpenSSL 4.1 offers X25519MLKEM768 in DTLS 1.3 by default~~:
+  yes, first, with a share (checked in M9, §9.5).
 - wolfSSL build flags for DTLS 1.3 and its example programs (from its
   documentation only).
 - pion/dtls DTLS 1.3 status; DTLS-Fuzzer and TLS-Attacker DTLS 1.3 support and

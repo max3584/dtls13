@@ -113,6 +113,21 @@ impl AcceptedHello {
     }
 }
 
+/// Where a datagram goes: the answer of [`Acceptor::route`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Route {
+    /// To the address's connection, [`ServerConnection::handle_datagram`].
+    Connection,
+    /// The address has no connection: to [`Acceptor::accept`].
+    Accept,
+    /// A ClientHello that starts a new association on an address that
+    /// has a connection (RFC 9147 §5.11): to
+    /// [`Acceptor::accept_requiring_cookie`]. A connection it returns
+    /// replaces the old one; until then the old one stays.
+    AcceptRequiringCookie,
+}
+
 /// What [`Acceptor::accept`] did with a datagram.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -214,6 +229,41 @@ impl Acceptor {
     pub fn client_hello_random(datagram: &[u8]) -> Option<[u8; 32]> {
         let (_, frag) = wire::first_client_hello(datagram)?;
         wire::client_hello_random(&frag)
+    }
+
+    /// Where a datagram from an address goes, given the connection that
+    /// address has now, if any (docs/DESIGN.md §4.3, the routing rules of
+    /// §3.12, "As implemented (M8)"):
+    ///
+    /// - no connection: [`Route::Accept`], for [`accept`](Self::accept);
+    /// - a connection, and the datagram is not a ClientHello, or is a
+    ///   ClientHello with the connection's own
+    ///   [`client_random`](ServerConnection::client_random) (a
+    ///   retransmission, which the connection answers by resending its
+    ///   flight): [`Route::Connection`], for
+    ///   [`ServerConnection::handle_datagram`];
+    /// - a connection, and a ClientHello with another random (a new
+    ///   association, RFC 9147 §5.11): [`Route::AcceptRequiringCookie`],
+    ///   for [`accept_requiring_cookie`](Self::accept_requiring_cookie),
+    ///   whose connection may then replace the old one.
+    ///
+    /// Cheap: no allocation, no cryptography. Remove a connection from
+    /// the table once it [`is_closed`](ServerConnection::is_closed), so
+    /// that a later ClientHello from its address takes the first path.
+    pub fn route(datagram: &[u8], existing: Option<&ServerConnection>) -> Route {
+        let Some(conn) = existing else {
+            return Route::Accept;
+        };
+        match wire::first_client_hello(datagram) {
+            None => Route::Connection,
+            Some((_, frag)) => {
+                if wire::client_hello_random(&frag) == Some(conn.client_random()) {
+                    Route::Connection
+                } else {
+                    Route::AcceptRequiringCookie
+                }
+            }
+        }
     }
 
     /// Handles a datagram from `peer` that belongs to no connection (or a
@@ -337,15 +387,31 @@ impl Acceptor {
             // cookie exchange". The operator chose a network where
             // amplification is not a concern, so a refusal gets its alert
             // (at most 15 bytes) towards the unvalidated address.
-            return match hello::negotiate(&config, &hello, None).and_then(|neg| {
+            //
+            // Only when the whole first flight fits in three times the
+            // ClientHello (RFC 9147 §5.1: "A server SHOULD limit the amount
+            // of data it sends toward a client address to three times the
+            // amount of data sent by the client"): a client need not
+            // acknowledge a partial flight (RFC 9147 §7.3: "the use of the
+            // ACK message is optional, because the peer will retransmit in
+            // any case"), and OpenSSL 4.1's does not, so a flight held back
+            // by the limit would wait for the client while the client waits
+            // for the flight. A larger flight gets the cookie exchange,
+            // which validates the address (found with OpenSSL 4.1 in M9).
+            match hello::negotiate(&config, &hello, None).and_then(|neg| {
                 ServerConnection::accept(&config, setup.into_setup(&hello, neg, None, false))
             }) {
-                Ok(conn) => new_connection(conn, &hello, false),
-                Err(e) => match e.alert() {
-                    Some(a) => alert(a, out),
-                    None => Accept::Drop(DropReason::Internal),
-                },
-            };
+                Ok(conn) if conn.first_flight_bound() <= datagram.len().saturating_mul(3) => {
+                    return new_connection(conn, &hello, false);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return match e.alert() {
+                        Some(a) => alert(a, out),
+                        None => Accept::Drop(DropReason::Internal),
+                    };
+                }
+            }
         }
         self.hello_retry(&config, &hello, peer, unix, record_seq, datagram.len(), out)
     }

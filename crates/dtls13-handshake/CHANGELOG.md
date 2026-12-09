@@ -8,6 +8,10 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Added
 
+- `Acceptor::route` and `Route`: where a datagram goes (the connection,
+  `accept`, or `accept_requiring_cookie`), from the datagram and the
+  address's connection, by the rules of RFC 9147 §5.11 (the routing of
+  docs/DESIGN.md §4.3 in one call).
 - `Acceptor` (RFC 9147 §5.1): the stateless first step of a DTLS 1.3
   server. A ClientHello without a cookie gets a HelloRetryRequest whose
   cookie (`dtls13-cookie`) carries the cipher suite, the requested group,
@@ -57,3 +61,12 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   certificate. After the handshake ACKs may name records of a
   higher epoch than their own (RFC 9147 §7 restricts that during the
   handshake only).
+
+### Fixed
+
+- `CookiePolicy::WhenNeeded` no longer starts a connection whose first
+  flight does not fit in three times the ClientHello: such a hello gets the
+  cookie exchange instead. The flight held back by the anti-amplification
+  limit waited for the client, and a client need not acknowledge a partial
+  flight (RFC 9147 §7.3); OpenSSL 4.1's does not, so its handshakes stalled
+  until the deadline.

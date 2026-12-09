@@ -556,7 +556,7 @@ fn without_a_cookie_exchange_an_acceptable_share_gets_a_connection() {
     // exchange"
     let mut a = Acceptor::with_config(server_config(), CookiePolicy::WhenNeeded(cookie_keys()))
         .with_time_provider(Arc::new(FixedTime(NOW_UNIX)));
-    let (_, ch1) = client_hello1(ClientConfig::new());
+    let (_, ch1) = client_hello1(padded());
     let (r, _) = accept(&mut a, &client_address(), &ch1);
     let Accept::New { hello, .. } = r else {
         panic!("{r:?}")
@@ -574,6 +574,14 @@ fn without_a_cookie_exchange_an_acceptable_share_gets_a_connection() {
     assert!(sh.extensions().get(ExtensionType::COOKIE).is_some());
 }
 
+/// A client whose ClientHello is padded (RFC 7685) to about 1000 bytes,
+/// so that three times it holds the server's first flight.
+fn padded() -> ClientConfig {
+    let mut c = ClientConfig::new();
+    c.extra_extensions = vec![(21, vec![0; 800])];
+    c
+}
+
 #[test]
 fn without_a_cookie_the_first_flight_respects_three_times() {
     // RFC 9147 §5.1: "A server SHOULD limit the amount of data it sends
@@ -583,28 +591,57 @@ fn without_a_cookie_the_first_flight_respects_three_times() {
     let config = Arc::new(server_builder("server-p384").build().unwrap());
     let a = Acceptor::with_config(config, CookiePolicy::WhenNeeded(cookie_keys()))
         .with_time_provider(Arc::new(FixedTime(NOW_UNIX)));
-    let mut p = Pair::with_acceptor(a, ClientConfig::new());
+    let mut p = Pair::with_acceptor(a, padded());
     let ch1 = p.client_output();
     let ch_len: usize = ch1.iter().map(Vec::len).sum();
     for d in ch1 {
         p.deliver(d);
     }
+    assert!(p.replies.is_empty(), "no HelloRetryRequest");
     let flight = p.server_output();
     let sent: usize = flight.iter().map(Vec::len).sum();
     assert!(sent <= 3 * ch_len, "{sent} > 3 x {ch_len}");
     for mut d in flight {
         p.client.handle_datagram(p.now, &mut d);
     }
-    // the rest goes as the client sends more (its ACKs); the budget ends
-    // with the handshake
-    for _ in 0..200 {
-        p.run();
-        if p.complete() {
-            break;
-        }
-        p.advance(Duration::from_millis(300));
-    }
+    // the whole flight went at once: the client finishes without sending
+    // anything but its final flight
+    assert_eq!(p.client.state, ClientState::WaitAck, "{:?}", p.events);
+    p.run();
     assert!(p.complete(), "{:?} {:?}", p.events, p.client.state);
+}
+
+#[test]
+fn without_a_cookie_a_flight_over_three_times_gets_the_cookie_exchange() {
+    // Found with OpenSSL 4.1 (docs/DESIGN.md §3.12, "As implemented
+    // (M9)"): a small ClientHello whose three times cannot hold the
+    // server's flight used to get a connection that sent what the budget
+    // allowed and then waited for the client, whose ACK of a partial
+    // flight is optional (RFC 9147 §7.3) and which OpenSSL never sends.
+    // Now such a hello gets a HelloRetryRequest with a cookie, as under
+    // CookiePolicy::Always, and the handshake goes on validated.
+    let config = Arc::new(server_builder("server-p384").build().unwrap());
+    let a = Acceptor::with_config(config, CookiePolicy::WhenNeeded(cookie_keys()))
+        .with_time_provider(Arc::new(FixedTime(NOW_UNIX)));
+    let mut p = Pair::with_acceptor(a, ClientConfig::new());
+    let ch1 = p.client_output();
+    let ch_len: usize = ch1.iter().map(Vec::len).sum();
+    assert!(ch_len < 400, "{ch_len}");
+    for d in ch1 {
+        p.deliver(d);
+    }
+    assert_eq!(p.replies.len(), 1);
+    assert!(p.conn.is_none());
+    let reply = p.replies[0].clone();
+    let body = hrr(&reply).2;
+    let sh = ServerHello::decode_exact(&body).unwrap();
+    assert!(sh.is_hello_retry_request());
+    assert!(sh.extensions().get(ExtensionType::COOKIE).is_some());
+    // a client that never acknowledges a partial flight still completes:
+    // the flight is sent whole, without a budget
+    p.run();
+    assert!(p.complete(), "{:?} {:?}", p.events, p.client.state);
+    assert!(p.drops.is_empty());
 }
 
 #[test]
@@ -631,20 +668,15 @@ fn probe_when_needed_spoofed_hello_yields_unvalidated_new_for_existing_address()
     let mut p = Pair::with_acceptor(
         Acceptor::with_config(server_config(), policy())
             .with_time_provider(Arc::new(FixedTime(NOW_UNIX))),
-        ClientConfig::new(),
+        padded(),
     );
-    // the budget of three times what the client sent paces the flight
-    for _ in 0..200 {
-        p.run();
-        if p.complete() {
-            break;
-        }
-        p.advance(Duration::from_millis(300));
-    }
+    p.run();
     assert!(p.complete());
     let live = p.conn().client_random();
 
-    let (_, spoofed) = client_hello1(ClientConfig::new());
+    // (padded: a small hello would get a HelloRetryRequest anyway, its
+    // three times being too small for the flight)
+    let (_, spoofed) = client_hello1(padded());
     let (r, _) = accept(&mut a, &client_address(), &spoofed);
     let Accept::New { hello, .. } = r else {
         panic!("{r:?}")
@@ -678,5 +710,43 @@ fn probe_when_needed_spoofed_hello_yields_unvalidated_new_for_existing_address()
         p.replies.len(),
         1,
         "a HelloRetryRequest to the address, nothing replaced"
+    );
+}
+
+#[test]
+fn route_follows_the_rules_of_rfc9147_section_5_11() {
+    use dtls13_handshake::Route;
+    // no connection: everything to the acceptor
+    let (_, ch1) = client_hello1(ClientConfig::new());
+    assert_eq!(Acceptor::route(&ch1, None), Route::Accept);
+    assert_eq!(Acceptor::route(&[0x2e, 0, 0], None), Route::Accept);
+
+    let mut p = connected(server_config(), ClientConfig::new());
+    let random = p.client.random();
+    let conn = p.conn.as_deref().unwrap();
+    // a protected record and anything that is not a ClientHello: to the
+    // connection
+    let mut out = vec![0u8; 2048];
+    let n = p.client.send(b"data", &mut out).unwrap();
+    assert_eq!(Acceptor::route(&out[..n], Some(conn)), Route::Connection);
+    assert_eq!(Acceptor::route(&[], Some(conn)), Route::Connection);
+    // the connection's own ClientHello, retransmitted: to the connection
+    let mut cfg = ClientConfig::new();
+    cfg.server_name = None;
+    let (other, other_ch1) = client_hello1(cfg);
+    assert_ne!(other.random(), random);
+    let own = {
+        // the same hello bytes with the connection's random
+        let mut d = other_ch1.clone();
+        let at = d.windows(32).position(|w| w == other.random()).unwrap();
+        d[at..at + 32].copy_from_slice(&random);
+        d
+    };
+    assert_eq!(Acceptor::client_hello_random(&own), Some(random));
+    assert_eq!(Acceptor::route(&own, Some(conn)), Route::Connection);
+    // another ClientHello: a new association, which must prove the address
+    assert_eq!(
+        Acceptor::route(&other_ch1, Some(conn)),
+        Route::AcceptRequiringCookie
     );
 }
