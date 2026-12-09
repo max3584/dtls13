@@ -1,8 +1,12 @@
 [workspace]
-resolver = "2"
-members = []
+# resolver 3 picks dependency versions that support `rust-version` (the MSRV)
+resolver = "3"
+members = ["crates/*"]
 
 [workspace.package]
-edition = "2021"
+version = "0.0.0"
+edition = "2024"
+# MSRV: tested by the `msrv` job in .github/workflows/ci.yml; see docs/DESIGN.md
+rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/max3584/dtls13"

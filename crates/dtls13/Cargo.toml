@@ -1,0 +1,23 @@
+[package]
+name = "dtls13"
+description = "DTLS 1.3 (RFC 9147) and DTLS 1.2 (RFC 6347), sans-I/O, with hybrid X25519MLKEM768 key exchange"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["dtls", "tls", "udp", "sans-io", "post-quantum"]
+categories = ["cryptography", "network-programming"]
+# Nothing to publish yet: the facade re-exports the protocol crates once they
+# exist (docs/DESIGN.md, "Milestones"). Remove this line for the first release.
+publish = false
+
+[features]
+# The planned features (docs/DESIGN.md, "The facade crate"): server, client,
+# dtls12, mlkem, aws-lc-rs, webpki. They are added together with the crates
+# they turn on, so that no feature is a no-op.
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]

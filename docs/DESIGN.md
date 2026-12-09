@@ -1,0 +1,1693 @@
+# dtls13 design
+
+Status: draft for review. Nothing here is implemented yet.
+
+This document describes how the dtls13 crates are split, what each one does,
+the API a user drives, the security rules, and how everything is tested. It is
+written from the specifications. Section numbers were checked against the RFC
+texts on rfc-editor.org (fetched on 2026-12-09). Anything not checked is marked
+**to verify**.
+
+## Contents
+
+1. [Specifications](#1-specifications)
+2. [Scope and non-goals for the first milestone](#2-scope-and-non-goals-for-the-first-milestone)
+3. [Crate layout](#3-crate-layout)
+4. [The sans-I/O API](#4-the-sans-io-api)
+5. [Security design](#5-security-design)
+6. [Certificates](#6-certificates)
+7. [Hybrid ML-KEM key exchange](#7-hybrid-ml-kem-key-exchange)
+8. [Library hygiene](#8-library-hygiene)
+9. [Test plan](#9-test-plan)
+10. [Milestones](#10-milestones)
+11. [Open questions](#11-open-questions)
+12. [Things not verified](#12-things-not-verified)
+
+---
+
+## 1. Specifications
+
+| Spec | What we take from it |
+|---|---|
+| [RFC 9147] DTLS 1.3 | Record layer, handshake framing, ACKs, key updates, timers |
+| [RFC 8446] TLS 1.3 | Handshake messages, key schedule, alerts (RFC 9147 refers to it as [TLS13]) |
+| [RFC 9846] TLS 1.3 (July 2026) | Obsoletes RFC 8446, 5246, 7627 and 8422; renumbers the handshake sections (table below) |
+| [RFC 6347] DTLS 1.2 | Record layer, HelloVerifyRequest, fragmentation, timers |
+| [RFC 5246] TLS 1.2 | PRF, key block, handshake messages |
+| [RFC 7627] Extended master secret | Session hash for DTLS 1.2 (renamed "extended_main_secret" by RFC 9846) |
+| [RFC 8422] ECC for TLS 1.2 | ECDHE_ECDSA, Ed25519 in TLS 1.2, ServerKeyExchange |
+| [RFC 5289], [RFC 7905] | The DTLS 1.2 AEAD cipher suites (AES-GCM, ChaCha20-Poly1305) |
+| [RFC 6066] §3 | server_name (SNI) |
+| [RFC 7301] §3.1 | ALPN |
+| [RFC 8449] §4 | record_size_limit (extension 28) |
+| [RFC 10024] | X25519MLKEM768 and the other hybrid groups. This was draft-ietf-tls-ecdhe-mlkem; it was published as RFC 10024 in August 2026 |
+| [RFC 9954] | Hybrid key exchange construction in TLS 1.3 (Informational; the framework RFC 10024 builds on) |
+| [RFC 9146], RFC 9147 §9 | Connection IDs (not in the first milestone) |
+| [RFC 8448] | TLS 1.3 example handshakes (test vectors) |
+| [RFC 8701] | GREASE (the server must ignore unknown values) |
+| [RFC 9325] | Recommendations for TLS and DTLS (BCP 195) |
+
+**Which TLS 1.3 RFC we cite.** RFC 9147 normatively references RFC 8446, and
+the reference implementations and test vectors (RFC 8448) use RFC 8446's
+section numbers. This document therefore cites RFC 8446 sections. RFC 9846 is
+the current TLS 1.3 specification and the code must follow it where it differs
+(for example, the new TLS 1.2 requirements in RFC 9846 §9.3, and the
+"extended_main_secret" naming). Code comments cite both when they differ. The
+handshake sections moved:
+
+| Topic | RFC 8446 | RFC 9846 |
+|---|---|---|
+| ClientHello | §4.1.2 | §4.2.2 |
+| ServerHello, downgrade sentinels | §4.1.3 | §4.2.3 |
+| HelloRetryRequest | §4.1.4 | §4.2.4 |
+| supported_versions | §4.2.1 | §4.3.1 |
+| cookie | §4.2.2 | §4.3.2 |
+| signature_algorithms | §4.2.3 | §4.3.3 |
+| supported_groups | §4.2.7 | §4.3.7 |
+| key_share | §4.2.8 | §4.3.8 |
+| CertificateRequest | §4.3.2 | §4.4.2 |
+| Transcript hash | §4.4.1 | §4.1 |
+| Certificate / CertificateVerify / Finished | §4.4.2 / §4.4.3 / §4.4.4 | §4.5.1 / §4.5.2 / §4.5.3 |
+| KeyUpdate | §4.6.3 | §4.7.3 |
+| Limits on key usage | §5.5 | §5.5 |
+| Alerts | §6 | §6 |
+| Key schedule / traffic keys / ECDHE | §7.1 / §7.3 / §7.4.2 | §7.1 / §7.3 / §7.4.2 |
+
+### Code points used in this document
+
+| Name | Value | Source |
+|---|---|---|
+| DTLS 1.3 (supported_versions) | 0xfefc | RFC 9147 §5.3 |
+| DTLS 1.2 (wire and supported_versions) | 0xfefd | RFC 9147 §5.3, RFC 6347 |
+| X25519MLKEM768 | 4588 (0x11EC), DTLS-OK Y | RFC 10024 §7.1 |
+| SecP256r1MLKEM768 | 4587 (0x11EB), DTLS-OK Y | RFC 10024 §7.2 |
+| SecP384r1MLKEM1024 | 4589 (0x11ED), DTLS-OK Y | RFC 10024 §7.3 |
+| x25519 / secp256r1 / secp384r1 | 0x001D / 0x0017 / 0x0018 | RFC 8446 §4.2.7 |
+| ecdsa_secp256r1_sha256 / ecdsa_secp384r1_sha384 / ed25519 | 0x0403 / 0x0503 / 0x0807 | RFC 8446 §4.2.3 |
+| TLS_AES_128_GCM_SHA256 / TLS_AES_256_GCM_SHA384 / TLS_CHACHA20_POLY1305_SHA256 | 0x1301 / 0x1302 / 0x1303 | RFC 8446 Appendix B.4 |
+| TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 / _AES_256_GCM_SHA384 | 0xC02B / 0xC02C | RFC 5289 |
+| TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 | 0xCCA9 | RFC 7905 |
+| supported_versions / cookie / key_share | 43 / 44 / 51 | RFC 8446 §4.2 |
+| extended_master_secret | 23 (0x0017) | RFC 7627 §5.1 |
+| record_size_limit | 28 | RFC 8449 §7 |
+| application_layer_protocol_negotiation | 16 | RFC 7301 §3.1 |
+| Content type ack | 26 | RFC 9147 §4.1, §7 |
+| Downgrade sentinel (TLS 1.2 negotiated) | 44 4F 57 4E 47 52 44 01 | RFC 8446 §4.1.3 |
+
+The obsolete pre-standard code points X25519Kyber768Draft00 (25497) and
+SecP256r1Kyber768Draft00 (25498) are not supported (RFC 10024 §7.4).
+
+---
+
+## 2. Scope and non-goals for the first milestone
+
+### In scope (in this order)
+
+1. **Server-side DTLS 1.3** (RFC 9147) with certificate authentication:
+   - cipher suites TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 and
+     TLS_CHACHA20_POLY1305_SHA256;
+   - key exchange X25519MLKEM768, X25519, secp256r1 and secp384r1;
+   - server keys ECDSA P-256, ECDSA P-384 and Ed25519;
+   - optional client certificates;
+   - stateless HelloRetryRequest cookie before any per-client state;
+   - SNI, ALPN, KeyUpdate, ACKs, close_notify.
+2. **Server-side DTLS 1.2** (RFC 6347) for compatibility:
+   - ECDHE_ECDSA with AEAD only (0xC02B, 0xC02C, 0xCCA9), with ECDSA or
+     Ed25519 certificates (RFC 8422 §5.1.3);
+   - extended master secret required by default (RFC 7627);
+   - stateless HelloVerifyRequest cookie;
+   - downgrade protection when 1.3 is also enabled (RFC 8446 §4.1.3).
+3. **Client side** (both versions), for re-encryption towards a backend. It
+   reuses the same crates; only the state machine is new.
+
+### Non-goals for now
+
+| Feature | Decision |
+|---|---|
+| DTLS 1.0 | Never. RFC 8996 deprecates it. |
+| RSA (key exchange and signatures) | Not planned. ECDSA and Ed25519 cover rproxy's needs and avoid RSA's padding-oracle history. Could be revisited (RSA-PSS signatures only) if a user needs it. |
+| PSK, session resumption, 0-RTT | Not planned for the first milestone. 0-RTT replay is harder over datagrams; resumption can come later (RFC 8446 §4.6.1, §2.2) if handshake cost matters. |
+| Renegotiation (1.2) | Never. A ClientHello or HelloRequest on an established 1.2 connection is refused with a no_renegotiation warning alert and otherwise ignored. |
+| Compression | Never. Only the null compression method is accepted. |
+| CBC and stream cipher suites (1.2) | Never. AEAD only. |
+| TLS_AES_128_CCM_8_SHA256 | Never: RFC 9147 §4.5.3 forbids it in DTLS without extra forgery protection. TLS_AES_128_CCM_SHA256 may come later if a user needs it. |
+| Connection ID (RFC 9146 for 1.2, RFC 9147 §9 for 1.3) | **Planned later**, after the client side. It lets a session survive NAT rebinding. The record codec reserves room for it now (the C bit of the unified header, content type 25 in 1.2), and the API in §4 keeps the demultiplexing key opaque so a CID can replace the address. |
+| Heartbeat (RFC 6520) | Not planned. |
+| Certificate compression (RFC 8879), raw public keys (RFC 7250) | Maybe later; both reduce flight size (RFC 9147 §5.8.3). |
+| Post-handshake client authentication | Not planned. |
+
+---
+
+## 3. Crate layout
+
+### 3.1 Names and publishing
+
+All crates are meant to be published to crates.io and used as ordinary
+dependencies by any project. Nothing is published yet.
+
+Name check on crates.io (API `https://crates.io/api/v1/crates/<name>`,
+2026-12-09): `dtls13`, `dtls-codec`, `dtls-record`, `dtls-fragment`,
+`dtls-cookie`, `dtls-keys`, `dtls-handshake` and every `dtls13-*` name below
+were all free.
+
+**Decision: use the `dtls13-` prefix for every crate.** The short `dtls-*`
+names are free, but they would claim a generic namespace that other DTLS
+projects may reasonably want, and they would not show which project a crate
+belongs to. A common prefix matching the facade crate `dtls13` makes the family
+obvious on crates.io and in `Cargo.lock`. The crates also implement DTLS 1.2;
+the prefix is the project name, not a version limit.
+
+| Crate | Responsibility | Published |
+|---|---|---|
+| `dtls13-codec` | Wire formats: records, handshake messages, extensions | yes |
+| `dtls13-crypto` | The crypto provider traits; the aws-lc-rs provider | yes |
+| `dtls13-record` | Record protection, epochs, sequence numbers, replay window, AEAD limits | yes |
+| `dtls13-fragment` | Handshake fragmentation, reassembly, flights, retransmission timer, ACK bookkeeping | yes |
+| `dtls13-cookie` | Stateless cookies | yes |
+| `dtls13-keys` | TLS 1.3 key schedule (with the DTLS label prefix), DTLS 1.2 PRF, transcript hash | yes |
+| `dtls13-cert` | Certificate selection and verification traits; webpki verifier | yes |
+| `dtls13-handshake` | Sans-I/O state machines, the stateless acceptor, connections | yes |
+| `dtls13` | Facade: re-exports behind cargo features | yes |
+| `dtls13-tokio` | Optional tokio adapter (later, separate) | later |
+| `dtls13-sim` | Deterministic network simulator for tests | maybe (useful to users testing their own code) |
+| `interop/` | Interop harness against other implementations | no (separate workspace) |
+
+### 3.2 Changes from the README's crate list, and why
+
+- **`dtls13-crypto` is added.** The crypto provider must be pluggable
+  (aws-lc-rs by default, room for ring or RustCrypto). If each protocol crate
+  called aws-lc-rs directly, swapping providers would touch every crate. One
+  small crate of traits keeps aws-lc-rs out of `dtls13-codec` and
+  `dtls13-fragment` entirely and behind a feature everywhere else.
+- **`dtls13-cert` is added.** Certificate selection and client-certificate
+  verification are traits with a default built on rustls-webpki. Keeping them
+  apart means users of the codec or the record layer (sniffers, proxies) never
+  pull in a PKI stack, and users with their own PKI replace only this piece.
+- **No separate endpoint crate.** The acceptor lives in `dtls13-handshake`
+  because it builds HelloRetryRequest and HelloVerifyRequest messages and hands
+  over to the server state machine (see §4).
+
+### 3.3 Dependency graph
+
+Arrows point from a crate to the workspace crates it depends on.
+
+```
+dtls13 (facade) ──> dtls13-handshake
+dtls13-handshake ─> dtls13-codec, dtls13-crypto, dtls13-record, dtls13-fragment,
+                    dtls13-cookie, dtls13-keys, dtls13-cert
+dtls13-record ────> dtls13-codec, dtls13-crypto
+dtls13-keys ──────> dtls13-codec, dtls13-crypto
+dtls13-cert ──────> dtls13-codec, dtls13-crypto       (+ optional rustls-webpki)
+dtls13-cookie ────> dtls13-crypto
+dtls13-fragment ──> dtls13-codec
+dtls13-crypto ────> dtls13-codec                      (+ optional aws-lc-rs)
+dtls13-codec ─────> (nothing)
+```
+
+Levels: codec (0); crypto, fragment (1); record, keys, cookie, cert (2);
+handshake (3); facade (4).
+
+The longest path is facade, handshake, record, crypto, codec: four edges. No
+crate depends on a crate at its own level. External dependencies, all
+permissively licensed: `aws-lc-rs` (optional, default), `rustls-webpki` and
+`rustls-pki-types` (in `dtls13-cert`), `zeroize`. No tokio, no async runtime,
+no `log` in the core (events are returned to the user instead).
+
+### 3.4 Conventions for every crate
+
+- **No panics on input.** Every length and index from the network is checked.
+  `clippy::indexing_slicing`, `clippy::unwrap_used`, `clippy::expect_used`
+  and `clippy::arithmetic_side_effects` are denied in non-test code of the
+  parsing crates (codec, record, fragment).
+- **No unbounded allocation.** Anything that grows takes a limit from its
+  configuration and refuses input past it.
+- **Errors** are crate-specific enums, `#[non_exhaustive]`, implementing
+  `std::error::Error` and `Display`, `Clone`, `PartialEq`. Errors that come
+  from the peer can say which alert they map to (`fn alert(&self) ->
+  Option<AlertDescription>`). Errors never carry secret material.
+- **Pure versus stateful** is stated per crate below. Pure means no interior
+  state between calls: same input, same output.
+- `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]` everywhere.
+
+### 3.5 `dtls13-codec`
+
+**Responsibility.** Parse and serialize every structure on the wire, with no
+cryptography and no protocol state. Decoding borrows from the input (no
+allocation); encoding writes into a caller-supplied buffer.
+
+**Pure or stateful.** Pure.
+
+**Implements.**
+
+- RFC 9147 §4 (DTLSPlaintext, DTLSCiphertext, the unified header, Figure 2 to
+  4), §4.1 (demultiplexing by the first byte), §5.2 (DTLSHandshake header:
+  message_seq, fragment_offset, fragment_length), §5.3 (ClientHello rules:
+  legacy_version, legacy_cookie), §5.4, §7 (ACK message), Appendix A.
+- RFC 8446 §4.1.2 to §4.1.4, §4.2 (extensions: supported_versions, cookie,
+  signature_algorithms, signature_algorithms_cert, supported_groups,
+  key_share, certificate_authorities), §4.3.1 (EncryptedExtensions), §4.3.2,
+  §4.4.2 to §4.4.4, §4.6.3, §5.2 (TLSInnerPlaintext padding), §6 (alerts),
+  Appendix B.
+- RFC 6347 §4.1 (record layer), §4.2.1 (HelloVerifyRequest and the
+  ClientHello cookie field), §4.2.2, §4.3.
+- RFC 5246 §7.4 (1.2 handshake messages), RFC 8422 §5.1 (supported groups and
+  ec_point_formats in 1.2), §5.4 (ServerKeyExchange), §5.7
+  (ClientKeyExchange).
+- RFC 6066 §3 (server_name), RFC 7301 §3.1 (ALPN), RFC 7627 §5.1 (extended
+  master secret), RFC 8449 §4 (record_size_limit).
+- RFC 10024 §4.1 and §4.2: the expected key_share lengths per hybrid group
+  (1216 / 1120 bytes for X25519MLKEM768) as constants; the content is opaque
+  here.
+
+**API sketch.**
+
+```rust
+/// Code points are newtypes, not enums, so unknown and GREASE values (RFC 8701)
+/// round-trip unchanged.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct NamedGroup(pub u16);
+impl NamedGroup {
+    pub const SECP256R1: Self = Self(0x0017);
+    pub const SECP384R1: Self = Self(0x0018);
+    pub const X25519: Self = Self(0x001D);
+    pub const X25519MLKEM768: Self = Self(0x11EC);
+}
+pub struct CipherSuite(pub u16);
+pub struct SignatureScheme(pub u16);
+pub struct ProtocolVersion(pub u16); // DTLS1_2 = 0xfefd, DTLS1_3 = 0xfefc
+pub struct ContentType(pub u8);
+pub struct HandshakeType(pub u8);
+pub struct AlertDescription(pub u8);
+
+pub struct Reader<'a> { /* buf, pos */ }
+impl<'a> Reader<'a> {
+    pub fn new(buf: &'a [u8]) -> Self;
+    pub fn u8(&mut self) -> Result<u8, DecodeError>;
+    pub fn u16(&mut self) -> Result<u16, DecodeError>;
+    pub fn u24(&mut self) -> Result<u32, DecodeError>;
+    pub fn u48(&mut self) -> Result<u64, DecodeError>;
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError>;
+    /// A length-prefixed sub-reader (`opaque x<lo..hi>`), with bounds checked.
+    pub fn sub(&mut self, len_bytes: LenPrefix, lo: usize, hi: usize) -> Result<Reader<'a>, DecodeError>;
+    pub fn finish(self) -> Result<(), DecodeError>; // trailing bytes are an error
+    pub fn offset(&self) -> usize;
+}
+pub struct Writer<'a> { /* out: &'a mut [u8], pos */ }
+impl<'a> Writer<'a> {
+    pub fn new(out: &'a mut [u8]) -> Self;
+    pub fn put_u8(&mut self, v: u8) -> Result<(), EncodeError>;
+    /// Writes a length placeholder, runs `f`, then fills in the length.
+    pub fn sub<F>(&mut self, len_bytes: LenPrefix, f: F) -> Result<(), EncodeError>
+    where F: FnOnce(&mut Writer<'_>) -> Result<(), EncodeError>;
+    pub fn written(&self) -> usize;
+}
+pub trait Decode<'a>: Sized { fn decode(r: &mut Reader<'a>) -> Result<Self, DecodeError>; }
+pub trait Encode { fn encoded_len(&self) -> usize; fn encode(&self, w: &mut Writer<'_>) -> Result<(), EncodeError>; }
+
+/// Records in one datagram (RFC 9147 §4.1 demultiplexing).
+pub fn records(datagram: &[u8]) -> Records<'_>; // Iterator<Item = Result<RawRecord<'_>, DecodeError>>
+pub enum RawRecord<'a> {
+    Plaintext { content_type: ContentType, version: ProtocolVersion, epoch: u16, seq: u64, fragment: &'a [u8] },
+    Unified { header: UnifiedHeader<'a>, header_bytes: &'a [u8], body: &'a [u8] }, // DTLS 1.3 ciphertext
+}
+pub struct UnifiedHeader<'a> { pub cid: Option<&'a [u8]>, pub seq_bits: u8 /* 8 or 16 */, pub seq_masked: u16, pub length_present: bool, pub epoch_low: u8 }
+
+pub struct HandshakeFragment<'a> { pub msg_type: HandshakeType, pub length: u32, pub message_seq: u16, pub fragment_offset: u32, pub fragment: &'a [u8] }
+pub fn handshake_fragments(record_body: &[u8]) -> HandshakeFragments<'_>;
+
+pub struct ClientHello<'a> {
+    pub legacy_version: ProtocolVersion,
+    pub random: &'a [u8; 32],
+    pub legacy_session_id: &'a [u8],
+    pub cookie: &'a [u8],            // legacy_cookie in 1.3
+    pub cipher_suites: U16List<'a>,
+    pub compression_methods: &'a [u8],
+    pub extensions: Extensions<'a>,  // lazily walked, duplicates rejected
+}
+pub enum ClientExtension<'a> {
+    ServerName(ServerNameList<'a>), SupportedGroups(U16List<'a>), SignatureAlgorithms(U16List<'a>),
+    KeyShare(KeyShareList<'a>), SupportedVersions(U16List<'a>), Cookie(&'a [u8]), Alpn(ProtocolNameList<'a>),
+    RecordSizeLimit(u16), ExtendedMasterSecret, EcPointFormats(&'a [u8]), Unknown { ext_type: u16, data: &'a [u8] },
+}
+pub struct ServerHello<'a> { /* also HelloRetryRequest (special random, RFC 8446 §4.1.3) */ }
+pub struct HelloVerifyRequest<'a> { pub server_version: ProtocolVersion, pub cookie: &'a [u8] }
+pub struct Ack<'a> { pub records: RecordNumbers<'a> } // RFC 9147 §7
+// ... EncryptedExtensions, CertificateRequest, Certificate, CertificateVerify,
+// Finished, KeyUpdate, ServerKeyExchange, ClientKeyExchange, Alert
+```
+
+**Error model.**
+
+```rust
+#[non_exhaustive]
+pub struct DecodeError { pub kind: DecodeErrorKind, pub offset: usize }
+#[non_exhaustive]
+pub enum DecodeErrorKind { Truncated, TrailingBytes, LengthOutOfRange { len: usize, lo: usize, hi: usize },
+    DuplicateExtension(u16), IllegalValue, UnknownRecordType(u8) }
+impl DecodeError { pub fn alert(&self) -> AlertDescription; } // decode_error or illegal_parameter
+#[non_exhaustive]
+pub enum EncodeError { BufferTooSmall { needed: usize }, TooLong { field: &'static str } }
+```
+
+Duplicate extensions are rejected in the codec (RFC 8446 §4.2: "There MUST NOT
+be more than one extension of the same type in a given extension block").
+
+### 3.6 `dtls13-crypto`
+
+**Responsibility.** The boundary to the cryptographic library. Defines the
+traits the protocol crates call and provides the aws-lc-rs implementation
+behind the `aws-lc-rs` feature (default). No protocol logic. Secrets are held
+in types that zeroize on drop.
+
+**Pure or stateful.** Stateless traits; key objects hold key material only.
+
+**Implements.** No RFC directly. It provides what these sections need: AEAD
+(RFC 8446 §5.2, RFC 5288 §3 and RFC 7905 §2 nonces are built by the record
+crate), HKDF (RFC 5869), HMAC, record number masks (RFC 9147 §4.2.3, the same
+construction as QUIC header protection in RFC 9001 §5.4.3 and §5.4.4), ECDHE
+(RFC 8446 §7.4.2), signatures (RFC 8446 §4.2.3), ML-KEM-768 (FIPS 203) and the
+hybrid combination (RFC 10024 §4).
+
+**API sketch.**
+
+```rust
+pub trait CryptoProvider: Send + Sync + core::fmt::Debug + 'static {
+    fn tls13_cipher_suites(&self) -> &[&'static dyn Tls13Suite];
+    fn tls12_cipher_suites(&self) -> &[&'static dyn Tls12Suite];
+    fn kx_groups(&self) -> &[&'static dyn KxGroup];
+    fn hash(&self, alg: HashAlgorithm) -> Option<&'static dyn Hash>;
+    fn hmac(&self, alg: HashAlgorithm) -> Option<&'static dyn Hmac>;
+    fn signature_verifier(&self) -> &dyn SignatureVerifier;
+    fn load_signing_key(&self, key: &PrivateKeyDer<'_>) -> Result<Arc<dyn SigningKey>, CryptoError>;
+    fn fill_random(&self, out: &mut [u8]) -> Result<(), CryptoError>;
+    /// Compare two byte strings in constant time (Finished, cookie MACs).
+    fn ct_eq(&self, a: &[u8], b: &[u8]) -> bool;
+}
+
+pub trait Tls13Suite: Send + Sync {
+    fn suite(&self) -> CipherSuite;
+    fn hash(&self) -> HashAlgorithm;
+    fn hkdf(&self) -> &dyn Hkdf;
+    fn aead(&self) -> &dyn AeadAlgorithm;
+    /// AES-ECB or ChaCha20 mask for record numbers (RFC 9147 §4.2.3).
+    fn sn_mask(&self) -> &dyn SnMaskAlgorithm;
+    /// Records that may be protected / may fail authentication per key (§5.4).
+    fn limits(&self) -> AeadLimits;
+}
+pub trait AeadAlgorithm: Send + Sync { fn key_len(&self) -> usize; fn new_key(&self, key: &[u8]) -> Result<Box<dyn AeadKey>, CryptoError>; }
+pub trait AeadKey: Send + Sync {
+    fn seal_in_place(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], plaintext_len: usize) -> Result<usize, CryptoError>;
+    fn open_in_place<'b>(&self, nonce: &[u8; 12], aad: &[u8], buf: &'b mut [u8]) -> Result<&'b mut [u8], CryptoError>;
+    fn tag_len(&self) -> usize;
+}
+pub trait SnMaskAlgorithm: Send + Sync { fn new_key(&self, key: &[u8]) -> Result<Box<dyn SnMaskKey>, CryptoError>; }
+pub trait SnMaskKey: Send + Sync { fn mask(&self, sample: &[u8; 16]) -> Result<[u8; 2], CryptoError>; }
+
+pub trait KxGroup: Send + Sync {
+    fn name(&self) -> NamedGroup;
+    /// Server side: take the client's share, return our share and the shared secret.
+    /// Validates lengths, points, the X25519 all-zero result and the ML-KEM
+    /// encapsulation key check (RFC 10024 §4.2, §4.3).
+    fn accept(&self, client_share: &[u8]) -> Result<(Vec<u8>, SharedSecret), KxError>;
+    /// Client side.
+    fn start(&self) -> Result<Box<dyn KxPending>, CryptoError>;
+}
+pub trait KxPending: Send { fn share(&self) -> &[u8]; fn finish(self: Box<Self>, server_share: &[u8]) -> Result<SharedSecret, KxError>; }
+
+pub trait SigningKey: Send + Sync + core::fmt::Debug {
+    fn schemes(&self) -> &[SignatureScheme];
+    fn sign(&self, scheme: SignatureScheme, message: &[u8]) -> Result<Vec<u8>, CryptoError>;
+}
+pub trait SignatureVerifier: Send + Sync {
+    fn verify(&self, scheme: SignatureScheme, spki: &[u8], message: &[u8], sig: &[u8]) -> Result<(), CryptoError>;
+}
+pub struct SharedSecret(Zeroizing<Vec<u8>>);
+
+#[cfg(feature = "aws-lc-rs")]
+pub mod aws_lc_rs { pub fn provider() -> Arc<dyn CryptoProvider>; }
+```
+
+The shape follows rustls's `CryptoProvider` (Apache-2.0/MIT/ISC), adapted to
+DTLS: the record number mask, the AEAD limits, and the hybrid groups. rustls's
+own traits are not reused directly; see open question Q4.
+
+aws-lc-rs coverage, to verify when the crate is written: AEAD (AES-GCM,
+ChaCha20-Poly1305), HKDF/HMAC, X25519, P-256 and P-384 ECDH, ECDSA and Ed25519
+signing and verification, ML-KEM-768 through `aws_lc_rs::kem`, and the record
+number mask through `aws_lc_rs::aead::quic::HeaderProtectionKey` (the same
+AES-ECB / ChaCha20 construction; its 5-byte mask covers the 1 or 2 sequence
+number bytes DTLS needs).
+
+**Error model.** `CryptoError` (opaque: `Unspecified`, `UnsupportedAlgorithm`,
+`BadKey`) and `KxError` (`BadShareLength`, `InvalidPublicKey` mapping to
+illegal_parameter, `DecapsulationFailed` mapping to internal_error per RFC
+10024 §4.2). No error says why an AEAD open failed.
+
+**Other providers.** `ring` has no ML-KEM, so a ring provider would offer the
+classical groups only. A RustCrypto provider (the `ml-kem`, `x25519-dalek`,
+`p256`, `p384`, `ed25519-dalek`, `aes-gcm` crates) is possible. Both are out
+of scope for this project at first, but the traits must not assume aws-lc-rs.
+
+### 3.7 `dtls13-record`
+
+**Responsibility.** Protect and deprotect records; track epochs, sequence
+numbers and the replay window; count AEAD usage. Knows nothing about handshake
+messages.
+
+**Pure or stateful.** Stateful (`RecordLayer` per connection). The replay window
+and sequence number reconstruction are pure functions on small values, tested
+alone.
+
+**Implements.**
+
+- DTLS 1.3: RFC 9147 §4 (AEAD additional data is the unified header before
+  record number encryption; the nonce uses the 64-bit sequence number without
+  the epoch), §4.2.1 (processing guidelines; sequence number and epoch must
+  not wrap), §4.2.2 (reconstructing sequence number and epoch), §4.2.3 (record
+  number encryption, `sn_key`, records shorter than 16 bytes of ciphertext
+  rejected), §4.5.1 (anti-replay; check after deprotection), §4.5.2
+  (invalid records are silently discarded), §4.5.3 (AEAD limits), §6.1 (epoch
+  values); RFC 8446 §5.2 (TLSInnerPlaintext, padding), §5.3 (per-record
+  nonce).
+- DTLS 1.2: RFC 6347 §4.1 (epoch and 48-bit sequence number), §4.1.2.6
+  (anti-replay), §4.1.2.7 (invalid records); RFC 5246 §6.2.3.3 (AEAD
+  additional data), RFC 5288 §3 (AES-GCM explicit nonce), RFC 7905 §2
+  (ChaCha20-Poly1305 nonce).
+- RFC 8449 §4 (record_size_limit: the largest plaintext we send).
+
+**API sketch.**
+
+```rust
+pub struct RecordLayer { /* version, read epochs (current and previous), write epoch, limits */ }
+impl RecordLayer {
+    pub fn new(version: Version, limits: RecordLimits) -> Self;
+    pub fn install_read(&mut self, epoch: u64, keys: EpochKeys);
+    pub fn install_write(&mut self, epoch: u64, keys: EpochKeys);
+    pub fn retire_read(&mut self, epoch: u64);
+    /// Deprotect in place. Returns the plaintext range inside `datagram`.
+    pub fn open(&mut self, datagram: &mut [u8], record: RecordSpan) -> Result<Opened, RecordError>;
+    /// Protect `payload` into `out`; returns bytes written.
+    pub fn seal(&mut self, content_type: ContentType, payload: &[u8], out: &mut [u8]) -> Result<usize, RecordError>;
+    /// Plaintext epoch-0 records (ClientHello, ServerHello, HRR, alerts before keys).
+    pub fn seal_plaintext(&mut self, content_type: ContentType, payload: &[u8], out: &mut [u8]) -> Result<usize, RecordError>;
+    pub fn usage(&self) -> Usage; // sealed and failed-auth counts for the current keys
+    pub fn needs_key_update(&self) -> bool;
+    pub fn max_plaintext(&self, mtu: usize) -> usize;
+}
+pub struct Opened { pub content_type: ContentType, pub epoch: u64, pub seq: u64, pub plaintext: core::ops::Range<usize> }
+pub struct EpochKeys { /* Box<dyn AeadKey>, iv, Box<dyn SnMaskKey> (1.3) or salt (1.2 GCM) */ }
+
+/// RFC 4303 §3.4.3 style sliding window, as RFC 9147 §4.5.1 asks.
+pub struct ReplayWindow<const BITS: usize = 128> { /* right edge, bitmap */ }
+impl<const BITS: usize> ReplayWindow<BITS> {
+    pub fn check(&self, seq: u64) -> ReplayCheck; // New, Duplicate, TooOld
+    pub fn accept(&mut self, seq: u64);           // only after successful deprotection
+}
+pub fn reconstruct_seq(next_expected: u64, wire: u16, wire_bits: u8) -> u64; // §4.2.2
+```
+
+**Error model.** `RecordError`: `Undecryptable` (any failure of deprotection,
+deliberately not detailed), `Replay`, `UnknownEpoch`, `TooShort`,
+`RecordOverflow` (maps to record_overflow), `SequenceExhausted`,
+`EpochExhausted`, `AuthFailureLimit` (the connection must close),
+`BufferTooSmall`. The handshake layer silently drops records for the first
+four, as RFC 9147 §4.5.2 recommends.
+
+### 3.8 `dtls13-fragment`
+
+**Responsibility.** Turn handshake messages into fragments that fit the path
+MTU, reassemble incoming fragments (in any order, with duplicates and
+overlaps), keep the current outgoing flight for retransmission, run the
+retransmission timer, and track which records to acknowledge (1.3) or which
+flight to resend (1.2).
+
+**Pure or stateful.** Stateful, but with no keys: it works on plaintext
+handshake bytes. `Fragmenter` is pure.
+
+**Implements.** RFC 9147 §5.2 (message_seq rules), §5.5 (fragmentation and
+reassembly; "DTLS implementations MUST be able to handle overlapping fragment
+ranges"; retransmitted bytes must not change), §5.7 (flights), §5.8.1 (the
+state machine: PREPARING, SENDING, WAITING, FINISHED), §5.8.2 (timer: 1 s
+initial, doubling, at least 60 s cap; 1.5 x RTT when measured), §5.8.3 (at most
+10 records per transmission), §7 (ACKs: which records to ACK, empty ACK, when
+to send), §7.2 (receiving ACKs: drop acknowledged fragments from the flight).
+RFC 6347 §4.2.3 (fragmentation), §4.2.4 and §4.2.4.1 (timeout and
+retransmission for 1.2, whole-flight resend).
+
+**API sketch.**
+
+```rust
+pub struct Reassembler { /* next expected message_seq, partial messages, byte accounting */ }
+impl Reassembler {
+    pub fn new(limits: ReassemblyLimits) -> Self;
+    /// Feed one fragment. Fragments for already-delivered messages are reported
+    /// as `Push::Old` (the peer retransmitted: we may need to resend our flight).
+    pub fn push(&mut self, frag: &HandshakeFragment<'_>) -> Result<Push, FragmentError>;
+    /// The next complete message, in message_seq order.
+    pub fn pop(&mut self) -> Option<HandshakeMessage>;
+    pub fn buffered_bytes(&self) -> usize;
+}
+pub struct ReassemblyLimits {
+    pub max_message_len: usize,     // per message, by type (ClientHello, Certificate, ...)
+    pub max_buffered_bytes: usize,  // all partial messages together
+    pub max_messages_ahead: u16,    // how far past next_seq we buffer
+}
+pub struct Fragmenter;
+impl Fragmenter {
+    pub fn fragments<'m>(msg: &'m HandshakeMessage, message_seq: u16, max_fragment: usize) -> impl Iterator<Item = FragmentRef<'m>>;
+}
+pub struct Flight { /* messages with epoch, acked byte ranges per message (1.3) */ }
+impl Flight {
+    pub fn push(&mut self, epoch: u64, msg: Arc<[u8]>); // shared buffers, e.g. one Certificate message for all sessions
+    pub fn on_ack(&mut self, acked: &[RecordNumber]);
+    pub fn next_records(&mut self, budget: &mut SendBudget) -> Option<OutgoingFragment<'_>>;
+    pub fn is_fully_acked(&self) -> bool;
+}
+pub struct RetransmitTimer { /* initial, max, current, deadline, retransmissions */ }
+impl RetransmitTimer {
+    pub fn arm(&mut self, now: Instant);
+    pub fn deadline(&self) -> Option<Instant>;
+    pub fn on_timeout(&mut self, now: Instant) -> TimerAction; // Retransmit or GiveUp
+    pub fn on_rtt_sample(&mut self, rtt: Duration);
+}
+pub struct AckTracker { /* received record numbers to acknowledge, bounded */ }
+```
+
+**Error model.** `FragmentError`: `MessageTooLarge { msg_type, len }`,
+`BufferLimit`, `InconsistentLength` (fragments of one message disagree on
+`length` or type; maps to illegal_parameter), `ConflictingBytes` (an overlap
+changes bytes already received; maps to illegal_parameter, RFC 9147 §5.5),
+`TooFarAhead`.
+
+### 3.9 `dtls13-cookie`
+
+**Responsibility.** Create and check stateless cookies bound to the client
+address, with rotating secrets, so the server can validate the client's address
+before allocating anything per client.
+
+**Pure or stateful.** Nearly pure: a `CookieKeys` value derives per-period keys
+from a master secret and caches the current and previous one. It can be shared
+read-only between threads; there is no shared mutable state to coordinate.
+
+**Implements.** RFC 9147 §5.1 (the cookie must be verifiable without per-client
+state; the hash of ClientHello1 must be recoverable; secret rotation with an
+overlap window; an invalid cookie aborts with illegal_parameter in 1.3), RFC
+8446 §4.2.2 (cookie extension, up to 2^16-1 bytes), RFC 6347 §4.2.1 (HVR cookie
+up to 255 bytes; bind version, random, session_id, cipher_suites and
+compression_methods; an invalid cookie SHOULD be treated like no cookie in
+1.2).
+
+**Design.**
+
+- Master secret: 32 random bytes from the provider at start, or supplied by the
+  user so that several server instances behind one address accept each other's
+  cookies.
+- Per-period key: `K_i = HKDF-Expand(master, "dtls13 cookie" || i, 32)` with
+  `i = unix_seconds / period`. Every thread and every instance derives the same
+  key with no coordination. Cookies from period `i` and `i - 1` are accepted.
+- Layout: `key_period_low (1) || issued_at (4, unix seconds) || payload ||
+  tag (16)`, with `tag = HMAC-SHA256(K_i, version || client address ||
+  key_period_low || issued_at || payload)[..16]`. A 128-bit tag is ample for an
+  online forgery attempt that must also arrive within the lifetime.
+- Lifetime: default 30 s, checked against `issued_at`; future timestamps beyond
+  a small skew are rejected.
+- Address binding: IP and port by default (rproxy keys sessions by both);
+  IP only as an option.
+- The 1.3 payload carries what the server needs to continue statelessly
+  (§5.1): the chosen cipher suite, the group requested in the HRR (or none),
+  and `Hash(ClientHello1)` (32 or 48 bytes). Total under 100 bytes.
+- The 1.2 payload is empty; instead the tagged data includes a hash of the
+  ClientHello fields RFC 6347 §4.2.1 lists. Total 21 bytes (1 + 4 + 16), well
+  under the 255-byte limit.
+
+**API sketch.**
+
+```rust
+pub struct CookieKeys { /* master, period, lifetime, cached (i, K_i) pairs */ }
+impl CookieKeys {
+    pub fn new(provider: &dyn CryptoProvider, config: CookieConfig) -> Result<Self, CookieError>;
+    pub fn with_master_secret(provider: &dyn CryptoProvider, master: [u8; 32], config: CookieConfig) -> Result<Self, CookieError>;
+    pub fn mint(&self, now: UnixTime, ctx: &CookieContext<'_>, payload: &[u8], out: &mut [u8]) -> Result<usize, CookieError>;
+    /// Returns the payload if the cookie is genuine, fresh and bound to this context.
+    pub fn verify<'c>(&self, now: UnixTime, ctx: &CookieContext<'_>, cookie: &'c [u8]) -> Result<&'c [u8], CookieError>;
+}
+pub struct CookieContext<'a> { pub version: ProtocolVersion, pub peer: &'a [u8] /* encoded address */, pub bound: &'a [u8] /* e.g. 1.2 hello fields hash */ }
+pub struct CookieConfig { pub period: Duration, pub lifetime: Duration, pub max_skew: Duration }
+```
+
+**Error model.** `CookieError`: `Malformed`, `BadTag`, `Expired`, `FromFuture`,
+`UnknownPeriod`, `BufferTooSmall`. Callers must not tell the peer which one
+happened.
+
+### 3.10 `dtls13-keys`
+
+**Responsibility.** Key derivation. The TLS 1.3 key schedule parameterized by
+the label prefix (so the same code is tested with RFC 8448's `"tls13 "` and
+used with DTLS's `"dtls13"`), traffic keys including `sn_key`, Finished,
+KeyUpdate secrets, exporters; the TLS 1.2 PRF, extended master secret and key
+block; the transcript hash, including the HelloRetryRequest `message_hash`
+replacement.
+
+**Pure or stateful.** Mostly pure functions; `Transcript` and `KeySchedule` are
+small state holders. All secrets zeroize on drop.
+
+**Implements.** RFC 9147 §5.9 (label prefix "dtls13", no trailing space), §4.2.3
+(`sn_key = HKDF-Expand-Label(Secret, "sn", "", key_length)`), §5.2 (1.3
+transcript excludes message_seq, fragment_offset and fragment_length), §5.1
+(ClientHello1 enters the transcript as `message_hash`); RFC 8446 §4.4.1, §4.4.4,
+§7.1, §7.2, §7.3, §7.5. RFC 5246 §5 (PRF), §6.3 (key block), §8.1; RFC 7627 §3
+and §4 (session hash, extended master secret); RFC 6347 §4.2.6 (1.2 transcript
+includes the DTLS header fields as if unfragmented, and excludes ClientHello1
+and HelloVerifyRequest).
+
+**API sketch.**
+
+```rust
+pub const DTLS13_PREFIX: &[u8] = b"dtls13";
+pub const TLS13_PREFIX: &[u8] = b"tls13 "; // tests only (RFC 8448)
+
+pub fn hkdf_expand_label(hkdf: &dyn Hkdf, prefix: &[u8], secret: &Secret, label: &[u8], context: &[u8], out: &mut [u8]) -> Result<(), KeyError>;
+
+pub struct KeySchedule { /* suite, prefix, current secret, stage */ }
+impl KeySchedule {
+    pub fn new(suite: &'static dyn Tls13Suite, prefix: &'static [u8]) -> Self;     // early secret, no PSK
+    pub fn into_handshake(self, shared: &SharedSecret, hello_hash: &[u8]) -> Result<HandshakeSecrets, KeyError>;
+    pub fn into_application(self, handshake_hash: &[u8]) -> Result<ApplicationSecrets, KeyError>;
+}
+pub struct TrafficKeys { pub key: Zeroizing<Vec<u8>>, pub iv: [u8; 12], pub sn_key: Zeroizing<Vec<u8>> }
+pub fn traffic_keys(suite: &dyn Tls13Suite, prefix: &[u8], secret: &Secret) -> Result<TrafficKeys, KeyError>;
+pub fn next_traffic_secret(suite: &dyn Tls13Suite, prefix: &[u8], secret: &Secret) -> Result<Secret, KeyError>; // "traffic upd"
+pub fn finished_verify_data(suite: &dyn Tls13Suite, prefix: &[u8], base: &Secret, transcript_hash: &[u8]) -> Result<Output, KeyError>;
+
+pub struct Transcript { /* running hash; buffers ClientHello1 until the suite is known */ }
+impl Transcript {
+    pub fn add(&mut self, msg_type: HandshakeType, body: &[u8]);
+    pub fn replace_with_message_hash(&mut self);       // RFC 8446 §4.4.1
+    pub fn from_message_hash(hash: &[u8], alg: HashAlgorithm) -> Self; // stateless HRR resume
+    pub fn current(&self) -> Output;
+}
+
+pub fn prf_tls12(hmac: &dyn Hmac, secret: &[u8], label: &[u8], seed: &[u8], out: &mut [u8]) -> Result<(), KeyError>;
+pub fn extended_master_secret(hmac: &dyn Hmac, pre_master: &[u8], session_hash: &[u8]) -> Result<Zeroizing<[u8; 48]>, KeyError>;
+pub fn key_block_tls12(/* ... */) -> Result<Tls12Keys, KeyError>;
+```
+
+**Error model.** `KeyError`: `OutputTooLong`, `UnsupportedHash`, `Crypto`.
+These are internal_error if they ever happen; none depends on peer input.
+
+### 3.11 `dtls13-cert`
+
+**Responsibility.** Choose the server's certificate and key for a ClientHello;
+verify client certificates (and, later, server certificates on the client
+side). Defines the traits; provides a default verifier on rustls-webpki behind
+the `webpki` feature (default).
+
+**Pure or stateful.** Stateless traits; implementations hold immutable
+configuration (roots, chains).
+
+**Implements.** RFC 8446 §4.2.3 (signature_algorithms and
+signature_algorithms_cert), §4.2.4 (certificate_authorities), §4.3.2
+(CertificateRequest), §4.4.2 (Certificate), §4.4.3 (CertificateVerify content:
+64 spaces, context string, 0x00, transcript hash); RFC 5246 §7.4.4, §7.4.8
+(1.2 CertificateRequest and CertificateVerify); RFC 8422 §5.1.3 (Ed25519 in
+1.2). See §6 of this document.
+
+**API sketch.**
+
+```rust
+pub struct CertifiedKey {
+    pub chain: Vec<CertificateDer<'static>>,
+    pub key: Arc<dyn SigningKey>,
+    // The encoded Certificate message body is built once and shared by all sessions.
+}
+pub trait ResolvesServerCert: Send + Sync + core::fmt::Debug {
+    fn resolve(&self, hello: &ClientHelloInfo<'_>) -> Option<Arc<CertifiedKey>>;
+}
+pub struct ClientHelloInfo<'a> { pub server_name: Option<&'a str>, pub alpn: &'a [&'a [u8]], pub signature_schemes: &'a [SignatureScheme], pub version: Version }
+
+pub trait ClientCertVerifier: Send + Sync + core::fmt::Debug {
+    fn offer_client_auth(&self) -> bool { true }
+    fn client_auth_mandatory(&self) -> bool;
+    fn root_hint_subjects(&self) -> &[DistinguishedName];
+    fn verify_client_cert(&self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], now: UnixTime) -> Result<ClientCertVerified, CertError>;
+    fn verify_signature(&self, version: Version, message: &[u8], cert: &CertificateDer<'_>, scheme: SignatureScheme, sig: &[u8]) -> Result<(), CertError>;
+    fn supported_schemes(&self) -> &[SignatureScheme];
+}
+#[cfg(feature = "webpki")]
+pub struct WebPkiClientVerifier { /* roots, CRLs, mandatory flag, provider */ }
+pub trait ServerCertVerifier: Send + Sync + core::fmt::Debug { /* client side, later */ }
+```
+
+**Error model.** `CertError`: `BadEncoding`, `UnknownIssuer`, `Expired`,
+`NotValidYet`, `Revoked`, `BadSignature`, `UnsupportedSignatureScheme`,
+`NotValidForName`, `Other(Arc<dyn std::error::Error + Send + Sync>)`, each
+mapped to the alert RFC 8446 §6.2 names (bad_certificate, unknown_ca,
+certificate_expired, certificate_revoked, decrypt_error, ...).
+
+### 3.12 `dtls13-handshake`
+
+**Responsibility.** The sans-I/O handshake state machines, the stateless
+acceptor, and the connection object users drive. It composes the other crates
+and owns the protocol logic: version and parameter negotiation, HRR/HVR,
+flights, key installation, ACKs, KeyUpdate, alerts, close.
+
+**Pure or stateful.** Stateful. Every input is a method call with `now`; every
+output is polled. No clock, no sockets, no threads, no async.
+
+**Implements.** RFC 9147 §5 (all of it), §6, §7, §8, §10, §11; RFC 8446 §2,
+§4.1, §4.2, §4.3, §4.4, §4.6.3, §6, §9.2 (mandatory extensions), §9.3; RFC
+6347 §4.2; RFC 5246 §7.4; RFC 8422 §5; RFC 7627 §5.2; RFC 6066 §3; RFC 7301
+§3.2; RFC 8449 §4; RFC 10024 §4. Details in §4 and §5 of this document.
+
+**API sketch.** See §4.
+
+**Error model.**
+
+```rust
+#[non_exhaustive]
+pub enum Error {
+    /// The peer sent something wrong; we sent (or would send) this alert.
+    PeerMisbehaved { alert: AlertDescription, reason: &'static str },
+    /// The peer sent a fatal alert.
+    AlertReceived(AlertDescription),
+    HandshakeTimeout,
+    Certificate(CertError),
+    NoCommonParameters(&'static str), // handshake_failure / protocol_version / no_application_protocol
+    MemoryLimit,                      // a configured bound would be exceeded
+    Closed,
+    Config(&'static str),
+    Crypto(CryptoError),
+}
+impl std::error::Error for Error {}
+```
+
+A record that fails deprotection, a replay or a datagram from the wrong epoch is
+**not** an error: it is dropped and counted (`Connection::stats()`), as RFC 9147
+§4.5.2 recommends.
+
+### 3.13 `dtls13` (facade)
+
+Re-exports the pieces so a user can depend on `dtls13` alone. Users who only
+need one part (for example the codec in a sniffer or a proxy) depend on that
+crate directly.
+
+| Feature | Default | Turns on |
+|---|---|---|
+| `server` | yes | `dtls13::server` (Acceptor, ServerConfig, ServerConnection) |
+| `client` | no | `dtls13::client` (later milestone) |
+| `dtls12` | yes | DTLS 1.2 support in the state machines |
+| `mlkem` | yes | the hybrid groups (X25519MLKEM768 first) |
+| `aws-lc-rs` | yes | the default crypto provider |
+| `webpki` | yes | `WebPkiClientVerifier` (and the server verifier for the client) |
+| `std` | yes | reserved: `no_std` is not a goal now (Q7) |
+
+Modules: `dtls13::codec`, `dtls13::crypto`, `dtls13::cert`, `dtls13::server`,
+`dtls13::client`, and the common types (`Event`, `Error`, `Config` types) at
+the root.
+
+---
+
+## 4. The sans-I/O API
+
+### 4.1 Choice: per-peer connections plus a stateless acceptor
+
+Two shapes were considered:
+
+- **A. One `Endpoint` that multiplexes every peer on a socket.** It owns the
+  session table and returns `(address, datagram)` pairs.
+- **B. A per-peer `ServerConnection` state machine, plus a shared stateless
+  `Acceptor` that answers new clients and hands out a connection only after the
+  client's address is validated.** The user owns the table from address (or,
+  later, connection ID) to connection.
+
+**Decision: B.** Reasons, from rproxy's needs:
+
+1. **rproxy already owns the session table** and its admission policy: per-port
+   and per-prefix caps (/24 and /48), eviction of sessions that have not
+   finished their handshake, SNI slots, a newer handshake replacing an older one
+   from the same network, metrics, and one tokio task per session. An endpoint
+   that owns the table would duplicate all of that or fight it.
+2. **Routing happens before a session exists.** rproxy reads the server name
+   from the first datagrams to pick a rule. The acceptor exposes the parsed
+   ClientHello (SNI, ALPN, versions) and lets the user choose the configuration
+   per ClientHello.
+3. **Stateless validation first (rproxy #383).** The acceptor holds no
+   per-client state (except the bounded pool for fragmented ClientHellos, §5.4)
+   and allocates a `ServerConnection` only for a ClientHello with a valid
+   cookie. That is exactly the step rproxy cannot do with the `dtls` crate
+   today.
+4. **Threads.** Connections are independent `Send` values. They can live on
+   different threads or tasks with no locks. The acceptor is `Sync` and is
+   shared by all receive loops; its cookie keys are derived, not mutated (§3.9).
+5. **Generality.** Applications that want the simple shape can wrap B in a small
+   `HashMap<SocketAddr, ServerConnection>` (the echo example does this in a few
+   lines). The reverse wrapping, B out of A, would not be possible.
+
+A ready-made `Endpoint` built on B may be added to the facade later for users
+who want it (Q8). It would not change the crates below it.
+
+### 4.2 Types
+
+```rust
+pub struct ServerConfig { /* versions, suites, groups (in preference order), cert resolver,
+                             client cert verifier, ALPN, limits, timers, cookie policy, provider */ }
+impl ServerConfig {
+    pub fn builder() -> ServerConfigBuilder;                                  // default provider (feature aws-lc-rs)
+    pub fn builder_with_provider(p: Arc<dyn CryptoProvider>) -> ServerConfigBuilder;
+}
+
+pub struct Acceptor { /* cookie keys, config chooser, time provider, pending-hello pool */ }
+impl Acceptor {
+    pub fn new(chooser: Arc<dyn ChooseConfig>, cookie: CookiePolicy) -> Result<Self, Error>;
+    /// Is this datagram the start of a new association (an epoch-0 ClientHello)?
+    /// Cheap, no allocation; lets the user route before any lookup work.
+    pub fn is_client_hello(datagram: &[u8]) -> bool;
+    /// Handle a datagram from an address that has no connection (or a new
+    /// ClientHello from one that has, RFC 9147 §5.11).
+    pub fn accept(&mut self, now: Instant, peer: &PeerAddr, datagram: &[u8], out: &mut [u8]) -> Accept;
+}
+pub enum Accept {
+    /// Send `out[..len]` to the peer (HelloRetryRequest or HelloVerifyRequest). No state kept.
+    Reply(usize),
+    /// A fragment of a ClientHello was buffered in the bounded pool.
+    Pending,
+    /// Address validated: a new connection, which already processed the ClientHello.
+    /// `hello` is what routing needs (SNI, ALPN).
+    New { conn: Box<ServerConnection>, hello: AcceptedHello },
+    /// Dropped; the reason is for metrics only.
+    Drop(DropReason),
+}
+pub trait ChooseConfig: Send + Sync {
+    /// Pick (or refuse) the configuration for this ClientHello, e.g. by SNI.
+    fn choose(&self, hello: &ClientHelloInfo<'_>) -> Option<Arc<ServerConfig>>;
+}
+pub enum CookiePolicy { Always(CookieKeys), Never /* only where amplification is not a concern, RFC 9147 §5.1 */ }
+
+pub struct ServerConnection { /* RecordLayer, Reassembler, Flight, timers, state */ }
+impl ServerConnection {
+    pub fn handle_datagram(&mut self, now: Instant, datagram: &mut [u8]) -> Incoming<'_>;
+    pub fn poll_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize>;
+    pub fn poll_timeout(&self) -> Option<Instant>;
+    pub fn handle_timeout(&mut self, now: Instant);
+    pub fn poll_event(&mut self) -> Option<Event>;
+    /// Seal application data straight into `out` (one datagram). No internal queue.
+    pub fn send(&mut self, now: Instant, data: &[u8], out: &mut [u8]) -> Result<usize, Error>;
+    pub fn close(&mut self, now: Instant);              // queues close_notify
+    pub fn is_handshaking(&self) -> bool;
+    pub fn is_closed(&self) -> bool;
+    pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]>;
+    pub fn server_name(&self) -> Option<&str>;
+    pub fn alpn(&self) -> Option<&[u8]>;
+    pub fn negotiated(&self) -> Option<Negotiated>;     // version, suite, group, signature scheme
+    pub fn export_keying_material(&self, out: &mut [u8], label: &[u8], context: Option<&[u8]>) -> Result<(), Error>;
+    pub fn key_update(&mut self, request_peer: bool) -> Result<(), Error>;
+    pub fn memory_usage(&self) -> usize;
+    pub fn stats(&self) -> Stats;
+}
+/// Decrypted application data, in place inside the caller's datagram buffer.
+pub struct Incoming<'a> { /* iterator over &'a [u8] slices; then the call is done */ }
+pub enum Event {
+    HandshakeComplete,
+    PeerClosed,                          // close_notify received
+    Failed(Error),                       // the connection is dead; drain poll_transmit (it may hold an alert)
+    KeyUpdated { epoch: u64 },
+    NewAssociationRequested,             // an epoch-0 ClientHello arrived on this address (§5.11)
+}
+```
+
+Time comes in as `std::time::Instant`. Wall-clock time (certificate validity,
+cookie timestamps) comes from a `TimeProvider` trait object in the
+configuration, defaulting to `SystemTime::now()`; tests and the simulator
+replace it. Randomness comes from the crypto provider.
+
+### 4.3 How rproxy drives it
+
+```rust
+// One receive loop per socket (or per shard with SO_REUSEPORT).
+let acceptor = Acceptor::new(chooser, CookiePolicy::Always(cookie_keys))?; // per loop; cookie keys shared
+loop {
+    let (len, peer) = socket.recv_from(&mut buf).await?;
+    let datagram = &mut buf[..len];
+
+    match sessions.get(&peer) {
+        // RFC 9147 §5.11: a new epoch-0 ClientHello on a known address goes to the
+        // acceptor; the old session stays until the new one is validated.
+        Some(s) if !Acceptor::is_client_hello(datagram) => s.tx.send(datagram.to_vec()), // to the session task
+        _ => match acceptor.accept(Instant::now(), &peer.into(), datagram, &mut out) {
+            Accept::Reply(n) => socket.send_to(&out[..n], peer).await?,   // HRR / HVR, stateless
+            Accept::Pending | Accept::Drop(_) => {}                        // metrics
+            Accept::New { conn, hello } => {
+                let rule = rules.by_server_name(hello.server_name());       // routing
+                if admission.allows(peer, &rule) {                         // rproxy's caps and eviction
+                    sessions.insert(peer, spawn_session(conn, peer, rule));
+                }
+            }
+        },
+    }
+}
+
+// One task per session.
+async fn session(mut conn: Box<ServerConnection>, mut rx: Receiver<Vec<u8>>, backend: Backend) {
+    loop {
+        while let Some(n) = conn.poll_transmit(Instant::now(), &mut out) { socket.send_to(&out[..n], peer).await; }
+        while let Some(ev) = conn.poll_event() {
+            match ev {
+                Event::HandshakeComplete => verify_policy(conn.peer_certificates()),
+                Event::PeerClosed | Event::Failed(_) => return close(conn).await,
+                _ => {}
+            }
+        }
+        let deadline = conn.poll_timeout();
+        tokio::select! {
+            Some(mut d) = rx.recv() => for data in conn.handle_datagram(Instant::now(), &mut d) { backend.send(data).await },
+            Ok(n) = backend.recv(&mut bbuf) => { let m = conn.send(Instant::now(), &bbuf[..n], &mut out)?; socket.send_to(&out[..m], peer).await; }
+            _ = sleep_until_opt(deadline) => conn.handle_timeout(Instant::now()),
+        }
+    }
+}
+```
+
+What this gives rproxy: no per-client allocation before the cookie round trip,
+SNI routing from the validated ClientHello, client certificates and the
+negotiated parameters from the connection, a hard memory bound per session
+(`ServerConfig::limits`, checked by `memory_usage()`), and application data
+decrypted in place with no extra copy. The backend side (DTLS again) will use
+`ClientConnection` with the same shape.
+
+### 4.4 The echo example
+
+`examples/echo_server.rs` in the facade (milestone M9): a `std::net::UdpSocket`
+loop, a `HashMap<SocketAddr, ServerConnection>`, `set_read_timeout` driven by
+the earliest `poll_timeout()`, and every application datagram sent back. It is
+also the smallest test that the public API is usable without tokio.
+
+---
+
+## 5. Security design
+
+### 5.1 Stateless cookies and address validation
+
+- The acceptor answers every ClientHello without a valid cookie with a
+  HelloRetryRequest (1.3) or HelloVerifyRequest (1.2) and keeps nothing. RFC
+  9147 §5.1 says servers SHOULD do the cookie exchange; `CookiePolicy::Always`
+  is the default.
+- For 1.3, the cookie carries `Hash(ClientHello1)`, the cipher suite and the
+  group requested in the HRR, so the server can rebuild the transcript
+  (`message_hash` of ClientHello1, then the HRR bytes, which are a
+  deterministic function of the cookie content) when ClientHello2 arrives
+  (RFC 9147 §5.1, RFC 8446 §4.4.1).
+- For 1.2, the cookie binds the ClientHello fields named in RFC 6347 §4.2.1, and
+  the transcript simply starts at ClientHello2 (RFC 6347 §4.2.6).
+- The HMAC covers the client's IP and port. A cookie seen by an off-path
+  attacker cannot be replayed from another address; a cookie is accepted only
+  within its lifetime (30 s default) and two key periods.
+- An invalid cookie: 1.3 aborts with illegal_parameter (RFC 9147 §5.1, MUST);
+  1.2 treats it as no cookie and sends a fresh HVR (RFC 6347 §4.2.1, SHOULD).
+  Both replies are smaller than the ClientHello that caused them.
+- Record sequence numbers: in 1.2, the HVR and the first ServerHello reuse the
+  ClientHello's record sequence number (RFC 6347 §4.2.1). For 1.3 after a
+  stateless HRR, the equivalent rule is **to verify** (it matters for interop;
+  check RFC 9147 text and OpenSSL 4.1 behaviour).
+- The HRR also carries the group choice (§7): if the client did not send a share
+  for our preferred common group, the cookie round trip asks for it at no extra
+  cost.
+
+### 5.2 Anti-amplification
+
+- Before address validation, the server sends at most three times the bytes it
+  received from that address (RFC 9147 §5.1, SHOULD). With cookies on, the only
+  pre-validation replies are HRR, HVR and the illegal_parameter alert, all
+  smaller than the ClientHello; a test asserts reply size < request size for
+  every pre-validation path.
+- With `CookiePolicy::Never`, the connection keeps a send budget of 3 x bytes
+  received until the handshake completes, and stalls (waits for more client
+  datagrams or the timer) when the budget runs out.
+- No alert is sent in reply to a record that fails deprotection (RFC 9147
+  §4.5.2).
+
+### 5.3 Replay window
+
+- One window per epoch (RFC 9147 §4.5.1), 128 records wide by default
+  (configurable as a const generic), right edge = highest authenticated
+  sequence number.
+- The check happens after deprotection, so a failed record does not move the
+  window and the discard is not a timing oracle (RFC 9147 §4.5.1).
+- Property tests (§9) check the invariants: no sequence number is accepted
+  twice; anything left of the window is refused; acceptance does not depend on
+  arrival order within the window.
+
+### 5.4 Memory bounds
+
+Every buffer that grows with peer input has a limit in `ServerConfig::limits`,
+and `memory_usage()` reports the sum. Defaults (to tune with measurements):
+
+| Bound | Default | Why |
+|---|---|---|
+| ClientHello size | 8 KiB | A hybrid ClientHello is around 1.4 KB; two hybrid shares about 2.7 KB |
+| Other handshake messages from the client | 16 KiB (Certificate), 1 KiB (others) | Client certificate chains are the only large message |
+| Reassembly buffer per connection | 24 KiB | One flight; messages more than 4 ahead of `next_seq` are dropped |
+| Pending ClientHello pool (acceptor, before validation) | 2 fragments and 8 KiB per address, 1 MiB in total, 2 s lifetime, oldest evicted first | Fragmented hybrid ClientHellos (§7) must be reassembled before the cookie can be computed or checked |
+| Outgoing flight | Shared `Arc` for the Certificate message; per-connection bytes only for ServerHello, EncryptedExtensions, CertificateVerify, Finished (about 1.5 KB with a hybrid share) | |
+| ACK tracker | 64 record numbers | ACKs are best effort (RFC 9147 §7) |
+| Epochs kept for reading | 2 (current and previous) | RFC 9147 §8 requires keeping pre-update keys only until the new ones are used |
+
+Targets: under 32 KiB per connection at the peak of a handshake with default
+limits, under 4 KiB once established (keys, two replay windows, counters). A
+test sums `memory_usage()` and also measures real heap use with a counting
+global allocator. The user's own session cap times the per-session bound gives
+the global bound; the acceptor's pool has its own global cap.
+
+### 5.5 Timeouts and retransmission limits
+
+- Timer per RFC 9147 §5.8.2 (1.2: RFC 6347 §4.2.4.1): 1 s initial, doubling,
+  capped at 60 s by default; configurable (rproxy may want a shorter cap). 1.5 x
+  RTT once an RTT sample exists; reset to the initial value after 10 x timer of
+  idleness.
+- Maximum 7 retransmissions of a flight (configurable), and an overall handshake
+  deadline (default 30 s, configurable) after which the connection fails with
+  `HandshakeTimeout`.
+- At most 10 records per transmission burst (RFC 9147 §5.8.3).
+- A peer that keeps retransmitting its flight triggers at most one resend of our
+  flight per timer period, so the peer cannot make us an amplifier after
+  validation either.
+- 1.3: the final client flight is acknowledged with an ACK, and the server
+  leaves the handshake state when the client's Finished verifies. 1.2: the
+  server keeps its last flight until a timer passes, to answer a retransmitted
+  client Finished (RFC 6347 §4.2.4).
+- RFC 9147 §5.11: an epoch-0 ClientHello on an address with a live connection
+  goes through the acceptor; the old connection is dropped only when the new one
+  is validated (cookie) or completes, which the API exposes as
+  `Event::NewAssociationRequested` plus the user's replace step.
+
+### 5.6 Constant time and secrets
+
+Handled by the primitives (aws-lc-rs): AEAD tag checks, HMAC, ECDH, ECDSA and
+Ed25519, ML-KEM decapsulation (implicit rejection per FIPS 203).
+
+The protocol code must not branch on secrets:
+
+- Finished verify_data and cookie tags are compared with the provider's
+  constant-time comparison (`ct_eq`), never `==`.
+- DTLS 1.3 inner plaintext padding: the content type is found by scanning the
+  decrypted record from the end, only within the AEAD output, and an all-zero
+  plaintext is an unexpected_message error (RFC 8446 §5.4). The scan time
+  depends on the padding length; padding is not treated as a secret (RFC 8446
+  §5.4 leaves padding policy to the application).
+- Record deprotection failures all return the same error and take the same
+  path (silently dropped), whatever the cause.
+- No RSA and no CBC: no padding oracles to defend.
+- Secrets (traffic secrets, keys, the cookie master secret, the 1.2 pre-master
+  and master secrets, shared secrets) are `Zeroizing` and never in `Debug`
+  output or errors.
+- What is public and may be branched on: lengths, record numbers after
+  deprotection, message types, the negotiated parameters.
+
+### 5.7 Alerts
+
+- Fatal alerts are sent once (alerts are not retransmitted, RFC 9147 §5.10),
+  protected under the current epoch when keys exist, plaintext otherwise. A new
+  alert is generated if the offending message is received again.
+- No alerts for records that fail deprotection or for anything received before
+  address validation, except the illegal_parameter that RFC 9147 §5.1 requires
+  for a bad 1.3 cookie.
+- Records after a valid close_notify's epoch and sequence number are ignored
+  (RFC 9147 §5.10).
+- Received warning-level alerts in 1.2 other than close_notify and
+  no_renegotiation are ignored; in 1.3 all alerts except close_notify and
+  user_canceled are fatal (RFC 8446 §6).
+- A peer that persistently sends bad messages is disconnected (RFC 9147 §5.10).
+
+### 5.8 Key update and epoch limits
+
+- Per-key counters of sealed records and of records that failed authentication
+  (RFC 9147 §4.5.3 MUST count failures).
+- Limits per suite: AES-GCM sealing limit 2^24.5 full-size records (RFC 8446
+  §5.5); ChaCha20-Poly1305 none below the 48-bit sequence space; failed
+  authentication 2^36 for both (RFC 9147 §4.5.3). We start a KeyUpdate well
+  before the sealing limit (default at 2^23 records) and with
+  `update_requested` before the failure limit; we close if a limit is reached
+  anyway.
+- KeyUpdate per RFC 9147 §8: no new keys and no second KeyUpdate until the
+  previous one is acknowledged; the old read keys are kept until a record
+  decrypts with the new ones.
+- Epochs never wrap (RFC 9147 §4.2.1, §6.1): the connection fails instead.
+  Sequence numbers never wrap: KeyUpdate first, failure if impossible.
+- A peer's KeyUpdates are rate-limited (one in flight; a configurable maximum
+  rate), because each one costs HKDF work.
+- DTLS 1.2 has no key update: the connection is closed before a sequence number
+  or AEAD limit is reached.
+
+### 5.9 Downgrade protection
+
+- When both versions are enabled and a client offers DTLS 1.3 in
+  supported_versions, the server picks 1.3.
+- When the server negotiates 1.2 while it supports 1.3, the last 8 bytes of
+  ServerHello.random are `44 4F 57 4E 47 52 44 01` (RFC 8446 §4.1.3, applied
+  to DTLS by RFC 9147 §5.3 and §13).
+- The client (later) checks the sentinel and aborts with illegal_parameter.
+- A 1.3 ClientHello with a non-empty legacy_cookie is refused with
+  illegal_parameter (RFC 9147 §5.3).
+- DTLS 1.2 requires extended master secret by default (RFC 7627; RFC 9846
+  §9.3 for the updated TLS 1.2 requirements, to verify in detail).
+
+---
+
+## 6. Certificates
+
+**Server certificates** are supplied by the user: a DER chain and a private key
+(PKCS#8, or SEC1 for EC keys) loaded through the crypto provider into an
+`Arc<dyn SigningKey>`. ECDSA P-256 (ecdsa_secp256r1_sha256), ECDSA P-384
+(ecdsa_secp384r1_sha384) and Ed25519 (ed25519). A `ResolvesServerCert`
+chooses the `CertifiedKey` per ClientHello (by SNI and by the signature schemes
+the client offers). A simple resolver for one certificate and an SNI map are
+provided. The Certificate message body is encoded once per `CertifiedKey` and
+shared, which keeps per-session memory down.
+
+**Client certificates** are optional. `ClientCertVerifier` decides whether to
+request one, whether it is mandatory, which CA names to hint, and how to verify
+the chain and the CertificateVerify signature. The default
+`WebPkiClientVerifier` uses **rustls-webpki** (ISC) with roots in
+`rustls-pki-types` (MIT/Apache-2.0) types, optional CRLs, and the
+signature algorithms of the configured provider. After the handshake, the
+verified chain is available from `peer_certificates()` so the application can
+apply its own policy (rproxy logs the client CN and checks it against the
+rule).
+
+**Server certificate verification** on the client side (later) gets a
+`ServerCertVerifier` trait with a webpki default, using the server name from
+the configuration.
+
+Why rustls-webpki: maintained by the rustls project, permissively licensed,
+used widely, and already uses `rustls-pki-types`, whose types are the common
+currency in the Rust TLS ecosystem. It does path building and name checks;
+the provider trait supplies the signature verification algorithms.
+
+---
+
+## 7. Hybrid ML-KEM key exchange
+
+### 7.1 Sizes (RFC 10024 §4)
+
+| Group | Client share | Server share | Shared secret | Order |
+|---|---|---|---|---|
+| X25519MLKEM768 (0x11EC) | 1216 = 1184 (ML-KEM ek) + 32 (X25519) | 1120 = 1088 (ML-KEM ct) + 32 | 64 = ML-KEM ss + X25519 ss | ML-KEM first |
+| SecP256r1MLKEM768 (0x11EB) | 1249 = 65 + 1184 | 1153 = 65 + 1088 | 64 = ECDHE + ML-KEM | ECDHE first |
+| SecP384r1MLKEM1024 (0x11ED) | 1665 = 97 + 1568 | 1665 = 97 + 1568 | 80 = ECDHE + ML-KEM | ECDHE first |
+
+The server must run the FIPS 203 §7.2 encapsulation key check and abort with
+illegal_parameter on failure, and must apply the X25519 all-zero check (RFC
+10024 §4.2, §4.3). The first milestone implements X25519MLKEM768; the other two
+are cheap to add once the provider supports them (aws-lc-rs ML-KEM-1024
+support to verify).
+
+### 7.2 ClientHello fragmentation
+
+A ClientHello with an X25519MLKEM768 share and an X25519 share is around 1.4 KB
+(estimate: 1216 + 36 bytes of shares plus about 150 to 250 bytes of other
+fields and extensions, plus 25 bytes of DTLS headers). That exceeds the 1200
+bytes many stacks assume as a safe datagram size, so clients often fragment it
+across two records and two datagrams (RFC 9147 §5.5). Consequences for the
+server:
+
+- The ClientHello must be reassembled **before** the cookie can be computed
+  (1.3 needs `Hash(ClientHello1)`) or checked (the cookie extension can be in
+  any fragment). This is the one place where state precedes validation, so it
+  gets its own bounded pool in the acceptor (§5.4): per-address and global byte
+  caps, a short lifetime, oldest-first eviction, and no reply of any kind until
+  the hello is complete. A spoofer can occupy the pool but cannot grow it, and
+  legitimate unfragmented hellos never touch it.
+- Fragments must be consistent (same type and length; overlaps with identical
+  bytes only).
+- The acceptor's reply to a fragmented ClientHello1 is still one small HRR.
+
+### 7.3 HelloRetryRequest interplay
+
+- The cookie HRR is sent anyway with the default policy. If the client offered
+  X25519MLKEM768 in supported_groups but sent a key share only for X25519 (a
+  common way for clients to keep the first ClientHello small), the server puts
+  `key_share(selected_group = X25519MLKEM768)` in the same HRR. The client then
+  sends ClientHello2 with only the hybrid share. No extra round trip.
+- RFC 8446 §4.1.4: the HRR must not select a group the client already sent a
+  share for, and must change something. With a cookie the HRR always changes
+  something (the cookie), so when the client's existing share is acceptable the
+  HRR has the cookie only.
+- Without a cookie exchange (`CookiePolicy::Never`), the server uses a share the
+  client sent for any acceptable group rather than paying an extra round trip,
+  unless `require_post_quantum` is set, in which case it sends an HRR for the
+  hybrid group or fails with handshake_failure if the client does not support
+  it.
+- ClientHello2 after an HRR with a key_share has one share, so it is smaller;
+  after a cookie-only HRR it repeats the same shares (and is fragmented the same
+  way).
+- RFC 8446 §4.1.4: a second HRR in the same connection is a protocol error; the
+  server never sends one (the stateless design makes this structural: an
+  acceptor that gets a valid cookie never replies with HRR).
+
+### 7.4 Group preference
+
+Default server preference, applied to the groups both sides support:
+
+1. X25519MLKEM768 (with the `mlkem` feature)
+2. X25519
+3. secp256r1
+4. secp384r1
+
+The server picks by its own preference, not the client's order (configurable).
+SecP256r1MLKEM768 and SecP384r1MLKEM1024 can be enabled when implemented.
+X25519MLKEM768 is DTLS-OK per the IANA registry (RFC 10024 §7.1), so DTLS 1.3
+uses it like TLS 1.3. DTLS 1.2 never uses hybrid groups (they are TLS 1.3-only
+named groups).
+
+### 7.5 Server flight size
+
+ServerHello with a 1120-byte share, plus EncryptedExtensions, Certificate (an
+EC chain is typically 1 to 2 KB), CertificateVerify and Finished: about 3 to 4
+KB, i.e. 3 or 4 datagrams. With cookies on, the address is already validated,
+so the 3x limit does not apply. With `CookiePolicy::Never`, a 1.4 KB ClientHello
+gives a 4.2 KB budget, which normally suffices; otherwise the flight waits.
+
+---
+
+## 8. Library hygiene
+
+- **Publishing.** Every crate in §3.1 marked "yes" is published under the
+  `dtls13-` prefix. Until the first release, `publish = false` guards against
+  accidents. Path dependencies between crates also carry a version so they can
+  be published.
+- **Semver.** 0.x until the server and client APIs have been used by rproxy and
+  one other user. In 0.x, a breaking change bumps the minor version and
+  anything else bumps the patch. All crates are released together with the
+  same version number (lockstep), so users of the facade never mix versions
+  (Q3). After 1.0, normal semver; `#[non_exhaustive]` on public enums and
+  config structs keeps additions non-breaking.
+- **MSRV: Rust 1.85** (`rust-version` in the workspace, edition 2024). Chosen
+  because rustls-webpki 0.103 requires 1.85 and edition 2024 needs it.
+  Tested by the `msrv` CI job (library code; dev-dependencies such as proptest
+  may need newer). Raising the MSRV is a minor-version change, done only to a
+  release that is at least six months old, and noted in the changelog.
+  Resolver 3 keeps `Cargo.lock` on dependency versions that support the MSRV.
+- **No toolchain pin.** There is no `rust-toolchain.toml`: a library should
+  build with any stable compiler at or above its MSRV, and CI tests both ends
+  (latest stable for fmt, clippy, test and doc; the MSRV for `msrv`). The cost
+  is that a new stable clippy can fail CI on unchanged code; those lints are
+  fixed when they appear.
+- **Lints.** `#![forbid(unsafe_code)]` in every crate (no exception is
+  expected; the provider crate's FFI lives inside aws-lc-rs).
+  `#![deny(missing_docs)]` for public items. Clippy with `-D warnings` in CI.
+- **docs.rs.** `[package.metadata.docs.rs] all-features = true`,
+  `rustdoc-args = ["--cfg", "docsrs"]`, and `doc(cfg(...))` on feature-gated
+  items so docs.rs shows which feature enables what.
+- **Errors** implement `std::error::Error`, `Display`, `Debug`, `Send`, `Sync`
+  (§3.4).
+- **No runtime dependencies** in the core: no tokio, no async, no logging
+  crate. An optional `dtls13-tokio` adapter may come later as its own crate.
+- **No rproxy types** anywhere. rproxy is a user like any other.
+- **Examples** under `crates/dtls13/examples/`: `echo_server.rs` (std
+  `UdpSocket` loop), later `echo_client.rs`.
+- **Changelog.** Each published crate has a `CHANGELOG.md` in the Keep a
+  Changelog format, with an "Unreleased" section updated in the same pull
+  request as the change (added, changed, fixed, security). Releases move
+  "Unreleased" under the version and date.
+
+---
+
+## 9. Test plan
+
+The owner allows thick test coverage. The plan below is deliberately broad.
+
+### 9.1 Per crate
+
+**dtls13-codec**
+
+- Unit tests for every structure against hand-written byte strings taken from
+  the RFC figures (e.g. RFC 9147 Figure 4 header variants, RFC 8448 message
+  bytes).
+- proptest: `decode(encode(x)) == x` for every type with an `Arbitrary`
+  implementation; `encode(decode(b)) == b` for every `b` that decodes
+  (canonical encoding); decoding never panics on arbitrary bytes; decoding a
+  truncated valid message always fails with `Truncated`; extensions in any
+  order decode the same; duplicate extensions always fail.
+- Every length field: the minimum, maximum, maximum + 1, and lengths that
+  overrun the enclosing structure.
+- GREASE values (RFC 8701) in every list round-trip and are ignored by the
+  consumers.
+- Demultiplexing table (RFC 9147 §4.1): every first-byte value 0 to 255 maps to
+  the documented outcome.
+- Unified header: all 8 combinations of C, S, L with epoch bits.
+
+**dtls13-crypto**
+
+- The provider passes a conformance suite run against any `CryptoProvider`
+  (so a future ring or RustCrypto provider runs the same tests): AEAD
+  round-trip and tamper detection (every bit of tag, ciphertext and AAD),
+  HKDF against RFC 5869 Appendix A vectors, HMAC against RFC 4231 vectors,
+  signatures sign-then-verify plus known-answer verification for ECDSA (P-256,
+  P-384) and Ed25519 (RFC 8032 §7.1 vectors), the record number mask against
+  RFC 9001 Appendix A.2, A.3 and A.5 header protection samples (same construction).
+- ML-KEM and hybrid: share and ciphertext lengths; the X25519MLKEM768 order
+  (ML-KEM first) checked with a deterministic fake provider; encapsulation key
+  check failure (modulus-violating key) gives `InvalidPublicKey`; X25519
+  all-zero output (low-order points) gives `InvalidPublicKey`; client and server
+  halves agree for 1000 random runs.
+
+**dtls13-record**
+
+- Seal/open round-trip per suite and per version; any single bit flip in
+  header, ciphertext or tag fails; wrong epoch keys fail; records shorter than
+  16 bytes of ciphertext are rejected (RFC 9147 §4.2.3).
+- Sequence number reconstruction (RFC 9147 §4.2.2): proptest that for any true
+  sequence number within half the wire range of the expected one, the
+  reconstruction is exact, for 8- and 16-bit wire widths, including around wrap
+  points of the wire field.
+- Replay window, proptest with a model: feed any sequence (with duplicates,
+  reordering, jumps far ahead) and compare with a `HashSet` model restricted to
+  the window. Invariants: never accept twice; never accept left of the window;
+  the right edge is monotonic; state is independent of the order of in-window
+  arrivals.
+- AEAD limits: counters with the limit set low in tests; `needs_key_update`
+  fires; reaching the failure limit closes.
+- Epoch and sequence exhaustion: set counters near 2^48 / 2^64 and check the
+  refusal.
+
+**dtls13-fragment**
+
+- proptest reassembly: split a random message into random fragments (with
+  overlaps and duplicates), shuffle, feed, and compare the popped message with
+  the original. Variants: missing fragments never produce a message; fragments
+  for several messages interleaved come out in `message_seq` order; conflicting
+  overlap bytes produce `ConflictingBytes`; buffered bytes never exceed the
+  limit whatever the input.
+- Fragmenter: every fragment fits `max_fragment`; fragments cover the message
+  exactly once with no overlap (RFC 9147 §5.5 for senders).
+- Flight and ACK: proptest over random ACK subsets that a fully acknowledged
+  flight is never retransmitted and an unacknowledged fragment always is.
+- Timer: the doubling schedule, cap, RTT update and idle reset (RFC 9147
+  §5.8.2), with simulated `Instant`s.
+
+**dtls13-cookie**
+
+- Valid cookie accepted within its lifetime and the previous key period;
+  refused when: expired, from the future beyond skew, two periods old, any byte
+  changed (exhaustive single-byte flips), truncated, extended, a different
+  address (IP or port), a different version, a different bound context.
+- Determinism: two `CookieKeys` with the same master secret accept each other's
+  cookies; different masters do not.
+- 1.2 cookie length <= 255 and 1.3 cookie length <= 2^16 - 1 for all payloads.
+- Timing: the tag comparison goes through `ct_eq` (checked by a test provider
+  that records calls).
+
+**dtls13-keys**
+
+- RFC 8448 §3 (simple 1-RTT), §5 (HelloRetryRequest) and §6 (client
+  authentication): every intermediate secret, key, IV and Finished value with
+  the `"tls13 "` prefix. The `message_hash` construction is checked by §5. (The
+  signatures in RFC 8448 are RSA; the key schedule values do not depend on
+  them.)
+- DTLS 1.3 values with the `"dtls13"` prefix: there are **no published DTLS 1.3
+  test vectors** (no RFC; no draft found on datatracker on 2026-12-09). We derive
+  them three ways and require agreement: (1) our implementation, (2) a short
+  independent script on top of a different HKDF implementation (Python's
+  `hmac`/`hashlib`), (3) recorded OpenSSL 4.1 handshakes: run `openssl
+  s_server -dtls1_3` and `s_client -dtls1_3` with `-keylogfile`, capture the
+  datagrams with the interop harness relay, and check that our code decrypts
+  every record (including record number decryption with `sn_key`) and verifies
+  both Finished messages from the logged secrets. The captures are committed
+  as fixtures.
+- DTLS 1.2 PRF and extended master secret: no RFC vectors exist for the TLS 1.2
+  PRF; we cross-check against OpenSSL's `openssl kdf TLS1-PRF` (OpenSSL 3 and
+  later) and against recorded OpenSSL DTLS 1.2 handshakes with keylog files,
+  as above.
+- Transcript: DTLS 1.3 transcript equals the TLS 1.3 transcript of the same
+  messages (headers stripped); DTLS 1.2 transcript includes the DTLS fields as
+  if unfragmented (RFC 6347 §4.2.6), whatever the actual fragmentation.
+
+**dtls13-cert**
+
+- webpki verifier with generated chains (rcgen as a dev-dependency): valid
+  chain; unknown issuer; expired; not yet valid; wrong key usage; revoked by
+  CRL; CertificateVerify with every supported scheme and with mismatching
+  scheme/key; an Ed25519 client certificate in 1.2.
+- Alert mapping for every `CertError`.
+
+**dtls13-handshake**
+
+- Happy paths, in memory (two state machines wired back to back through the
+  simulator): 1.3 with each suite x each group x each server key type; with
+  and without client certificates; with SNI and ALPN; with a cookie HRR, with a
+  key-share HRR, with both in one HRR; 1.2 with each suite and key type; a
+  dual-version client against 1.2-only and 1.3-only servers.
+- Stateless acceptor: no allocation before a valid cookie (test with a counting
+  allocator: the `Reply` path does not allocate); reply size < request size on
+  every pre-validation path; a cookie from address A presented from address B
+  is refused; a valid ClientHello2 creates exactly one connection.
+- State-machine negative tests, one per rule: unexpected message types in every
+  state; Finished with one wrong bit; CertificateVerify over the wrong
+  transcript; ClientHello2 that changes fields other than allowed after HRR
+  (RFC 8446 §4.1.2); a second HRR situation; legacy_cookie non-empty in 1.3;
+  compression method other than null; no common suite, group, version or
+  signature scheme (each with the right alert); missing mandatory extensions
+  (RFC 8446 §9.2); KeyUpdate before the handshake finishes; application data
+  in epoch 0; records of epoch 1 after epoch 3 is in use (early data is not
+  accepted); renegotiation attempts in 1.2; 1.2 without EMS when required;
+  downgrade sentinel set exactly when 1.2 is chosen with 1.3 enabled.
+- Memory: drive hostile inputs (max-size fragments for far-ahead messages,
+  endless distinct fragments, maximum client certificate chains) and assert
+  `memory_usage()` never exceeds the configured limit; the counting allocator
+  confirms it.
+- Every test that involves timing runs on simulated time only.
+
+### 9.2 Deterministic network simulator (`dtls13-sim`)
+
+A single-threaded event queue with a seeded PRNG, simulated `Instant`s
+(a fixed base plus a simulated offset) and a fake `TimeProvider`. It carries
+datagrams between any number of client and server state machines and applies,
+per link and direction: loss (probability or explicit drop lists), duplication,
+reordering (random delay jitter), fixed delay, MTU limits, and corruption. It
+records a trace that can be replayed from the seed.
+
+Uses:
+
+- Handshakes complete under 10%, 30% and 50% loss within the expected number of
+  timer periods; fail with `HandshakeTimeout` when every datagram of a flight
+  is dropped past the retransmission limit.
+- Retransmission behaviour matches RFC 9147 §5.8 and §7: no retransmission of
+  acknowledged fragments; ACK loss leads to retransmission; the RFC 9147 §6
+  example (Figure 12) reproduced as a scripted scenario.
+- Specifically: the client acknowledging part of the server's first flight
+  before sending its own (the situation of OpenSSL issue #33242, a known issue
+  in OpenSSL 4.1.0).
+- KeyUpdate with lost ACKs and reordered records around the epoch change.
+- Thousands of seeds per CI run (a fixed set for reproducibility plus a rotating
+  set in a nightly job). A failing seed is printed and becomes a regression
+  test.
+
+### 9.3 Fuzzing (cargo-fuzz)
+
+Targets, each with a seed corpus from the unit tests and the recorded interop
+captures:
+
+| Target | Input |
+|---|---|
+| `codec_records` | A datagram into `records()` and each record body into the matching decoder |
+| `codec_client_hello` | A ClientHello body (with extension walking) |
+| `codec_handshake` | Any handshake message body by type byte |
+| `codec_roundtrip` | Decode, re-encode, compare (canonical form) |
+| `record_open` | Datagrams into a `RecordLayer` with fixed keys |
+| `replay_window` | A sequence of u64 operations, checked against the model |
+| `fragment_reassembly` | A sequence of fragments into a `Reassembler` with small limits; checks the memory bound |
+| `cookie_verify` | Arbitrary cookies and addresses into `verify` (must never accept) |
+| `acceptor` | Datagrams into `Acceptor::accept` (checks no allocation outside the pool, reply size) |
+| `server_handshake` | A structured sequence of datagrams and timer events into a `ServerConnection`, starting from a valid validated ClientHello, with the client side's keys known so the fuzzer can produce encrypted records |
+| `client_handshake` | Same for the client (later) |
+
+CI runs each target for a short time on every pull request (a few minutes in
+total) and longer in a nightly job; crashes become regression tests. Fuzzing
+needs a nightly toolchain (cargo-fuzz), which is separate from the MSRV.
+
+### 9.4 Negative tests (summary)
+
+Covered above, listed here for review: malformed records (every length field,
+every truncation), wrong epochs (old, future, unknown), cookie forgery (bit
+flips, other addresses, replays after expiry, other versions), oversized
+fragments and messages (each limit, at and past the boundary), reordering, loss,
+duplication (simulator), and alerts in every state (received fatal alerts end
+the connection; close_notify handling; unknown alert values; alerts in the
+wrong epoch).
+
+### 9.5 Interoperability matrix in CI
+
+**OpenSSL and DTLS 1.3, checked on 2026-12-09:**
+
+- DTLS 1.3 support was added in **OpenSSL 4.1.0** (released 2026-10-23; 4.1.1
+  on 2026-12-01). `openssl s_server` and `s_client` have `-dtls1_3` (checked in
+  `apps/s_server.c` and `apps/s_client.c` at tag `openssl-4.1.1`). OpenSSL 4.1
+  also added DTLS to the listener API with HelloRetryRequest cookie
+  validation. Earlier releases (3.x, 4.0) have no DTLS 1.3.
+- No distribution package has 4.1 yet: Alpine edge, 3.23 and 3.22 ship 3.5.10;
+  the newest Ubuntu series in Launchpad ship 4.0.3; Debian unstable has 4.0.4.
+- OpenSSL 4.1.0 lists known DTLS 1.3 issues: KeyUpdate dropping other pending
+  post-handshake retransmissions (issue #32878) and servers aborting with
+  unexpected_message when a client ACKs part of the server's first flight
+  (issue #33242). Our tests should not depend on those paths against OpenSSL
+  until fixed.
+- **Plan:** an `interop` workflow builds OpenSSL 4.1.x from the release tarball
+  (pinned version and SHA-256), caches the build, and runs it as a peer. DTLS
+  1.2 tests use the same build (and can also use the distribution's 3.x).
+
+| Peer | Versions | Roles | How |
+|---|---|---|---|
+| OpenSSL 4.1.x `s_client` / `s_server` | 1.3, 1.2 | our server vs their client; later our client vs their server | built from source in CI; keylog captures double as test vectors (§9.1) |
+| OpenSSL 3.5 / 4.0 (distribution) | 1.2 (and X25519MLKEM768 in TLS only) | as above | distribution package |
+| dimpl 0.9 | 1.3 (and 1.2) | both | Rust harness in `interop/` (a separate workspace: dimpl's MSRV is 1.89, above ours) |
+| webrtc-rs `dtls` 0.17 / `rtc-dtls` 0.21 | 1.2 | both | Rust harness in `interop/` |
+| wolfSSL example client/server | 1.3, 1.2 | both | built from the release tarball with DTLS 1.3 enabled, configure flags taken from wolfSSL's documentation; **run only, the source is never read** (GPL). To verify which flags and binaries are available |
+| pion/dtls | 1.2 (1.3 to verify) | both | Go test program; optional |
+
+Each pair runs: the handshake per suite and group the peer supports, client
+certificates on and off, cookie exchange, application data echo both ways,
+KeyUpdate (1.3), close_notify, and runs through the simulator relay with loss
+and reordering. X25519MLKEM768 over DTLS 1.3 is tested against OpenSSL 4.1
+(OpenSSL supports the group in TLS since 3.5; DTLS use to verify) and wolfSSL
+(to verify).
+
+The interop jobs are not required checks at first (they depend on external
+builds); they become required once stable.
+
+### 9.6 State-machine learning and protocol fuzzers (later)
+
+DTLS-Fuzzer and model learning (as in the published DTLS state machine
+learning work) and TLS-Attacker can find state machine bugs that unit tests
+miss. Planned after the server is feature complete; licences and DTLS 1.3
+support of these tools to verify before use.
+
+### 9.7 Coverage
+
+`cargo llvm-cov` in CI reports line and branch coverage per crate. Goals: 90%
+lines for codec, record, fragment, cookie and keys; 85% for handshake and cert.
+Reported from the first crate, enforced (as a failing check) once two crates
+exist, so the threshold does not block early scaffolding.
+
+### 9.8 CI jobs
+
+Now: `fmt`, `clippy`, `test`, `deny`, `doc`, `msrv` (all required candidates).
+Later: `coverage`, `fuzz` (short), `interop` (OpenSSL 4.1, dimpl, webrtc-rs,
+wolfSSL), `sim` (many seeds, nightly), `semver-checks` (cargo-semver-checks
+from the first release).
+
+---
+
+## 10. Milestones
+
+Each step is one pull request (or a few small ones), with its tests.
+
+1. **M1 `dtls13-codec`, records.** Code point newtypes, `Reader`/`Writer`,
+   DTLSPlaintext, the unified header, demultiplexing, handshake fragment
+   header, ACK, alert. proptest and fuzz targets for these.
+2. **M2 `dtls13-codec`, handshake messages.** ClientHello (1.2 and 1.3 views),
+   ServerHello/HRR, HelloVerifyRequest, extensions listed in §3.5,
+   EncryptedExtensions, Certificate, CertificateRequest, CertificateVerify,
+   Finished, KeyUpdate, ServerKeyExchange/ClientKeyExchange.
+3. **M3 `dtls13-crypto`.** Traits and the aws-lc-rs provider; the provider
+   conformance suite; deny.toml gains the licences aws-lc-rs needs.
+4. **M4 `dtls13-keys`.** Key schedule with RFC 8448 vectors; transcript; the
+   1.2 PRF and EMS.
+5. **M5 `dtls13-record`.** Protection for 1.3 and 1.2, replay window, sequence
+   reconstruction, limits.
+6. **M6 `dtls13-fragment`.** Reassembly, fragmenter, flights, timer, ACK
+   tracking.
+7. **M7 `dtls13-cookie` and `dtls13-cert`.**
+8. **M8 `dtls13-handshake`: DTLS 1.3 server.** Acceptor with the cookie HRR,
+   server state machine, X25519 and ECDHE groups, ECDSA and Ed25519 server
+   keys, client certificates, KeyUpdate, close. The simulator (`dtls13-sim`).
+9. **M9 facade, echo example, OpenSSL 4.1 interop.** The `dtls13` crate gets
+   its features; `examples/echo_server.rs`; the interop workflow with OpenSSL
+   4.1 and the recorded-handshake vectors.
+10. **M10 X25519MLKEM768.** The hybrid group, the pending ClientHello pool for
+    fragmented hellos, the HRR group request; interop with OpenSSL 4.1.
+11. **M11 DTLS 1.2 server.** HVR, the 1.2 state machine, EMS, downgrade
+    sentinel; interop with OpenSSL, webrtc-rs, dimpl.
+12. **M12 rproxy integration.** Replace `dtls` 0.17 in rproxy-api's DTLS
+    termination (in rproxy's repository); close rproxy #383.
+13. **M13 client side** (1.3 then 1.2) for re-encryption towards backends;
+    rproxy's upstream DTLS.
+14. **M14 hardening.** Coverage threshold, long fuzzing, wolfSSL interop,
+    state-machine learning tools, first crates.io release.
+15. **Later.** Connection IDs; SecP256r1MLKEM768 and SecP384r1MLKEM1024;
+    `dtls13-tokio`; resumption if needed.
+
+---
+
+## 11. Open questions
+
+- **Q1. Cookie policy in rproxy.** Always do the cookie exchange (one extra
+  round trip per handshake, full protection), or allow turning it off per
+  rule? RFC 9147 §5.1 says the exchange SHOULD be done and MAY be skipped only
+  where amplification is not a problem (for example after ICE) or for PSK
+  resumption from the same address, which we do not plan.
+- **Q2. Default limits.** Are 8 KiB for the ClientHello, 16 KiB for a client
+  Certificate, a 30 s handshake deadline and a 60 s timer cap right for rproxy,
+  or should rproxy's existing handshake timeout (and a shorter timer cap)
+  become the defaults?
+- **Q3. Versioning.** Lockstep versions for all crates (proposed), or
+  independent versions per crate?
+- **Q4. Crypto traits.** Own small `CryptoProvider` trait (proposed), or reuse
+  rustls's `CryptoProvider` so existing ring and RustCrypto providers plug in?
+  Reuse saves provider work but ties our semver to rustls and its TLS-specific
+  shapes (and rustls's key schedule helpers assume the `"tls13 "` prefix).
+- **Q5. MSRV.** 1.85 (proposed). A later MSRV (1.88, for let-chains) is
+  possible if nobody needs older compilers.
+- **Q6. Post-quantum policy.** Should the server ever require the hybrid group
+  by default, or only when configured (`require_post_quantum`, proposed off)?
+  Should SecP256r1MLKEM768 (FIPS-friendly) come before the first release?
+- **Q7. `no_std`.** Not a goal now. Is there a user (embedded) who needs it?
+- **Q8. A ready-made `Endpoint`** in the facade for users who do not want their
+  own session table: worth adding, or leave it to the example?
+- **Q9. Connection IDs.** When: before or after the client side? rproxy keys
+  sessions by address today; CIDs would let sessions survive NAT rebinding.
+- **Q10. Cookie address binding.** IP and port (proposed) or IP only?
+- **Q11. Interop builds.** Is it acceptable for CI to build OpenSSL 4.1 and
+  wolfSSL from source tarballs (with caching), or should we wait for
+  distribution packages?
+- **Q12. The `dtls13-sim` crate.** Publish it (useful to users testing their own
+  integrations) or keep it internal?
+
+---
+
+## 12. Things not verified
+
+- The rule for record sequence numbers of the ServerHello after a stateless
+  HRR in DTLS 1.3 (§5.1 above).
+- RFC 9846 §9.3's exact new requirements for TLS 1.2 and whether they make
+  extended master secret mandatory.
+- aws-lc-rs API details: the stable `kem` module for ML-KEM-768 (and
+  ML-KEM-1024), the QUIC header protection API for the record number mask, and
+  whether its ML-KEM performs the FIPS 203 §7.2 encapsulation key check on
+  import.
+- The licences aws-lc-sys declares (expected to need "OpenSSL" in deny.toml).
+- Whether OpenSSL 4.1 offers X25519MLKEM768 in DTLS 1.3 by default.
+- wolfSSL build flags for DTLS 1.3 and its example programs (from its
+  documentation only).
+- pion/dtls DTLS 1.3 status; DTLS-Fuzzer and TLS-Attacker DTLS 1.3 support and
+  licences.
+- RFC 9147 errata relevant to the implementation (check before M5 and M8).
+- Size estimates for ClientHello and server flights (§7.2, §7.5) are estimates,
+  to be replaced by measured values.
+
+[RFC 9147]: https://www.rfc-editor.org/rfc/rfc9147
+[RFC 8446]: https://www.rfc-editor.org/rfc/rfc8446
+[RFC 9846]: https://www.rfc-editor.org/rfc/rfc9846
+[RFC 6347]: https://www.rfc-editor.org/rfc/rfc6347
+[RFC 5246]: https://www.rfc-editor.org/rfc/rfc5246
+[RFC 7627]: https://www.rfc-editor.org/rfc/rfc7627
+[RFC 8422]: https://www.rfc-editor.org/rfc/rfc8422
+[RFC 5289]: https://www.rfc-editor.org/rfc/rfc5289
+[RFC 7905]: https://www.rfc-editor.org/rfc/rfc7905
+[RFC 6066]: https://www.rfc-editor.org/rfc/rfc6066
+[RFC 7301]: https://www.rfc-editor.org/rfc/rfc7301
+[RFC 8449]: https://www.rfc-editor.org/rfc/rfc8449
+[RFC 10024]: https://www.rfc-editor.org/rfc/rfc10024
+[RFC 9954]: https://www.rfc-editor.org/rfc/rfc9954
+[RFC 9146]: https://www.rfc-editor.org/rfc/rfc9146
+[RFC 8448]: https://www.rfc-editor.org/rfc/rfc8448
+[RFC 8701]: https://www.rfc-editor.org/rfc/rfc8701
+[RFC 9325]: https://www.rfc-editor.org/rfc/rfc9325

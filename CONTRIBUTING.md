@@ -1,0 +1,62 @@
+# Contributing
+
+Thank you for helping. The design and the plan are in
+[docs/DESIGN.md](docs/DESIGN.md); read it before a large change.
+
+## Which implementations you may read
+
+This project is MIT-licensed and is written from the specifications (the RFCs).
+When you look at another implementation for reference, read only ones whose
+licenses are compatible with MIT:
+
+- OpenSSL (Apache-2.0)
+- BoringSSL (ISC / OpenSSL)
+- pion/dtls (MIT)
+- rustls (Apache-2.0 / MIT / ISC)
+- dimpl (MIT / Apache-2.0)
+- webrtc-rs `dtls` / `rtc-dtls` (MIT / Apache-2.0)
+
+Do **not** read wolfSSL or any other GPL-licensed code, and do not copy code
+from anywhere. GPL implementations may be *run* as interoperability peers in CI,
+but their source must not be read. When a comment or document cites a reference
+implementation, cite only the ones above, and prefer citing the RFC section.
+
+## No home-made cryptography
+
+Cryptographic primitives (AEAD, HKDF / HMAC, hashes, ECDHE, ECDSA, Ed25519,
+ML-KEM, random numbers) come from a crypto provider (aws-lc-rs by default)
+through the `CryptoProvider` trait. Do not implement a primitive, and do not
+compare secrets with `==`: use the provider's constant-time comparison.
+
+## Small crates
+
+Each part of the protocol is its own crate under `crates/`, with its own tests.
+Keep the dependency graph between the crates acyclic and shallow (see the crate
+layout in the design). A crate does not open sockets, read the clock, spawn
+threads or depend on an async runtime: time and datagrams are passed in.
+
+## Tests
+
+- Every change comes with tests. Parsers get round-trip property tests and a
+  fuzz target; state machines get negative tests (malformed, reordered, lost,
+  duplicated and forged input) as well as the happy path.
+- Use the RFC test vectors where they exist, and say in the test which RFC
+  section and vector it comes from.
+- No input from the network may cause a panic, an unbounded allocation or an
+  unbounded loop.
+
+## Before you open a pull request
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
+cargo deny check
+```
+
+Use the default rustfmt settings. Public items need doc comments
+(`#![deny(missing_docs)]`), and crates use `#![forbid(unsafe_code)]`.
+
+User-visible changes get a line in the crate's `CHANGELOG.md` under
+"Unreleased" (see "Library hygiene" in the design).
