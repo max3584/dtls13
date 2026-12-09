@@ -21,6 +21,9 @@ dtls13-codec = { version = "0.0.0", path = "../dtls13-codec" }
 # always on and re-exported as `dtls13::crypto`; the `aws-lc-rs` feature
 # chooses whether the default provider is built.
 dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", default-features = false }
+# Key derivation and the transcript hash, needed by both versions of the
+# handshake, so always on and re-exported as `dtls13::keys`.
+dtls13-keys = { version = "0.0.0", path = "../dtls13-keys" }
 
 [features]
 # The planned features (docs/DESIGN.md, "The facade crate"): server, client,

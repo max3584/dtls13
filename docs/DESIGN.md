@@ -696,6 +696,25 @@ compression_methods; an invalid cookie SHOULD be treated like no cookie in
   ClientHello fields RFC 6347 §4.2.1 lists. Total 21 bytes (1 + 4 + 16), well
   under the 255-byte limit.
 
+**Cookie binding for DTLS 1.3** (MUST; written in M4, where
+`dtls13-keys` exposes `ClientHello1Hash` for the cookie). A stateless
+server continues from the cookie alone, so the cookie MUST:
+
+- be authenticated with a keyed MAC under a server secret (the tag above),
+  so that a client cannot choose any value below;
+- carry `Hash(ClientHello1)` (`ClientHello1Hash::as_bytes`);
+- carry the cipher suite chosen for the HelloRetryRequest
+  (`ClientHello1Hash::suite`): the hash means something only for that
+  suite's hash function, and the server continues with that suite
+  (`Transcript::after_hello_retry` refuses another);
+- carry everything needed to rebuild the HelloRetryRequest byte for byte
+  (RFC 9147 §5.1: "the complete HelloRetryRequest contents are needed"):
+  the `selected_group` of its `key_share`, if any, and every other field
+  the server put in it; the HelloRetryRequest is a deterministic function
+  of the cookie content;
+- be bound to the client's IP address and port (Q10);
+- expire (`issued_at` and the lifetime above).
+
 **API sketch.**
 
 ```rust
@@ -770,6 +789,111 @@ pub fn key_block_tls12(/* ... */) -> Result<Tls12Keys, KeyError>;
 
 **Error model.** `KeyError`: `OutputTooLong`, `UnsupportedHash`, `Crypto`.
 These are internal_error if they ever happen; none depends on peer input.
+
+**As implemented (M4).** Differences from the sketch above, and why:
+
+- **The prefix is a type, `LabelPrefix`**, with no public constructor,
+  instead of `&[u8]` constants: any other prefix would break key
+  separation. Verified in RFC 9147 §5.9: "For DTLS 1.3, that label SHALL
+  be "dtls13". ... Note that there is no trailing space": six bytes, the
+  same length as `"tls13 "`. `LabelPrefix::DTLS13` is the only prefix in
+  the default API. `LabelPrefix::TLS13` exists only with the test feature
+  `tls13-prefix`, for the RFC 8448 vectors, so that a DTLS connection
+  cannot be built with the TLS prefix by mistake (decided after the M4
+  review; the sketch's "tests only").
+- **The schedule is three stages that consume each other**: `KeySchedule`
+  (early secret, no PSK) `.into_handshake(shared, hello_hash)` gives a
+  `HandshakeSchedule` and the handshake `TrafficSecrets`;
+  `.into_application(handshake_hash)` gives the application
+  `TrafficSecrets` and the `Exporter`. Each secret is wiped when its stage
+  is consumed. The resumption master secret and the early traffic and
+  exporter secrets are not derived (no PSK, no resumption, no 0-RTT, §2).
+- **`TrafficSecret` is one direction and one epoch** (2 for the handshake,
+  3 and up for application data, RFC 9147 §6.1) and does the per-secret
+  work: `write_keys()`, `read_keys()`, `into_next()` (KeyUpdate, consuming the old secret as RFC
+  8446 §7.2 asks; refused for a handshake secret and past epoch
+  `2^64 - 1`), `finished_verify_data()` and `verify_finished()` (handshake
+  secrets only; post-handshake authentication is not supported). The free
+  functions `traffic_keys`, `next_traffic_secret` and
+  `finished_verify_data` of the sketch became these methods.
+- **Keys are the provider's objects, not raw bytes**: an `AeadKey` with
+  `NonceMode::xor(iv)` and an `SnMaskKey` from `sn_key`. The key, IV and
+  `sn_key` are derived into wiped buffers and handed to the provider, so
+  they never leave the crate. The record layer needs exactly these objects
+  (§3.7, `EpochKeys`).
+- **Sealing keys come out once per secret** (decided after the M4 review).
+  The AEAD key's `SealCounter` (§3.6) refuses a repeated sequence number,
+  but only within one key object: a second key built from the same secret
+  would check afresh and could reuse a nonce. So
+  `TrafficSecret::write_keys(&mut self)` gives the `WriteKeys` once
+  (`Misuse::WriteKeysTaken` afterwards), and `read_keys(&self)` gives
+  `ReadKeys` as often as needed, whose AEAD key is an `OpenKey` that
+  cannot seal (the record layer keeps old read keys after a KeyUpdate, RFC
+  9147 §8). Retransmissions (RFC 9147 §4.2.1: new records, new sequence
+  numbers, same epoch) use the one `WriteKeys` the record layer keeps for
+  the epoch. DTLS 1.2 does the same: `MasterSecret12::key_block(&mut self,
+  local, ...)` gives `Tls12Keys { write, read: OpenKey }` once.
+  `TrafficSecret`, `Exporter` and `MasterSecret12` are not `Clone`.
+- **Secret bytes in and out only with the feature `dangerous-keylog`**
+  (decided after the M4 review): `dangerous_secret()` (for NSS key logs)
+  and `dangerous_from_secret()` on `TrafficSecret`, `Exporter` and
+  `MasterSecret12`. Without it a secret can neither be copied out nor
+  rebuilt, so the one-sealing-key rule holds; with it, a rebuilt secret
+  can give sealing keys again and take any epoch. Off by default; the
+  tests that need it require it.
+- **`verify_finished` takes the provider** for its `ct_eq`, so a Finished
+  value cannot be compared with `==` by accident. `KeyError::BadFinished`
+  (decrypt_error) is the one error that depends on peer input.
+- **`Transcript` does not buffer ClientHello1.** The server knows the suite
+  when it hashes ClientHello1; the client, which does not (it offers
+  several suites), comes in M13 and will add buffering then. The transcript
+  must start with a ClientHello, and each HelloRetryRequest path is one
+  call that does the `message_hash` replacement and adds the
+  HelloRetryRequest: `add_hello_retry_request(body)` (stateful) and
+  `after_hello_retry(suite, &ClientHello1Hash, hrr_body)` (stateless, the
+  sketch's `from_message_hash`). Plain `add` refuses `message_hash` and a
+  ServerHello carrying the HelloRetryRequest random (RFC 8446 §4.1.3).
+  `client_hello1_hash()` returns a `ClientHello1Hash`, which carries the
+  suite it was made for; the stateless restart refuses it for another
+  suite (`Misuse::SuiteMismatch`), even one with the same hash function.
+  `Transcript::new` takes the suite, not the hash. Both paths are checked
+  against RFC 8448 §5 and dimpl's HelloRetryRequest handshakes. What the
+  cookie must bind is listed under §3.9 ("Cookie binding for DTLS 1.3").
+- **`Transcript12` is a separate type** for DTLS 1.2: each message is
+  hashed with its 12-byte DTLS header as if unfragmented (RFC 6347
+  §4.2.6), and HelloVerifyRequest and HelloRequest are refused. `add`
+  takes the sender: the first message must be the client's ClientHello, a
+  second ClientHello is refused, and each sender's `message_seq` must
+  increase (the two sides count apart, RFC 6347 §4.2.2). It keeps
+  only the hash: a DTLS 1.2 client CertificateVerify is a signature over
+  the handshake messages themselves (RFC 5246 §7.4.8), so the 1.2 state
+  machine (M11) keeps those bytes when it requests a client certificate.
+- **Extended master secret only.** `MasterSecret12::extended` (RFC 7627
+  §4) is the only way to derive a DTLS 1.2 master secret; the RFC 5246
+  §8.1 derivation from the hello randoms is not provided. Checked: RFC 9846
+  §9.3 is "Protocol Invariants" and says nothing about EMS (it only renames
+  it "extended_main_secret", Appendix D); RFC 9325 §3.5 (BCP 195) says
+  "TLS 1.2 implementations MUST support the extended_master_secret
+  extension"; RFC 7627 §5.2 lets a server abort when the client does not
+  offer it; and the server requires it (§2). A legacy mode would need a
+  new decision by the owner and a new function.
+- DTLS 1.2 exporters refuse an empty label (`InvalidLabel`) and the PRF
+  labels the protocol uses ("client finished", "server finished", "master
+  secret", "key expansion", "extended master secret"; `ReservedLabel`),
+  which RFC 5705 §4 warns about.
+- Every output is bounded to 65535 bytes (the `uint16` length of
+  `HkdfLabel`), the PRF included, so no call can be asked for unbounded
+  work.
+- `KeyError` is `InvalidLabel`, `ReservedLabel`, `ContextTooLong`,
+  `OutputTooLong`, `InvalidLength { what: Input, len }` (a hash of the
+  wrong function, a secret of the wrong size, a message over `2^24 - 1`
+  bytes), `InvalidSuite` (parts that do not match the code point),
+  `WrongState(Misuse)`, `EpochExhausted`, `BadFinished` and `Crypto`.
+  `Input` and `Misuse` are small `#[non_exhaustive]` enums, so no error
+  text is API.
+- No fuzz target: nothing in the crate parses network input (the
+  transcript hashes bodies the codec has framed; Finished values are only
+  compared). Property tests cover the length checks with arbitrary input.
 
 ### 3.11 `dtls13-cert`
 
@@ -885,9 +1009,9 @@ crate directly.
 | `webpki` | yes | `WebPkiClientVerifier` (and the server verifier for the client) |
 | `std` | yes | reserved: `no_std` is not a goal now (Q7) |
 
-Modules: `dtls13::codec`, `dtls13::crypto`, `dtls13::cert`, `dtls13::server`,
-`dtls13::client`, and the common types (`Event`, `Error`, `Config` types) at
-the root.
+Modules: `dtls13::codec`, `dtls13::crypto`, `dtls13::keys`, `dtls13::cert`,
+`dtls13::server`, `dtls13::client`, and the common types (`Event`, `Error`,
+`Config` types) at the root.
 
 ---
 
@@ -1253,8 +1377,10 @@ The protocol code must not branch on secrets:
 - The client (later) checks the sentinel and aborts with illegal_parameter.
 - A 1.3 ClientHello with a non-empty legacy_cookie is refused with
   illegal_parameter (RFC 9147 §5.3).
-- DTLS 1.2 requires extended master secret by default (RFC 7627; RFC 9846
-  §9.3 for the updated TLS 1.2 requirements, to verify in detail).
+- DTLS 1.2 requires extended master secret (RFC 7627). Verified in M4: RFC
+  9846 §9.3 does not mention it, but RFC 9325 §3.5 requires TLS 1.2
+  implementations to support it, and `dtls13-keys` derives no other master
+  secret (§3.10, "As implemented").
 
 ---
 
@@ -1524,6 +1650,20 @@ The owner allows thick test coverage. The plan below is deliberately broad.
   PRF; we cross-check against OpenSSL's `openssl kdf TLS1-PRF` (OpenSSL 3 and
   later) and against recorded OpenSSL DTLS 1.2 handshakes with keylog files,
   as above.
+- As done in M4: RFC 8448 §3 and §5 (every Expand-Label step recomputed
+  from its printed `HkdfLabel`, both handshakes through the API, every
+  protected record of the traces sealed and compared); the DTLS 1.3
+  schedule against an independent Python derivation (`hmac`/`hashlib`,
+  self-checked against RFC 8448) and against recorded **dimpl 0.9.0**
+  handshakes in place of OpenSSL 4.1 (not available yet): from the logged
+  ECDHE secret alone the crate decrypts every protected record of three
+  DTLS 1.3 handshakes (one per suite, with a cookie HelloRetryRequest and
+  KeyUpdates up to epoch 6) and three DTLS 1.2 handshakes, verifies every
+  Finished and reproduces dimpl's DTLS-SRTP keying material; the TLS 1.2
+  PRF against the Birr-Pixton vectors (IETF TLS list, 2009), and EMS, key
+  block, Finished and exporters against Python and `openssl kdf
+  TLS1-PRF`. The OpenSSL 4.1 captures remain for M9. Details in
+  `crates/dtls13-keys/tests/vectors/README.md`.
 - Transcript: DTLS 1.3 transcript equals the TLS 1.3 transcript of the same
   messages (headers stripped); DTLS 1.2 transcript includes the DTLS fields as
   if unfragmented (RFC 6347 §4.2.6), whatever the actual fragmentation.
@@ -1766,8 +1906,10 @@ draft).
 
 - The rule for record sequence numbers of the ServerHello after a stateless
   HRR in DTLS 1.3 (§5.1 above).
-- RFC 9846 §9.3's exact new requirements for TLS 1.2 and whether they make
-  extended master secret mandatory.
+- ~~RFC 9846 §9.3's exact new requirements for TLS 1.2~~: checked in M4.
+  §9.3 is "Protocol Invariants" (rules for extensible fields that apply to
+  every version) and does not mention extended master secret; RFC 9325
+  §3.5 is what makes its support a MUST (§3.10, "As implemented").
 - ~~aws-lc-rs API details~~: verified in M3 (§3.6, "As implemented"). The
   `kem` module also has ML-KEM-1024, for SecP384r1MLKEM1024 later.
 - ~~The licences aws-lc-sys declares~~: verified in M3. aws-lc-sys 0.47
