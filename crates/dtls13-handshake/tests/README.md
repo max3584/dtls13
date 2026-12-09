@@ -34,4 +34,14 @@ application data echo), and with 20 % random loss in both directions
 from a seeded generator: 200 of 200 seeds complete (an earlier run with a
 fixed "every 5th datagram" pattern failed only because the pattern kept
 hitting the client's resent Finished, a property of the harness). With the Ed25519 key, dimpl offers no Ed25519
-scheme and gets handshake_failure, as it should.
+scheme and gets handshake_failure, as it should. With a
+`WebPkiClientVerifier` trusting `root-p256`, dimpl's client certificate
+(`client-p256`) is verified and `peer_certificates` returns it (P-384
+server key, 20 % loss: 200 of 200 seeds). Six server KeyUpdates, every
+other one with update_requested, take the server to epoch 9 and dimpl to
+epoch 6; dimpl answers the requests and acknowledges the server's
+KeyUpdates from its lower epoch, which is what the relaxed ACK rule after
+the handshake (docs/DESIGN.md §3.12) allows. With 20 % loss 198 of 200
+seeds complete; in the other two the server's KeyUpdate and dimpl's ACKs
+were lost often enough that the server gave up after 7 retransmissions
+(`KeyUpdateTimeout`), as configured.
