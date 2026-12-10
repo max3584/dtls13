@@ -192,10 +192,11 @@ fn a_streamed_hello_stays_within_its_charge() {
     // costliest: stopped before the client's suites (both hashes, each
     // twice), and with a ChooseConfig (the names kept for it)
     let body = valid_body(2000);
-    let cases: [(&str, bool, usize); 3] = [
+    let cases: [(&str, bool, usize); 4] = [
         ("fixed, suites read", true, 600),
         ("fixed, before the suites", true, 20),
         ("chooser, before the suites", false, 20),
+        ("chooser, suites read", false, 600),
     ];
     let mut results = Vec::new();
     // budgets that leave the maps at every fill (their spare capacity

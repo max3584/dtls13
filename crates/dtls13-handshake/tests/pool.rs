@@ -1832,3 +1832,83 @@ fn what_it_costs_now() {
     p.run();
     assert!(p.complete());
 }
+
+/// Chooses the configuration only for clients that offer `target-protocol`
+/// (routing by ALPN).
+#[derive(Debug)]
+struct ByAlpn(Arc<dtls13_handshake::ServerConfig>);
+
+impl dtls13_handshake::ChooseConfig for ByAlpn {
+    fn choose(
+        &self,
+        hello: &dtls13_cert::ClientHelloInfo<'_>,
+    ) -> Option<Arc<dtls13_handshake::ServerConfig>> {
+        hello
+            .alpn
+            .iter()
+            .any(|p| *p == b"target-protocol")
+            .then(|| Arc::clone(&self.0))
+    }
+}
+
+#[test]
+fn a_chooser_never_sees_a_cut_name_list() {
+    // the re-review's probe: a ChooseConfig that routes by ALPN, and a
+    // client that lists `target-protocol` after 30 others (more than the
+    // 256 bytes kept). The skeleton would not show it, and the chooser
+    // would refuse every transmission; the hello is answered after its
+    // retransmission instead, buffered whole
+    let config = Arc::new(
+        server_builder("server-p256")
+            .with_alpn_protocols(vec![b"target-protocol".to_vec()])
+            .build()
+            .unwrap(),
+    );
+    let mut c = ClientConfig::new();
+    c.groups = vec![NamedGroup::X25519_MLKEM768, NamedGroup::X25519];
+    c.key_shares = vec![NamedGroup::X25519_MLKEM768];
+    c.alpn = (0..30)
+        .map(|i| format!("other-protocol-{i:02}").into_bytes())
+        .chain([b"target-protocol".to_vec()])
+        .collect();
+    let a = Acceptor::new(
+        Arc::new(ByAlpn(config)),
+        CookiePolicy::Always(cookie_keys()),
+    )
+    .with_time_provider(Arc::new(FixedTime(NOW_UNIX)));
+    let mut p = Pair::with_acceptor(a, c);
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    assert!(!p.drops.contains(&DropReason::NoConfig), "{:?}", p.drops);
+    assert!(
+        p.drops.contains(&DropReason::RetryBuffered),
+        "{:?}",
+        p.drops
+    );
+    assert!(p.acceptor.recently_retried(p.now, &client_address()));
+    p.advance(Duration::from_secs(1));
+    p.run();
+    assert!(p.complete());
+    assert_eq!(p.conn().alpn(), Some(&b"target-protocol"[..]));
+}
+
+#[test]
+fn an_overlapping_fragment_is_not_taken() {
+    // a fragment that starts within the bytes taken (not a range seen) and
+    // goes past them cannot be checked: it is not taken, so a forger needs
+    // the exact boundary. The client's own next fragment completes the
+    // hello
+    let body = hello_body(hybrid_client());
+    let expected = whole_reply(&body);
+    let frags = fragments(1, 0, &body, &[1100]);
+    let mut a = acceptor(server_config());
+    let now = Instant::now();
+    let _ = accept(&mut a, now, &frags[0]);
+    let forged = vec![0x41u8; body.len() - 1099];
+    let (r, _) = accept(&mut a, now, &fragment(9, 0, body.len(), 1099, &forged));
+    assert!(matches!(r, Accept::Pending), "{r:?}");
+    let (r, reply) = accept(&mut a, now, &frags[1]);
+    assert!(matches!(r, Accept::Reply(_)), "{r:?}");
+    assert_eq!(plain_handshake(&reply).unwrap().3, expected);
+}

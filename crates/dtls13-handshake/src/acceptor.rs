@@ -658,22 +658,22 @@ impl Acceptor {
         buf: &mut [u8],
         out: &mut [u8],
     ) -> Accept {
-        let Some(n) = done.hello.skeleton(buf) else {
-            return Accept::Drop(DropReason::Internal);
-        };
-        let Ok(hello) = Hello::parse(&buf[..n], dtls13_codec::Limits::DEFAULT) else {
-            return Accept::Drop(DropReason::Internal);
-        };
-        let Some(config) = self.chooser.choose(&hello.info()) else {
-            return Accept::Drop(DropReason::NoConfig);
-        };
+        // what the skeleton cannot show as the whole hello would is not
+        // given to ChooseConfig at all (it could refuse or choose on less
+        // than the client sent): the retransmission is buffered whole
+        if done.hello.cookie_unverified {
+            // a cookie whose bytes there was no room to keep: the hello is
+            // a ClientHello2 the pool cannot check now
+            self.pool.remember(peer, now, true);
+            return Accept::Drop(DropReason::RetryBuffered);
+        }
         if let Some(cookie) = &done.hello.cookie {
             // a ClientHello2 the pool took for a ClientHello1: its key
             // share is gone, but a valid cookie proves the address, so its
             // retransmission is buffered whole
             return match self.cookies.verify_dtls13(unix, peer, cookie) {
                 Ok(_) => {
-                    self.pool.remember(peer, now);
+                    self.pool.remember(peer, now, true);
                     Accept::Drop(DropReason::RetryBuffered)
                 }
                 // RFC 9147 §5.1, as for a whole hello
@@ -691,11 +691,18 @@ impl Acceptor {
             };
         }
         if done.hello.fallback {
-            // what ChooseConfig would read did not fit: the retransmission
-            // is buffered whole, so that it sees all of it
-            self.pool.remember(peer, now);
+            self.pool.remember(peer, now, true);
             return Accept::Drop(DropReason::RetryBuffered);
         }
+        let Some(n) = done.hello.skeleton(buf) else {
+            return Accept::Drop(DropReason::Internal);
+        };
+        let Ok(hello) = Hello::parse(&buf[..n], dtls13_codec::Limits::DEFAULT) else {
+            return Accept::Drop(DropReason::Internal);
+        };
+        let Some(config) = self.chooser.choose(&hello.info()) else {
+            return Accept::Drop(DropReason::NoConfig);
+        };
         let reply = Reply {
             record_seq: done.record_seq,
             received: done.received,
@@ -739,7 +746,7 @@ impl Acceptor {
                 // the suite's hash is not the streaming provider's: the
                 // retransmission is buffered whole
                 None => {
-                    self.pool.remember(peer, now);
+                    self.pool.remember(peer, now, true);
                     return Accept::Drop(DropReason::RetryBuffered);
                 }
             },
@@ -812,9 +819,12 @@ impl Acceptor {
         }
         // its next fragmented hello is most likely the ClientHello2: the
         // pool buffers it whole, in its reserve. Only when ClientHello2 is
-        // likely to come in fragments (ClientHello1 did, or ClientHello2
-        // will be long: its cookie and a requested share added), so that
-        // small spoofed hellos cannot cycle the table cheaply
+        // likely to come in fragments. A *strong* entry, which only another
+        // strong one can push out of the table, when the sender paid for
+        // it: ClientHello1 came in fragments or in a datagram of
+        // REMEMBER_FROM bytes or more. A *weak* one when only ClientHello2
+        // will be long (a requested share added to a short ClientHello1):
+        // small spoofed hellos can cycle those, not the strong ones
         let ch2 = hello
             .ch_body
             .len()
@@ -825,8 +835,9 @@ impl Acceptor {
                     .and_then(|g| g.client_share_len())
                     .unwrap_or(0),
             );
-        if reply.fragmented || ch2 >= REMEMBER_FROM {
-            self.pool.remember(peer, now);
+        let strong = reply.fragmented || reply.received >= REMEMBER_FROM;
+        if strong || ch2 >= REMEMBER_FROM {
+            self.pool.remember(peer, now, strong);
         }
         Accept::Reply(n)
     }
@@ -891,10 +902,11 @@ struct Reply {
     fragmented: bool,
 }
 
-/// The ClientHello2 length (estimated) from which the pool remembers the
-/// address of an unfragmented ClientHello1 it answers: below that,
-/// ClientHello2 most likely comes whole on today's paths (and if not, it is
-/// answered after its retransmission, [`DropReason::RetryBuffered`]).
+/// The ClientHello1 datagram length, or the ClientHello2 length
+/// (estimated), from which the pool remembers the address of an
+/// unfragmented ClientHello1 it answers: below that, ClientHello2 most
+/// likely comes whole on today's paths (and if not, it is answered after
+/// its retransmission, [`DropReason::RetryBuffered`]).
 const REMEMBER_FROM: usize = 1000;
 
 /// Gives the ClientHello fragments of `datagram` (unprotected handshake

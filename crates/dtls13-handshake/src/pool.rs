@@ -310,7 +310,7 @@ impl PoolConfig {
                 // implemented (streaming)")
                 let quarter = self.max_bytes / 4;
                 let one = self.tuning.max_hello_len.saturating_add(ENTRY_OVERHEAD);
-                let table = self.effective_hrr_cache_size().saturating_mul(CACHE_SLOT);
+                let table = self.effective_hrr_cache_size().div_ceil(WAYS) * WAYS * CACHE_SLOT;
                 if quarter < one || self.max_bytes - quarter < one.saturating_add(table) {
                     0
                 } else {
@@ -381,7 +381,7 @@ impl PoolConfig {
         }
         let one = t.max_hello_len.saturating_add(ENTRY_OVERHEAD);
         let reserved = self.effective_reserved_bytes();
-        let table = self.effective_hrr_cache_size().saturating_mul(CACHE_SLOT);
+        let table = self.effective_hrr_cache_size().div_ceil(WAYS) * WAYS * CACHE_SLOT;
         if reserved > self.max_bytes
             || self.max_bytes - reserved < one.saturating_add(table)
             || (reserved != 0 && reserved < one)
@@ -450,6 +450,8 @@ struct HrrCache {
 }
 
 const WAYS: usize = 4;
+/// The bit of a slot's time that marks a strong entry.
+const STRONG: u64 = 1 << 63;
 /// The bytes of one slot of the address table.
 pub(crate) const CACHE_SLOT: usize = 16;
 
@@ -476,26 +478,45 @@ impl HrrCache {
         usize::try_from(fp % sets.max(1) as u64).unwrap_or(0) * WAYS
     }
 
-    fn insert(&mut self, fp: u64, now: Instant) {
+    /// Remembers `fp`. A *strong* entry (the sender paid for it with a
+    /// long or fragmented ClientHello1) takes an empty or expired slot,
+    /// else the oldest weak one, else the oldest; a *weak* one takes an
+    /// empty, expired or weak slot only, so that cheap hellos cannot push
+    /// strong entries out.
+    fn insert(&mut self, fp: u64, now: Instant, strong: bool) {
         if self.slots.is_empty() {
             return;
         }
         let t = self.stamp(now);
+        let lifetime = self.lifetime_ms;
         let at = self.set(fp);
         let Some(set) = self.slots.get_mut(at..at + WAYS) else {
             return;
         };
+        let time = |s: &(u64, u64)| s.1 & !STRONG;
+        let is_strong = |s: &(u64, u64)| s.1 & STRONG != 0;
+        let free = |s: &(u64, u64)| s.1 == 0 || t.saturating_sub(time(s)) >= lifetime;
         let slot = match set.iter().position(|s| s.1 != 0 && s.0 == fp) {
-            Some(i) => i,
-            // an empty slot is the oldest (0)
-            None => set
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.1)
-                .map_or(0, |(i, _)| i),
+            // the same address again: a weak entry does not weaken it
+            Some(i) => Some(i),
+            None => set.iter().position(free).or_else(|| {
+                let oldest = |weak_only: bool| {
+                    set.iter()
+                        .enumerate()
+                        .filter(|(_, s)| !weak_only || !is_strong(s))
+                        .min_by_key(|(_, s)| time(s))
+                        .map(|(i, _)| i)
+                };
+                if strong {
+                    oldest(true).or_else(|| oldest(false))
+                } else {
+                    oldest(true)
+                }
+            }),
         };
-        if let Some(s) = set.get_mut(slot) {
-            *s = (fp, t);
+        if let Some(s) = slot.and_then(|i| set.get_mut(i)) {
+            let keep = s.0 == fp && is_strong(s);
+            *s = (fp, t | if strong || keep { STRONG } else { 0 });
         }
     }
 
@@ -508,7 +529,7 @@ impl HrrCache {
         let lifetime = self.lifetime_ms;
         self.slots.get(at..at + WAYS).is_some_and(|set| {
             set.iter()
-                .any(|s| s.1 != 0 && s.0 == fp && t.saturating_sub(s.1) < lifetime)
+                .any(|s| s.1 != 0 && s.0 == fp && t.saturating_sub(s.1 & !STRONG) < lifetime)
         })
     }
 }
@@ -875,9 +896,10 @@ impl Pool {
 
     /// Remembers that `peer` was sent a HelloRetryRequest: its next
     /// fragmented hello is buffered, in the reserve.
-    pub(crate) fn remember(&mut self, peer: &ClientAddress, now: Instant) {
+    /// `strong`: the sender paid for it (see [`HrrCache::insert`]).
+    pub(crate) fn remember(&mut self, peer: &ClientAddress, now: Instant, strong: bool) {
         let fp = self.addr(peer);
-        self.cache.insert(fp, now);
+        self.cache.insert(fp, now, strong);
     }
 
     /// Whether `peer` was sent a HelloRetryRequest within the cache's
@@ -1201,13 +1223,27 @@ impl Pool {
                 return Pooled::Malformed;
             }
         };
-        let whole = match &mut entry.body {
-            Body::Streamed(s) => {
-                if s.parser.has_cookie() {
+        // a cookie appeared: its bytes are kept if they fit, else dropped
+        // (the hello is then answered after its retransmission, without
+        // the cookie being checked: a fragmented hello's address is
+        // remembered anyway)
+        let new_cookie = matches!(&entry.body, Body::Streamed(s)
+            if s.parser.has_cookie() && !s.cookie_charged);
+        if new_cookie {
+            let fits = self.reserve_extra(id, COOKIE_CHARGE);
+            if let Some(Body::Streamed(s)) = self.entries.get_mut(&id).map(|e| &mut e.body) {
+                if fits {
                     s.cookie_charged = true;
+                } else {
+                    s.parser.forget_cookie();
                 }
-                s.parser.position() == s.parser.len()
             }
+        }
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return Pooled::Refused;
+        };
+        let whole = match &entry.body {
+            Body::Streamed(s) => s.parser.position() == s.parser.len(),
             Body::Buffered(_) => false,
         };
         if whole {
@@ -1516,8 +1552,18 @@ fn take_streamed(
             ack: None,
         };
     }
-    if off <= pos {
-        if s.parser.feed(setup, &frag.fragment[pos - off..]).is_err() {
+    if off < pos {
+        // overlaps bytes taken in a range not seen: its overlap cannot be
+        // checked, so it is not taken (a forger would otherwise need no
+        // boundary). A client whose path MTU changed resends from a new
+        // head, which starts the hello again
+        return Took::Bytes {
+            new: false,
+            ack: None,
+        };
+    }
+    if off == pos {
+        if s.parser.feed(setup, frag.fragment).is_err() {
             return Took::Malformed;
         }
         entry.received = entry.received.saturating_add(datagram_len);
@@ -1770,18 +1816,18 @@ mod tests {
         let mut c = HrrCache::new(16, Duration::from_secs(30));
         let t = Instant::now();
         assert!(!c.contains(fp(0), t));
-        c.insert(fp(0), t);
+        c.insert(fp(0), t, true);
         assert!(c.contains(fp(0), t + Duration::from_secs(29)));
         assert!(!c.contains(fp(0), t + Duration::from_secs(30)));
         assert!(!c.contains(fp(1), t));
         // full: the oldest of a set goes first, and the table never grows
         for i in 1..1000 {
-            c.insert(fp(i), t + Duration::from_millis(u64::from(i)));
+            c.insert(fp(i), t + Duration::from_millis(u64::from(i)), true);
         }
         assert_eq!(c.slots.len(), 16);
         assert!(c.contains(fp(999), t + Duration::from_secs(1)));
         let mut none = HrrCache::new(0, Duration::from_secs(30));
-        none.insert(fp(0), t);
+        none.insert(fp(0), t, true);
         assert!(!none.contains(fp(0), t));
     }
 
@@ -1840,7 +1886,7 @@ mod tests {
         assert_eq!(p.len(), 0);
         // a remembered address is buffered even where streaming is allowed,
         // in the reserve
-        p.remember(&peer(2), now);
+        p.remember(&peer(2), now, true);
         assert!(matches!(
             p.push(
                 now,
@@ -1899,7 +1945,7 @@ mod tests {
             let bytes = data.get(off..end).unwrap_or(&[]);
             let who = peer((r >> 40) as u16 % 8);
             if r % 97 == 0 {
-                p.remember(&who, now);
+                p.remember(&who, now, r % 2 == 0);
             }
             let stream = r >> 63 == 1;
             let _ = p.push(
@@ -1913,5 +1959,114 @@ mod tests {
             );
             p.check();
         }
+    }
+
+    #[test]
+    fn weak_entries_do_not_push_strong_ones_out() {
+        let fp = |i: u64| i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut c = HrrCache::new(64, Duration::from_secs(30));
+        let t = Instant::now();
+        for i in 0..64 {
+            c.insert(fp(i), t, true);
+        }
+        // a flood of weak entries: every strong one stays
+        for i in 1000..100_000 {
+            c.insert(fp(i), t + Duration::from_millis(1), false);
+        }
+        let kept = (0..64).filter(|&i| c.contains(fp(i), t)).count();
+        assert_eq!(kept, 64);
+        // strong ones push the oldest out
+        for i in 200..264 {
+            c.insert(fp(i), t + Duration::from_millis(2), true);
+        }
+        assert!((200..264).filter(|&i| c.contains(fp(i), t)).count() > 30);
+        // and expired slots are free for weak ones
+        let later = t + Duration::from_secs(31);
+        c.insert(fp(5000), later, false);
+        assert!(c.contains(fp(5000), later));
+    }
+
+    #[test]
+    fn a_cookie_without_room_is_dropped_not_the_hello() {
+        use dtls13_codec::{
+            CipherSuite, ClientHello, Encode, Extension, Extensions, KeyShareEntry, List,
+            NamedGroup, ProtocolVersion, SignatureScheme,
+        };
+        let setup = StreamSetup::new(
+            &*dtls13_crypto::aws_lc_rs::provider(),
+            Some(vec![(
+                CipherSuite::TLS_AES_128_GCM_SHA256,
+                dtls13_crypto::HashAlgorithm::Sha256,
+            )]),
+        )
+        .unwrap();
+        let groups = [NamedGroup::X25519];
+        let x = [9u8; 32];
+        let shares = [KeyShareEntry {
+            group: NamedGroup::X25519,
+            key_exchange: &x,
+        }];
+        let versions = [ProtocolVersion::DTLS1_3];
+        let schemes = [SignatureScheme::ECDSA_SECP256R1_SHA256];
+        let cookie = [3u8; 80];
+        let ext = [
+            Extension::SupportedVersions(List::from_items(&versions)),
+            Extension::SupportedGroups(List::from_items(&groups)),
+            Extension::SignatureAlgorithms(List::from_items(&schemes)),
+            Extension::Cookie(&cookie),
+            Extension::KeyShareClient(List::from_items(&shares)),
+        ];
+        let suites = [CipherSuite::TLS_AES_128_GCM_SHA256];
+        let body = ClientHello {
+            legacy_version: ProtocolVersion::DTLS1_2,
+            random: [1; 32],
+            legacy_session_id: &[],
+            cookie: &[],
+            cipher_suites: List::from_items(&suites),
+            compression_methods: &[0],
+            extensions: Some(Extensions::new(&ext)),
+        }
+        .encode_to_vec()
+        .unwrap();
+        // room for one streamed hello and not for its cookie
+        let base = stream_charge(&setup, false);
+        let mut config = PoolConfig::default();
+        config.tuning.max_hello_len = 300;
+        config.tuning.min_hello_len = 1;
+        config.tuning.reserved_bytes = Some(0);
+        config.tuning.hrr_cache_size = Some(4);
+        config.max_bytes = 300 + ENTRY_OVERHEAD + 4 * CACHE_SLOT;
+        assert!(config.validate().is_ok());
+        assert!(base <= 300 + ENTRY_OVERHEAD && base + COOKIE_CHARGE > 300 + ENTRY_OVERHEAD);
+        let mut p = Pool::new(config);
+        let now = Instant::now();
+        let len = body.len() as u32;
+        assert!(matches!(
+            p.push(
+                now,
+                &peer(0),
+                0,
+                &frag(0, len, 0, &body[..60]),
+                80,
+                Some(&setup),
+                true
+            ),
+            Pooled::Pending
+        ));
+        p.check();
+        let Pooled::Streamed(done) = p.push(
+            now,
+            &peer(0),
+            1,
+            &frag(0, len, 60, &body[60..]),
+            200,
+            Some(&setup),
+            true,
+        ) else {
+            panic!()
+        };
+        assert!(done.hello.cookie_unverified);
+        assert!(done.hello.cookie.is_none());
+        assert_eq!(p.bytes(), 0);
     }
 }

@@ -2886,7 +2886,10 @@ RFC 8446 §4.1.2, §4.4.1 (fetched 2026-12-10).
     whole), more than 8 server name types, a prefix longer than 256
     bytes, a missing hash, or a cookie (a
     ClientHello2, below). The pool then remembers the address, the hello
-    is dropped (`DropReason::RetryBuffered`), and the client's
+    is dropped (`DropReason::RetryBuffered`) before `ChooseConfig` is
+    asked (a chooser that routes on a name the skeleton lacks would refuse
+    every transmission: the re-review's probe,
+    `a_chooser_never_sees_a_cut_name_list`), and the client's
     retransmission is buffered whole and answered as usual, one
     retransmission timeout later.
   - **Unauthenticated bytes.** A streamed hello cannot replace bytes it
@@ -2897,19 +2900,25 @@ RFC 8446 §4.1.2, §4.4.1 (fetched 2026-12-10).
       again from it, so the client's own head wins in the end (a forged
       head planted before the client's was otherwise kept, and ClientHello2
       failed against its cookie);
-    - every fragment taken is remembered as a range with a keyed 64-bit
-      hash (8 at most); a fragment of the same range with other bytes
-      drops the hello (which of the two is forged is not known), and the
-      client's retransmission rebuilds it;
+    - every fragment taken is remembered as a range with 32 bits of a
+      keyed hash (8 at most); a fragment of the same range with other
+      bytes drops the hello (which of the two is forged is not known), and
+      the client's retransmission rebuilds it;
+    - a fragment that starts within the bytes taken but is not a range
+      seen is not taken (its overlap cannot be checked); a client whose
+      path MTU changed resends from a new head, which starts the hello
+      again;
     - nothing is held out of order before the first bytes are taken, a
       held fragment is used only if it starts exactly where the bytes
       taken end, and a held fragment of the same offset is replaced (a
       forged 64-byte fragment at the client's boundary, planted before the
       head, was otherwise taken: a wrong `Hash(ClientHello1)`, found only
       at Finished).
-    *Residual*: a forged fragment that arrives between the client's head
-    and its next fragment (the same flight, microseconds apart) and
-    exactly at the boundary is taken; the hello then completes with the
+    *Residual*: a forged fragment that starts exactly where the bytes
+    taken end and arrives between the client's head and its next fragment
+    (the same flight, microseconds apart) is taken, and so is a forged
+    fragment of the same offset that replaces a held one before the gap
+    closes; the hello then completes with the
     forged bytes (the client's Finished fails, the client restarts) or is
     dropped when the client's own fragment of that range arrives. The
     forger must know the address, the port, the hello's length, the
@@ -2948,7 +2957,11 @@ RFC 8446 §4.1.2, §4.4.1 (fetched 2026-12-10).
   cookie and a requested share). A remembered address's next fragmented
   hello is buffered as in M10, charged to the reserve
   (`PoolTuning::reserved_bytes`, a quarter of the budget), else to the
-  rest. A ClientHello2 from an address the pool forgot is streamed; its
+  rest. An address is remembered *strongly* when the sender paid for it
+  (ClientHello1 came in fragments or in a datagram of 1000 bytes or
+  more), *weakly* when only ClientHello2 will be long (a short
+  ClientHello1 whose HelloRetryRequest asks for a hybrid share); a weak
+  entry never pushes a strong one out of its set. A ClientHello2 from an address the pool forgot is streamed; its
   cookie is checked when it is whole: invalid gets illegal_parameter as
   before, valid makes the pool remember the address
   (`DropReason::RetryBuffered`). Under `CookiePolicy::WhenNeeded` every
@@ -2960,10 +2973,23 @@ RFC 8446 §4.1.2, §4.4.1 (fetched 2026-12-10).
     holds a reserve entry as in M10. Only the cookie proves the address,
     and OpenSSL puts it after the key share. *Cycling the table* so that
     a genuine client's address is forgotten between its HelloRetryRequest
-    and its ClientHello2 takes 4096 such hellos within the client's round
-    trip (about 31 Mbit/s for one second); the client then gets its
-    ClientHello2 answered after one retransmission, or not at all while
-    the cycling lasts.
+    and its ClientHello2: with 4-way sets of 1024, an entry is pushed out
+    once four newer ones land in its set, which 4096 inserts within the
+    client's round trip do with probability 57 % (Poisson with mean 4),
+    10,000 with 99 %. A *weak* entry is cycled by small spoofed hellos
+    (164 bytes that list X25519MLKEM768 and send an X25519 share: about
+    5.4 Mbit/s for a second for 57 %); a *strong* one only by hellos of
+    1000 bytes or more (about 33 Mbit/s for a second for 57 %, 80 for
+    99 %). A forgotten client gets its ClientHello2 answered after one
+    retransmission, or not at all while the cycling lasts.
+  - A streamed ClientHello2 whose cookie's bytes do not fit the pool
+    (the cookie is charged when it appears) keeps going without them; it
+    is answered after its retransmission without the cookie being checked
+    (its address remembered strongly, as for any fragmented hello).
+  - *Upgrading* a running server: the cookies of HelloRetryRequests sent
+    before the upgrade for a SHA-384 suite bind ClientHello1 with
+    SHA-384; their ClientHello2s get illegal_parameter once (the client
+    starts again).
 - **Retention.** `PoolConfig::lifetime` is now a keepalive: a hello is
   dropped 5 s after the last fragment that brought new bytes (longer than
   the client's first two retransmission intervals), and at most

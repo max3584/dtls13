@@ -271,6 +271,8 @@ pub(crate) struct StreamHello {
     /// Something the stream cannot answer exactly as the whole hello
     /// would be answered (names that do not fit, many server name types).
     fallback: bool,
+    /// A cookie whose bytes were dropped ([`forget_cookie`](Self::forget_cookie)).
+    cookie_unverified: bool,
     info: Option<Box<Info>>,
     /// The cookie extension, if any (a ClientHello2): its bytes, up to
     /// one more than the longest cookie (so that a longer one fails the
@@ -364,6 +366,7 @@ impl StreamHello {
             name_types: [0; MAX_NAME_TYPES],
             n_name_types: 0,
             fallback: false,
+            cookie_unverified: false,
             info: (!setup.is_fixed()).then(Info::new),
             cookie: None,
             binding: setup.sha256.start(),
@@ -385,7 +388,14 @@ impl StreamHello {
     /// Whether a cookie extension appeared (its bytes are kept:
     /// [`COOKIE_CHARGE`]).
     pub(crate) fn has_cookie(&self) -> bool {
-        self.cookie.is_some()
+        self.cookie.is_some() || self.cookie_unverified
+    }
+
+    /// Drops the cookie's bytes (no room for them): the hello is then
+    /// [`StreamedHello::cookie_unverified`].
+    pub(crate) fn forget_cookie(&mut self) {
+        self.cookie = None;
+        self.cookie_unverified = true;
     }
 
     /// Takes the next bytes of the hello (from [`position`](Self::position)
@@ -941,6 +951,7 @@ impl StreamHello {
             info: self.info,
             cookie: self.cookie,
             fallback: self.fallback,
+            cookie_unverified: self.cookie_unverified,
             digests,
             binding,
         })
@@ -964,6 +975,8 @@ pub(crate) struct StreamedHello {
     /// The hello cannot be answered from what was kept (see
     /// [`NAME_BYTES`]): the acceptor has its retransmission buffered.
     pub fallback: bool,
+    /// It had a cookie whose bytes there was no room to keep.
+    pub cookie_unverified: bool,
     digests: [Option<Digest>; 2],
     /// `retry_binding` (SHA-256).
     pub binding: [u8; BINDING_LEN],
