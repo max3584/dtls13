@@ -2551,10 +2551,21 @@ unchanged (every OpenSSL recording also replays byte for byte through
 `validate` + `build`, `tests/recorded.rs`; a provider that counts key
 exchanges and signatures shows none before `build`, `tests/deferred.rs`).
 The routing rules stay: a `ValidatedHello` carries the same
-`AcceptedHello` (`may_replace_existing`) the connection would have, and
-until it is built a retransmitted ClientHello goes to the acceptor again
-(`ValidatedHello::client_random` tells the embedder it is the same
-hello).
+`AcceptedHello` (`may_replace_existing`) the connection would have. Until
+it is built `Acceptor::route` knows nothing of it, so the embedder keeps
+its pending hellos (and builds in flight) by address and routes as for a
+connection: the same hello again (`ValidatedHello::is_retransmission`) is
+dropped, another goes to `validate_requiring_cookie` and replaces the
+pending one only if `may_replace_existing` (under `WhenNeeded` a spoofed
+hello must not displace a legitimate pending one). A value holds a copy
+of its ClientHello (up to 16 KiB), and under `WhenNeeded` unvalidated
+values come at packet rate, so the embedder bounds them by count and
+`memory_usage`, prefers validated ones, and drops stale ones
+(`validated_at`, the `now` of the `validate` call). In DTLS 1.3 the build
+negotiates again, so `ResolvesServerCert::resolve` is called at
+`validate` and at `build` (once with `accept`); a resolver should be
+pure, and a `None` at the build gives `Reply` with handshake_failure.
+DTLS 1.2 keeps the parameters `validate` negotiated.
 
 ### 4.3 How rproxy drives it
 

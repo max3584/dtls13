@@ -506,11 +506,37 @@ impl Acceptor {
     /// as from `accept`, byte for byte; `accept` is this followed at once
     /// by `build`.
     ///
+    /// # Pending hellos
+    ///
     /// No connection exists until `build` returns one, so
-    /// [`route`](Self::route) sends a retransmission of the ClientHello
-    /// here again meanwhile: keep the [`ValidatedHello`]s you have not
-    /// built yet by address if a second one should not be made
-    /// ([`ValidatedHello::client_random`] tells a retransmission).
+    /// [`route`](Self::route) sends the address's datagrams here
+    /// meanwhile. Keep the [`ValidatedHello`]s not built yet (and the
+    /// builds in flight) by address, and route a ClientHello from an
+    /// address that has one as if it had a connection:
+    ///
+    /// - the same hello again
+    ///   ([`ValidatedHello::is_retransmission`]): drop it; the build will
+    ///   answer it (with its flight, which the connection resends on the
+    ///   client's next retransmission);
+    /// - another hello: [`validate_requiring_cookie`](Self::validate_requiring_cookie),
+    ///   and let its result replace the pending one only if
+    ///   [`may_replace_existing`](AcceptedHello::may_replace_existing)
+    ///   (RFC 9147 §5.11). Under [`CookiePolicy::WhenNeeded`] a hello
+    ///   without a cookie is not validated, and anyone who knows the
+    ///   address could have sent it: it must not displace a pending hello
+    ///   or a connection.
+    ///
+    /// # Bounding what is outstanding
+    ///
+    /// Each value holds a copy of its ClientHello (up to 16 KiB;
+    /// [`ValidatedHello::memory_usage`]). With [`CookiePolicy::Always`] a
+    /// value needs a cookie, that is one round trip from the address;
+    /// under [`CookiePolicy::WhenNeeded`] an unvalidated one can come with
+    /// every datagram. Bound the values you keep (by count and by
+    /// `memory_usage`, overall and per address or prefix), prefer the
+    /// address-validated ones when shedding, and drop those older than a
+    /// few retransmission intervals ([`ValidatedHello::validated_at`]):
+    /// their client has given up or resent its hello.
     pub fn validate(
         &mut self,
         now: Instant,
@@ -1393,6 +1419,7 @@ pub struct ValidatedHello {
     peer: ClientAddress,
     hello: AcceptedHello,
     random: [u8; 32],
+    validated_at: Instant,
     kind: Kind,
 }
 
@@ -1428,6 +1455,7 @@ impl ValidatedHello {
             peer,
             hello,
             random,
+            validated_at: setup.now,
             kind,
         }
     }
@@ -1460,6 +1488,19 @@ impl ValidatedHello {
         self.random
     }
 
+    /// Whether `datagram` carries this ClientHello again (a ClientHello
+    /// with the same random, [`Acceptor::client_hello_random`]): a
+    /// retransmission to drop while this value waits to be built.
+    pub fn is_retransmission(&self, datagram: &[u8]) -> bool {
+        Acceptor::client_hello_random(datagram) == Some(self.random)
+    }
+
+    /// The `now` given to the [`Acceptor::validate`] call that made this
+    /// value: to drop values that waited too long.
+    pub fn validated_at(&self) -> Instant {
+        self.validated_at
+    }
+
     /// The configuration chosen for the client.
     pub fn config(&self) -> &Arc<ServerConfig> {
         &self.config
@@ -1475,8 +1516,8 @@ impl ValidatedHello {
         core::mem::size_of::<Self>()
             .saturating_add(self.body.capacity())
             .saturating_add(retry)
-            .saturating_add(self.hello.server_name.as_ref().map_or(0, String::len))
-            .saturating_add(self.hello.alpn.as_ref().map_or(0, Vec::len))
+            .saturating_add(self.hello.server_name.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.hello.alpn.as_ref().map_or(0, Vec::capacity))
     }
 
     /// Builds the connection: [`Accept::New`], with the first flight
@@ -1485,6 +1526,15 @@ impl ValidatedHello {
     /// an invalid key share, found by the key exchange) to send to the
     /// client; or [`Accept::Drop`] for a local failure. The same as
     /// [`Acceptor::accept`] would have returned for the ClientHello.
+    ///
+    /// In DTLS 1.3 the build negotiates again from the ClientHello, so
+    /// the configuration's
+    /// [`ResolvesServerCert::resolve`](dtls13_cert::ResolvesServerCert::resolve)
+    /// is called twice for a hello taken through `validate` and `build`
+    /// (once in each; `accept` calls it once). A resolver should give the
+    /// same answer for the same hello; if it gives none at the build, the
+    /// result is [`Accept::Reply`] with a handshake_failure alert. (DTLS
+    /// 1.2 keeps what `validate` negotiated.)
     pub fn build(self, now: Instant, out: &mut [u8]) -> Accept {
         let Self {
             config,

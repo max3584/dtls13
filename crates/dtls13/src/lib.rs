@@ -252,12 +252,31 @@
 //! # }
 //! ```
 //!
-//! Until `build` returns a connection, a retransmitted ClientHello is
-//! routed to the acceptor again and validated again (cheaply); keep the
-//! hellos you have not built yet by address if a second one must not be
-//! made ([`ValidatedHello::client_random`][server::ValidatedHello::client_random]
-//! tells a retransmission). The echo example (`examples/echo_server.rs`)
-//! admits before it builds.
+//! Until `build` returns a connection, [`Acceptor::route`][server::Acceptor::route]
+//! knows nothing of the hello, so keep the hellos not built yet (and the
+//! builds in flight) by address and apply the routing rules above to them
+//! as to a connection:
+//!
+//! - the same ClientHello again
+//!   ([`ValidatedHello::is_retransmission`][server::ValidatedHello::is_retransmission]):
+//!   drop it, the build answers it;
+//! - another ClientHello from that address: `validate_requiring_cookie`,
+//!   and replace the pending hello only with a result that
+//!   [`may_replace_existing`][server::AcceptedHello::may_replace_existing].
+//!   Under `CookiePolicy::WhenNeeded` an unvalidated hello could come from
+//!   anyone who knows the address and must not displace a legitimate
+//!   pending one.
+//!
+//! Bound what you keep: each value holds a copy of its ClientHello (up to
+//! 16 KiB, [`ValidatedHello::memory_usage`][server::ValidatedHello::memory_usage]),
+//! and under `WhenNeeded` unvalidated values can arrive at packet rate.
+//! Cap them by count and bytes (overall and per source), prefer
+//! address-validated ones when shedding, and drop stale ones
+//! ([`ValidatedHello::validated_at`][server::ValidatedHello::validated_at]).
+//! In DTLS 1.3 the build negotiates again, so the certificate resolver is
+//! called at `validate` and at `build`: keep it pure (a `None` at the
+//! build gives a handshake_failure alert). The echo example
+//! (`examples/echo_server.rs`) admits before it builds.
 //!
 //! # Features
 //!
@@ -304,6 +323,9 @@
 [server::ServerConnection]: server::ServerConnection
 [server::ServerConnection::is_closed]: server::ServerConnection::is_closed
 [server::ServerConnection::poll_timeout]: server::ServerConnection::poll_timeout
+[server::ValidatedHello::is_retransmission]: server::ValidatedHello::is_retransmission
+[server::ValidatedHello::memory_usage]: server::ValidatedHello::memory_usage
+[server::ValidatedHello::validated_at]: server::ValidatedHello::validated_at
 [server::Acceptor::validate]: server::Acceptor::validate
 [server::Acceptor::validate_requiring_cookie]: server::Acceptor::validate_requiring_cookie
 [server::Route::AcceptRequiringCookie]: server::Route::AcceptRequiringCookie
@@ -328,6 +350,9 @@
 [server::ServerConnection]: https://docs.rs/dtls13-handshake
 [server::ServerConnection::is_closed]: https://docs.rs/dtls13-handshake
 [server::ServerConnection::poll_timeout]: https://docs.rs/dtls13-handshake
+[server::ValidatedHello::is_retransmission]: https://docs.rs/dtls13-handshake
+[server::ValidatedHello::memory_usage]: https://docs.rs/dtls13-handshake
+[server::ValidatedHello::validated_at]: https://docs.rs/dtls13-handshake
 [server::Acceptor::validate]: https://docs.rs/dtls13-handshake
 [server::Acceptor::validate_requiring_cookie]: https://docs.rs/dtls13-handshake
 [server::Route::AcceptRequiringCookie]: https://docs.rs/dtls13-handshake

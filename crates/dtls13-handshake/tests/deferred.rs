@@ -392,3 +392,36 @@ fn dtls12_through_the_hello_verify_request() {
     let after = expensive();
     assert_eq!((after.0 - before.0, after.1 - before.1), (1, 1));
 }
+
+#[test]
+fn pending_hellos_tell_their_retransmissions_and_their_age() {
+    let mut a = acceptor(counted_config(false));
+    let (_, ch2) = client_hello2(&mut a, ClientConfig::new());
+    let mut out = vec![0u8; 4096];
+    let at = Instant::now();
+    let v = validated(a.validate(at, &client_address(), &ch2, &mut out));
+    assert_eq!(v.validated_at(), at);
+    assert!(v.is_retransmission(&ch2));
+    // another client's hello (another random) is not
+    let (_, other) = client_hello1(ClientConfig::new());
+    assert!(!v.is_retransmission(&other));
+    assert!(!v.is_retransmission(b"junk"));
+    // the rule for another hello from the same address: only a validated
+    // one replaces the pending one, and validate_requiring_cookie gives no
+    // other kind
+    let mut b = Acceptor::with_config(
+        counted_config(false),
+        CookiePolicy::WhenNeeded(cookie_keys()),
+    )
+    .with_time_provider(Arc::new(FixedTime(NOW_UNIX)));
+    let mut cfg = ClientConfig::new();
+    cfg.extra_extensions = vec![(21, vec![0; 1400])];
+    cfg.mtu = 9000;
+    let (_, spoofed) = client_hello1(cfg);
+    let unvalidated = validated(b.validate(at, &client_address(), &spoofed, &mut out));
+    assert!(!unvalidated.hello().may_replace_existing());
+    assert!(matches!(
+        b.validate_requiring_cookie(at, &client_address(), &spoofed, &mut out),
+        Accept::Reply(_)
+    ));
+}
