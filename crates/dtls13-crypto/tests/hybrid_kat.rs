@@ -178,7 +178,7 @@ impl KxPending for FixedPending {
         &self.share
     }
 
-    fn finish(self: Box<Self>, server_share: &[u8]) -> Result<SharedSecret, KxError> {
+    fn agree(&self, server_share: &[u8]) -> Result<SharedSecret, KxError> {
         FixedX25519 {
             private: self.private.clone(),
         }

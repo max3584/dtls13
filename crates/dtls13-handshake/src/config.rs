@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dtls13_cert::{CertifiedKey, ClientCertVerifier, ResolvesServerCert, StaticCertResolver};
-use dtls13_codec::{CipherSuite, NamedGroup};
-use dtls13_crypto::{CryptoProvider, KxGroup, Tls13Suite};
+use dtls13_codec::{CipherSuite, DtlsVersion, NamedGroup};
+use dtls13_crypto::{CryptoProvider, KxGroup, Tls12Suite, Tls13Suite};
 use dtls13_fragment::{DEFAULT_MAX_ACK_RECORDS, ReassemblyLimits, TimerConfig};
 use dtls13_record::{MAX_INNER_PLAINTEXT_LEN, MIN_RECORD_SIZE_LIMIT, RecordConfig};
 
@@ -87,14 +87,17 @@ impl Default for Limits {
     }
 }
 
-/// The configuration of a DTLS 1.3 server: what it offers, its
+/// The configuration of a DTLS server: the versions it speaks (DTLS 1.3,
+/// and DTLS 1.2 with the `dtls12` feature), what it offers, its
 /// certificates, its limits and timers. Built with
 /// `ServerConfig::builder` (feature `aws-lc-rs`) or
 /// [`ServerConfig::builder_with_provider`]
 /// and shared by every connection that uses it (`Arc<ServerConfig>`).
 pub struct ServerConfig {
     pub(crate) provider: Arc<dyn CryptoProvider>,
+    pub(crate) versions: Vec<DtlsVersion>,
     pub(crate) suites: Vec<&'static Tls13Suite>,
+    pub(crate) suites12: Vec<&'static Tls12Suite>,
     pub(crate) groups: Vec<&'static dyn KxGroup>,
     pub(crate) cert_resolver: Arc<dyn ResolvesServerCert>,
     pub(crate) client_verifier: Option<Arc<dyn ClientCertVerifier>>,
@@ -116,9 +119,14 @@ pub struct ServerConfig {
 impl fmt::Debug for ServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerConfig")
+            .field("versions", &self.versions)
             .field(
                 "suites",
                 &self.suites.iter().map(|s| s.suite()).collect::<Vec<_>>(),
+            )
+            .field(
+                "dtls12_suites",
+                &self.suites12.iter().map(|s| s.suite()).collect::<Vec<_>>(),
             )
             .field(
                 "groups",
@@ -145,7 +153,9 @@ impl ServerConfig {
     pub fn builder_with_provider(provider: Arc<dyn CryptoProvider>) -> ServerConfigBuilder {
         ServerConfigBuilder {
             provider,
+            versions: None,
             suites: None,
+            suites12: None,
             groups: None,
             cert_resolver: None,
             client_verifier: None,
@@ -170,9 +180,25 @@ impl ServerConfig {
         &self.provider
     }
 
-    /// The cipher suites, in the server's order of preference.
+    /// The protocol versions the server speaks. DTLS 1.3 is chosen whenever
+    /// the client offers it (docs/DESIGN.md §5.9).
+    pub fn versions(&self) -> &[DtlsVersion] {
+        &self.versions
+    }
+
+    /// Whether the server speaks `version`.
+    pub fn supports(&self, version: DtlsVersion) -> bool {
+        self.versions.contains(&version)
+    }
+
+    /// The DTLS 1.3 cipher suites, in the server's order of preference.
     pub fn cipher_suites(&self) -> impl Iterator<Item = CipherSuite> + '_ {
         self.suites.iter().map(|s| s.suite())
+    }
+
+    /// The DTLS 1.2 cipher suites, in the server's order of preference.
+    pub fn dtls12_cipher_suites(&self) -> impl Iterator<Item = CipherSuite> + '_ {
+        self.suites12.iter().map(|s| s.suite())
     }
 
     /// The key exchange groups, in the server's order of preference.
@@ -230,9 +256,27 @@ impl ServerConfig {
 /// Builds a [`ServerConfig`]. Everything has a default except the server's
 /// certificates ([`with_cert_resolver`](Self::with_cert_resolver) or
 /// [`with_single_cert`](Self::with_single_cert)).
+///
+/// # Main settings
+///
+/// The certificates; [`with_client_cert_verifier`](Self::with_client_cert_verifier)
+/// (client certificates); [`with_versions`](Self::with_versions) (DTLS 1.3
+/// and, with the `dtls12` feature, DTLS 1.2: both by default);
+/// [`with_alpn_protocols`](Self::with_alpn_protocols);
+/// [`with_mtu`](Self::with_mtu); [`with_idle_timeout`](Self::with_idle_timeout).
+///
+/// # Advanced
+///
+/// The rest have defaults that follow from the provider and the RFCs and
+/// rarely need changing: the cipher suites of each version (those of
+/// [`DEFAULT_CIPHER_SUITES`] and [`DEFAULT_DTLS12_CIPHER_SUITES`] the
+/// provider has), the groups, the limits, the timers and lingers, the
+/// record settings, the clock.
 pub struct ServerConfigBuilder {
     provider: Arc<dyn CryptoProvider>,
+    versions: Option<Vec<DtlsVersion>>,
     suites: Option<Vec<CipherSuite>>,
+    suites12: Option<Vec<CipherSuite>>,
     groups: Option<Vec<NamedGroup>>,
     cert_resolver: Option<Arc<dyn ResolvesServerCert>>,
     client_verifier: Option<Arc<dyn ClientCertVerifier>>,
@@ -254,20 +298,45 @@ pub struct ServerConfigBuilder {
 impl fmt::Debug for ServerConfigBuilder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ServerConfigBuilder")
+            .field("versions", &self.versions)
             .field("suites", &self.suites)
+            .field("dtls12_suites", &self.suites12)
             .field("groups", &self.groups)
             .field("mtu", &self.mtu)
             .finish_non_exhaustive()
     }
 }
 
-/// The default cipher suites, in order of preference: AES-128-GCM,
+/// The default DTLS 1.3 cipher suites, in order of preference: AES-128-GCM,
 /// AES-256-GCM, ChaCha20-Poly1305 (those the provider has).
 pub const DEFAULT_CIPHER_SUITES: &[CipherSuite] = &[
     CipherSuite::TLS_AES_128_GCM_SHA256,
     CipherSuite::TLS_AES_256_GCM_SHA384,
     CipherSuite::TLS_CHACHA20_POLY1305_SHA256,
 ];
+
+/// The default DTLS 1.2 cipher suites, in order of preference
+/// (docs/DESIGN.md §2: ECDHE_ECDSA with AEAD only): AES-128-GCM,
+/// AES-256-GCM (RFC 5289), ChaCha20-Poly1305 (RFC 7905); those the
+/// provider has. They serve ECDSA and Ed25519 certificates alike (RFC 8422
+/// §5.1.3).
+pub const DEFAULT_DTLS12_CIPHER_SUITES: &[CipherSuite] = &[
+    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+];
+
+/// The default protocol versions: DTLS 1.3 and, with the `dtls12` feature
+/// (on by default), DTLS 1.2. DTLS 1.3 is chosen whenever the client offers
+/// it; a server that negotiates DTLS 1.2 while it speaks DTLS 1.3 sets the
+/// downgrade sentinel (RFC 8446 §4.1.3).
+#[cfg(feature = "dtls12")]
+pub const DEFAULT_VERSIONS: &[DtlsVersion] = &[DtlsVersion::Dtls13, DtlsVersion::Dtls12];
+
+/// The default protocol versions: DTLS 1.3 (the `dtls12` feature, on by
+/// default, adds DTLS 1.2).
+#[cfg(not(feature = "dtls12"))]
+pub const DEFAULT_VERSIONS: &[DtlsVersion] = &[DtlsVersion::Dtls13];
 
 /// The default groups, in order of preference (docs/DESIGN.md §7.4):
 /// X25519MLKEM768 (with the `mlkem` feature, on by default), X25519,
@@ -323,10 +392,26 @@ impl ServerConfigBuilder {
         self
     }
 
-    /// The cipher suites, in order of preference. Default
+    /// The protocol versions to speak. Default [`DEFAULT_VERSIONS`]. DTLS
+    /// 1.2 needs the `dtls12` feature. Whatever the order, DTLS 1.3 is
+    /// chosen when the client offers it (docs/DESIGN.md §5.9).
+    pub fn with_versions(mut self, versions: &[DtlsVersion]) -> Self {
+        self.versions = Some(versions.to_vec());
+        self
+    }
+
+    /// The DTLS 1.3 cipher suites, in order of preference. Default
     /// [`DEFAULT_CIPHER_SUITES`].
     pub fn with_cipher_suites(mut self, suites: &[CipherSuite]) -> Self {
         self.suites = Some(suites.to_vec());
+        self
+    }
+
+    /// The DTLS 1.2 cipher suites, in order of preference. Default
+    /// [`DEFAULT_DTLS12_CIPHER_SUITES`]. Only the ECDHE_ECDSA AEAD suites
+    /// exist here (docs/DESIGN.md §2).
+    pub fn with_dtls12_cipher_suites(mut self, suites: &[CipherSuite]) -> Self {
+        self.suites12 = Some(suites.to_vec());
         self
     }
 
@@ -450,8 +535,9 @@ impl ServerConfigBuilder {
     ///
     /// # Errors
     ///
-    /// [`Error::Config`]: no certificates, a cipher suite or group the
-    /// provider does not have (or none at all), an MTU below
+    /// [`Error::Config`]: no certificates, no version, DTLS 1.2 without
+    /// the `dtls12` feature, a cipher suite or group the provider does not
+    /// have (or none at all for a version that is on), an MTU below
     /// [`MIN_MTU`], a record_size_limit below 64, or invalid limits or
     /// timer values.
     pub fn build(self) -> Result<ServerConfig, Error> {
@@ -477,7 +563,46 @@ impl ServerConfigBuilder {
                 .filter_map(|&s| self.provider.tls13_suite(s))
                 .collect(),
         };
-        if suites.is_empty() {
+        let versions_given = self.versions.is_some();
+        let mut versions: Vec<DtlsVersion> = Vec::with_capacity(2);
+        for v in self.versions.unwrap_or_else(|| DEFAULT_VERSIONS.to_vec()) {
+            if !versions.contains(&v) {
+                versions.push(v);
+            }
+        }
+        if versions.is_empty() {
+            return Err(Error::Config("no protocol version"));
+        }
+        if !cfg!(feature = "dtls12") && versions.contains(&DtlsVersion::Dtls12) {
+            return Err(Error::Config("DTLS 1.2 needs the dtls12 feature"));
+        }
+        let suites12_given = self.suites12.is_some();
+        let suites12 = match self.suites12 {
+            Some(list) => {
+                let mut out: Vec<&'static Tls12Suite> = Vec::with_capacity(list.len());
+                for s in list {
+                    let suite = self.provider.tls12_suite(s).ok_or(Error::Config(
+                        "a DTLS 1.2 cipher suite the provider does not have",
+                    ))?;
+                    if !out.iter().any(|o| o.suite() == s) {
+                        out.push(suite);
+                    }
+                }
+                out
+            }
+            None => DEFAULT_DTLS12_CIPHER_SUITES
+                .iter()
+                .filter_map(|&s| self.provider.tls12_suite(s))
+                .collect(),
+        };
+        if suites12.is_empty() && versions.contains(&DtlsVersion::Dtls12) {
+            if versions_given || suites12_given {
+                return Err(Error::Config("no DTLS 1.2 cipher suite"));
+            }
+            // a provider without DTLS 1.2 suites: the default is DTLS 1.3 alone
+            versions.retain(|v| *v != DtlsVersion::Dtls12);
+        }
+        if suites.is_empty() && versions.contains(&DtlsVersion::Dtls13) {
             return Err(Error::Config("no cipher suite"));
         }
         let groups = match self.groups {
@@ -530,15 +655,19 @@ impl ServerConfigBuilder {
             return Err(Error::Config("idle timeout of zero"));
         }
         // the record layer checks its own configuration
-        let probe = suites
-            .first()
-            .copied()
-            .ok_or(Error::Config("no cipher suite"))?;
-        dtls13_record::RecordLayer13::new(probe, self.record.clone())
-            .map_err(|_| Error::Config("invalid record layer configuration"))?;
+        if let Some(&probe) = suites.first() {
+            dtls13_record::RecordLayer13::new(probe, self.record.clone())
+                .map_err(|_| Error::Config("invalid record layer configuration"))?;
+        }
+        if let Some(&probe) = suites12.first() {
+            dtls13_record::RecordLayer12::new(probe, self.record.clone())
+                .map_err(|_| Error::Config("invalid record layer configuration"))?;
+        }
         Ok(ServerConfig {
             provider: self.provider,
+            versions,
             suites,
+            suites12,
             groups,
             cert_resolver,
             client_verifier: self.client_verifier,

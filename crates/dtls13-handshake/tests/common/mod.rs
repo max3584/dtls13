@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod client;
+pub mod client12;
 pub mod interop;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -23,6 +24,83 @@ use dtls13_sim::{Endpoint, SimClock};
 
 #[allow(unused_imports)]
 pub use client::{ClientConfig, ClientState, Misbehave, TestClient};
+#[allow(unused_imports)]
+pub use client12::{Client12Config, Client12State, Misbehave12, TestClient12};
+
+/// What the harnesses need of a test client, DTLS 1.3 or DTLS 1.2.
+pub trait PeerClient {
+    fn poll_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize>;
+    fn handle_datagram(&mut self, now: Instant, d: &mut [u8]);
+    fn poll_timeout(&self) -> Option<Instant>;
+    fn handle_timeout(&mut self, now: Instant);
+    /// The handshake is complete on the client's side.
+    fn is_done(&self) -> bool;
+    fn is_failed(&self) -> bool;
+    /// Seals application data, once connected.
+    fn send(&mut self, data: &[u8], out: &mut [u8]) -> Option<usize>;
+    fn received(&self) -> &[Vec<u8>];
+    fn describe(&self) -> String;
+}
+
+impl PeerClient for TestClient {
+    fn poll_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
+        TestClient::poll_transmit(self, now, out)
+    }
+    fn handle_datagram(&mut self, now: Instant, d: &mut [u8]) {
+        TestClient::handle_datagram(self, now, d)
+    }
+    fn poll_timeout(&self) -> Option<Instant> {
+        TestClient::poll_timeout(self)
+    }
+    fn handle_timeout(&mut self, now: Instant) {
+        TestClient::handle_timeout(self, now)
+    }
+    fn is_done(&self) -> bool {
+        TestClient::is_done(self)
+    }
+    fn is_failed(&self) -> bool {
+        TestClient::is_failed(self)
+    }
+    fn send(&mut self, data: &[u8], out: &mut [u8]) -> Option<usize> {
+        TestClient::send(self, data, out)
+    }
+    fn received(&self) -> &[Vec<u8>] {
+        &self.received
+    }
+    fn describe(&self) -> String {
+        format!("{:?}", self.state)
+    }
+}
+
+impl PeerClient for TestClient12 {
+    fn poll_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
+        TestClient12::poll_transmit(self, now, out)
+    }
+    fn handle_datagram(&mut self, now: Instant, d: &mut [u8]) {
+        TestClient12::handle_datagram(self, now, d)
+    }
+    fn poll_timeout(&self) -> Option<Instant> {
+        TestClient12::poll_timeout(self)
+    }
+    fn handle_timeout(&mut self, now: Instant) {
+        TestClient12::handle_timeout(self, now)
+    }
+    fn is_done(&self) -> bool {
+        TestClient12::is_done(self)
+    }
+    fn is_failed(&self) -> bool {
+        TestClient12::is_failed(self)
+    }
+    fn send(&mut self, data: &[u8], out: &mut [u8]) -> Option<usize> {
+        TestClient12::send(self, data, out)
+    }
+    fn received(&self) -> &[Vec<u8>] {
+        &self.received
+    }
+    fn describe(&self) -> String {
+        format!("{:?}", self.state)
+    }
+}
 
 /// The bytes of a fixture of dtls13-cert (`tests/fixtures/`, made by its
 /// `generate.sh`).
@@ -119,9 +197,9 @@ pub fn client_address() -> ClientAddress {
 
 /// One client against one acceptor, in memory, with a perfect network:
 /// every datagram is delivered in order. For the rule tests.
-pub struct Pair {
+pub struct Pair<C: PeerClient = TestClient> {
     pub acceptor: Acceptor,
-    pub client: TestClient,
+    pub client: C,
     pub conn: Option<Box<ServerConnection>>,
     pub now: Instant,
     pub events: Vec<Event>,
@@ -141,9 +219,22 @@ impl Pair {
     }
 
     pub fn with_acceptor(acceptor: Acceptor, client: ClientConfig) -> Self {
+        Pair::with_client(acceptor, TestClient::new(provider(), client))
+    }
+}
+
+impl Pair<TestClient12> {
+    /// A DTLS 1.2 client against `config`.
+    pub fn new12(config: Arc<ServerConfig>, client: Client12Config) -> Self {
+        Pair::with_client(acceptor(config), TestClient12::new(provider(), client))
+    }
+}
+
+impl<C: PeerClient> Pair<C> {
+    pub fn with_client(acceptor: Acceptor, client: C) -> Self {
         Self {
             acceptor,
-            client: TestClient::new(provider(), client),
+            client,
             conn: None,
             now: Instant::now(),
             events: Vec::new(),
@@ -322,6 +413,20 @@ pub fn connected(config: Arc<ServerConfig>, client: ClientConfig) -> Pair {
     p
 }
 
+/// A complete DTLS 1.2 handshake in memory; panics if it does not complete.
+pub fn connected12(config: Arc<ServerConfig>, client: Client12Config) -> Pair<TestClient12> {
+    let mut p = Pair::new12(config, client);
+    p.run();
+    assert!(
+        p.complete(),
+        "events {:?}, client {:?}",
+        p.events,
+        p.client.state
+    );
+    assert!(p.client.is_done(), "client {:?}", p.client.state);
+    p
+}
+
 // ------------------------------------------------------------------ simulator
 
 /// The server side as a simulator endpoint: an acceptor and the
@@ -478,15 +583,15 @@ impl Endpoint for ServerEndpoint {
 }
 
 /// A test client as a simulator endpoint, talking to endpoint `server`.
-pub struct ClientEndpoint {
-    pub client: TestClient,
+pub struct ClientEndpoint<C: PeerClient = TestClient> {
+    pub client: C,
     pub server: usize,
     /// Application datagrams to send once connected.
     pub to_send: VecDeque<Vec<u8>>,
 }
 
-impl ClientEndpoint {
-    pub fn new(client: TestClient, server: usize) -> Self {
+impl<C: PeerClient> ClientEndpoint<C> {
+    pub fn new(client: C, server: usize) -> Self {
         Self {
             client,
             server,
@@ -495,7 +600,7 @@ impl ClientEndpoint {
     }
 }
 
-impl Endpoint for ClientEndpoint {
+impl<C: PeerClient> Endpoint for ClientEndpoint<C> {
     fn handle_datagram(&mut self, now: Instant, _from: usize, d: &mut [u8]) {
         self.client.handle_datagram(now, d);
     }

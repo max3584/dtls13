@@ -40,18 +40,18 @@ dtls13-cookie = { version = "0.0.0", path = "../dtls13-cookie" }
 # verification, re-exported as `dtls13::cert`; the `webpki` feature builds
 # its rustls-webpki verifier.
 dtls13-cert = { version = "0.0.0", path = "../dtls13-cert", default-features = false }
-# The DTLS 1.3 server: the stateless acceptor and the server connection,
-# behind the `server` feature as `dtls13::server` (docs/DESIGN.md §3.13).
+# The server: the stateless acceptor and the server connection (DTLS 1.3,
+# and DTLS 1.2 with `dtls12`), behind the `server` feature as
+# `dtls13::server` (docs/DESIGN.md §3.13).
 dtls13-handshake = { version = "0.0.0", path = "../dtls13-handshake", default-features = false, optional = true }
 
 [features]
 # docs/DESIGN.md §3.13 plans server, client, dtls12, mlkem, aws-lc-rs,
 # webpki and std. Each comes with what it turns on, so that no feature is
-# a no-op: `client` with the client (M13), `dtls12` with the DTLS 1.2 state
-# machines (M11). `std` stays out: no_std is not a goal (decision Q7).
-default = ["server", "aws-lc-rs", "webpki", "mlkem"]
-# The DTLS 1.3 server, `dtls13::server`: Acceptor, ServerConfig,
-# ServerConnection.
+# a no-op: `client` with the client (M13). `std` stays out: no_std is not a
+# goal (decision Q7).
+default = ["server", "aws-lc-rs", "webpki", "mlkem", "dtls12"]
+# The server, `dtls13::server`: Acceptor, ServerConfig, ServerConnection.
 server = ["dep:dtls13-handshake"]
 # The default crypto provider, `dtls13::crypto::aws_lc_rs`, and
 # `ServerConfig::builder` with it.
@@ -62,6 +62,11 @@ webpki = ["dtls13-cert/webpki"]
 # (`dtls13::server::DEFAULT_GROUPS`, docs/DESIGN.md §7.4). Without it the
 # group can still be configured with `ServerConfigBuilder::with_groups`.
 mlkem = ["dtls13-handshake?/mlkem"]
+# The DTLS 1.2 server (RFC 6347): the HelloVerifyRequest cookie exchange and
+# the DTLS 1.2 state machine, in the server's default versions
+# (`dtls13::server::DEFAULT_VERSIONS`, docs/DESIGN.md §2). Without it the
+# server speaks DTLS 1.3 only.
+dtls12 = ["dtls13-handshake?/dtls12"]
 
 [[example]]
 name = "echo_server"

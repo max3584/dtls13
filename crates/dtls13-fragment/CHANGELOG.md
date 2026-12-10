@@ -8,6 +8,13 @@ the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Added
 
+- `FlightConfig::partial_fragment_ends_record` (on in
+  `FlightConfig::dtls12`): a fragment that is not a whole message is the
+  last one in its record, for webrtc-rs `dtls` 0.17, which slices a
+  record's fragments by their message length.
+- `Reassembler::next_ready_protection`: whether the message `pop` would
+  return is protected, without taking it (the DTLS 1.2 server leaves an
+  early protected Finished in place until the ChangeCipherSpec).
 - `Reassembler::received_bytes`: the bytes received so far of the
   messages held (the pending ClientHello pool of dtls13-handshake ranks
   its hellos by it).

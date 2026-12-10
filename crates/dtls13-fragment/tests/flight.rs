@@ -491,6 +491,67 @@ fn dtls12_flights_are_sent_whole() {
     }
 }
 
+/// `FlightConfig::dtls12`: a fragment that is not a whole message ends
+/// its record (webrtc-rs `dtls` 0.17 slices a record's fragments by their
+/// message length), whole messages still share records, and the bytes are
+/// the same. `FlightConfig::dtls13` packs as before.
+#[test]
+fn dtls12_partial_fragments_end_their_records() {
+    let bodies = [body(40, 1), body(700, 2), body(60, 3), body(0, 4)];
+    let types = [
+        HandshakeType::SERVER_HELLO,
+        CERT,
+        CV,
+        HandshakeType::SERVER_HELLO_DONE,
+    ];
+    let run = |config: FlightConfig| {
+        let mut f = Flight::new(config).unwrap();
+        for (i, t) in types.into_iter().enumerate() {
+            f.push(0, t, i as u16 + 1, Arc::from(bodies[i].as_slice()))
+                .unwrap();
+        }
+        transmit(&mut f, Instant::now(), 300, &mut 0)
+            .into_iter()
+            .map(|(_, _, payload)| pieces(&payload))
+            .collect::<Vec<_>>()
+    };
+    let whole = |p: &Piece| p.2 == 0 && p.3 == bodies[usize::from(p.1) - 1].len();
+    let records = run(FlightConfig::dtls12());
+    for r in &records {
+        for p in &r[..r.len() - 1] {
+            assert!(whole(p), "{p:?} is followed by more in {r:?}");
+        }
+    }
+    // the ServerHello and the first piece of the Certificate share a
+    // record; the last piece of the Certificate is alone, then
+    // CertificateVerify and ServerHelloDone together
+    assert_eq!(records[0].len(), 2);
+    assert_eq!(records.last().unwrap().len(), 2);
+    let flat = |rs: &[Vec<Piece>]| {
+        let mut covered: Vec<(u16, usize, usize)> =
+            rs.iter().flatten().map(|p| (p.1, p.2, p.3)).collect();
+        covered.sort();
+        covered
+    };
+    let dtls13 = run(FlightConfig::dtls13());
+    assert!(
+        dtls13.iter().any(|r| r.len() > 1 && !whole(&r[0])),
+        "DTLS 1.3 still packs after a partial fragment: {dtls13:?}"
+    );
+    // every byte once in both
+    for rs in [&records, &dtls13] {
+        let mut next = [0usize; 4];
+        for (seq, off, len) in flat(rs) {
+            let i = usize::from(seq) - 1;
+            assert_eq!(off, next[i]);
+            next[i] = off + len;
+        }
+        for i in 0..4 {
+            assert_eq!(next[i], bodies[i].len());
+        }
+    }
+}
+
 /// With the DTLS 1.3 cap, `round_pending` says the rest of the round is
 /// unsent, and an early transmission sends it.
 #[test]

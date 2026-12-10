@@ -401,6 +401,20 @@ impl Reassembler {
             .is_some_and(|s| u32::from(s.seq) == self.next && s.complete)
     }
 
+    /// The protection of the message [`pop`](Self::pop) would return, if
+    /// one is ready. A DTLS 1.2 endpoint takes the unprotected messages of
+    /// its peer's flight one by one and leaves a protected one (the
+    /// Finished, which may arrive before the ChangeCipherSpec) in place
+    /// until its state machine has accepted the ChangeCipherSpec.
+    pub fn next_ready_protection(&self) -> Option<Protection> {
+        let slot = self.slots.first()?;
+        (u32::from(slot.seq) == self.next && slot.complete).then_some(if slot.protected {
+            Protection::Protected
+        } else {
+            Protection::Unprotected
+        })
+    }
+
     /// True if any byte of the next expected message, or of a later one,
     /// has arrived in a protected record: the peer's next flight has
     /// started (RFC 9147 §7, "receiving a message from a handshake flight

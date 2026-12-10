@@ -1,8 +1,9 @@
-//! The sans-I/O DTLS 1.3 server ([RFC 9147]): a stateless [`Acceptor`]
-//! that validates the client's address with a HelloRetryRequest cookie
-//! before it allocates anything, and the [`ServerConnection`] state
-//! machine that runs the rest of the handshake and carries application
-//! data.
+//! The sans-I/O DTLS 1.3 ([RFC 9147]) and DTLS 1.2 ([RFC 6347], feature
+//! `dtls12`) server: a stateless [`Acceptor`] that validates the client's
+//! address with a HelloRetryRequest or HelloVerifyRequest cookie before it
+//! allocates anything, and the [`ServerConnection`] state machine that runs
+//! the rest of the handshake and carries application data, the same type
+//! for both versions.
 //!
 //! Nothing here opens a socket, reads a clock or spawns a thread: the
 //! caller passes datagrams and the current `Instant` in, and sends what
@@ -29,6 +30,14 @@
 //!   With a `ClientCertVerifier` it asks for and checks client
 //!   certificates (RFC 8446 §4.3.2, §4.4.2); KeyUpdates in both
 //!   directions follow RFC 9147 §8.
+//! - DTLS 1.2 (feature `dtls12`, on by default; RFC 6347, RFC 5246, RFC
+//!   8422): a client that does not offer DTLS 1.3 (or a configuration
+//!   without it, [`ServerConfigBuilder::with_versions`]) gets a
+//!   HelloVerifyRequest, then the DTLS 1.2 flights (ServerHello,
+//!   Certificate, ServerKeyExchange, CertificateRequest, ServerHelloDone;
+//!   ChangeCipherSpec and Finished), ECDHE_ECDSA with AEAD suites only and
+//!   the extended master secret (RFC 7627) required. A server that also
+//!   speaks DTLS 1.3 sets the downgrade sentinel (RFC 8446 §4.1.3).
 //!
 //! The pieces come from the other crates of this project: records from
 //! `dtls13-record`, fragments, flights, timers and ACKs from
@@ -72,6 +81,7 @@
 //! ```
 //!
 //! [RFC 9147]: https://www.rfc-editor.org/rfc/rfc9147
+//! [RFC 6347]: https://www.rfc-editor.org/rfc/rfc6347
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -83,10 +93,14 @@
 
 mod acceptor;
 mod config;
+mod connection;
 mod error;
 mod hello;
+mod own_hello;
 mod pool;
 mod server;
+#[cfg(feature = "dtls12")]
+mod server12;
 mod stream;
 mod wire;
 
@@ -95,10 +109,12 @@ pub use acceptor::{
     Route,
 };
 pub use config::{
-    DEFAULT_CIPHER_SUITES, DEFAULT_FINAL_FLIGHT_LINGER, DEFAULT_GROUPS, DEFAULT_HANDSHAKE_TIMEOUT,
-    DEFAULT_KEY_UPDATE_ANSWER_INTERVAL, DEFAULT_MTU, DEFAULT_OLD_EPOCH_LINGER, Limits, MIN_MTU,
-    ServerConfig, ServerConfigBuilder, SystemTimeProvider, TimeProvider,
+    DEFAULT_CIPHER_SUITES, DEFAULT_DTLS12_CIPHER_SUITES, DEFAULT_FINAL_FLIGHT_LINGER,
+    DEFAULT_GROUPS, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_KEY_UPDATE_ANSWER_INTERVAL, DEFAULT_MTU,
+    DEFAULT_OLD_EPOCH_LINGER, DEFAULT_VERSIONS, Limits, MIN_MTU, ServerConfig, ServerConfigBuilder,
+    SystemTimeProvider, TimeProvider,
 };
+pub use connection::ServerConnection;
 pub use error::{Disposition, Error};
 pub use pool::{
     DEFAULT_HRR_CACHE_LIFETIME, DEFAULT_POOL_BYTES, DEFAULT_POOL_BYTES_PER_ADDRESS,
@@ -108,5 +124,5 @@ pub use pool::{
 };
 pub use server::{
     Event, Incoming, KEY_UPDATE_RESERVE, KeyUpdateDirection, MAX_INCOMING_RECORDS, Negotiated,
-    ServerConnection, Stats,
+    Stats,
 };

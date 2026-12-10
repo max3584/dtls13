@@ -12,6 +12,10 @@ the rules in docs/DESIGN.md ("Library hygiene").
   `--pool-lifetime` (the three settings of the pending ClientHello pool),
   and it sends the pool's ACKs (`Accept::PendingAck`).
 
+- The `dtls12` feature (default): the DTLS 1.2 server (RFC 6347) in
+  `dtls13::server`, the HelloVerifyRequest cookie exchange and the DTLS
+  1.2 state machine behind the same `ServerConnection`.
+
 - The default feature `mlkem`: X25519MLKEM768 (RFC 10024) first in the
   server's default groups. The echo example handles `Accept::Pending`
   (fragments of a ClientHello in the acceptor's pool).

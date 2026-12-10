@@ -13,6 +13,8 @@ are listed under "Changed", not only "Added", because code matching on
 
 ### Added
 
+- `CipherSuite::TLS_FALLBACK_SCSV` (RFC 7507), for the DTLS 1.2 server's
+  inappropriate_fallback check.
 - Record framing for DTLS 1.3 and DTLS 1.2: DTLSPlaintext, the unified
   header of DTLSCiphertext (RFC 9147 §4), the DTLS 1.2 record with a
   connection ID (RFC 9146 §4), demultiplexing by the first byte (RFC 9147

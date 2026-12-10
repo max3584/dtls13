@@ -42,6 +42,14 @@ pub struct FlightConfig {
     /// first; an ACK for a forgotten record has no effect, so its bytes
     /// are sent again.
     pub max_tracked_fragments: usize,
+    /// A fragment that is not a whole message is the last one in its
+    /// record. Records may carry several fragments (RFC 6347 §4.2.3, RFC
+    /// 9147 §5.5), but webrtc-rs `dtls` 0.17 (the DTLS 1.2 client of
+    /// webrtc-rs) slices each fragment of a record by its *message*
+    /// length, so a partial fragment swallows whatever follows it. Costs
+    /// one record header per message that is split. On in
+    /// [`FlightConfig::dtls12`], off in [`FlightConfig::dtls13`].
+    pub partial_fragment_ends_record: bool,
 }
 
 impl Default for FlightConfig {
@@ -61,6 +69,7 @@ impl FlightConfig {
             max_bytes: DEFAULT_MAX_FLIGHT_BYTES,
             max_records_per_transmission: DEFAULT_MAX_RECORDS_PER_TRANSMISSION,
             max_tracked_fragments: DEFAULT_MAX_TRACKED_FRAGMENTS,
+            partial_fragment_ends_record: false,
         }
     }
 
@@ -71,6 +80,7 @@ impl FlightConfig {
     pub const fn dtls12() -> Self {
         let mut c = Self::dtls13();
         c.max_records_per_transmission = usize::MAX;
+        c.partial_fragment_ends_record = true;
         c
     }
 
@@ -542,6 +552,10 @@ impl Flight {
                 e.pending.remove(start, end);
                 self.last_record.push((i, start, end));
                 if end < b {
+                    full = true;
+                    break;
+                }
+                if self.config.partial_fragment_ends_record && (start != 0 || end < body.len()) {
                     full = true;
                     break;
                 }

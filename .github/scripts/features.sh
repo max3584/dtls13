@@ -13,7 +13,7 @@ crates=(
   "dtls13-crypto:aws-lc-rs conformance"
   "dtls13-cert:webpki"
   "dtls13-keys:dangerous-keylog"
-  "dtls13-handshake:aws-lc-rs mlkem"
+  "dtls13-handshake:aws-lc-rs mlkem dtls12"
 )
 for entry in "${crates[@]}"; do
   crate=${entry%%:*}
@@ -28,22 +28,30 @@ done
 # the handshake's tests without `mlkem` (the hybrid group is then not a
 # default; the tests set the groups they need)
 echo "::group::dtls13-handshake tests without mlkem"
-"$cargo" test --locked -p dtls13-handshake --no-default-features --features aws-lc-rs
+"$cargo" test --locked -p dtls13-handshake --no-default-features --features aws-lc-rs,dtls12
 echo "::endgroup::"
 
-# the facade: all sixteen combinations
+# and without `dtls12` (DTLS 1.3 only: the DTLS 1.2 tests are gated off,
+# a DTLS 1.2 hello is dropped as UnsupportedVersion)
+echo "::group::dtls13-handshake tests without dtls12"
+"$cargo" test --locked -p dtls13-handshake --no-default-features --features aws-lc-rs,mlkem
+echo "::endgroup::"
+
+# the facade: all thirty-two combinations
 for server in "" server; do
   for aws in "" aws-lc-rs; do
     for webpki in "" webpki; do
       for mlkem in "" mlkem; do
-        features=$(echo "$server $aws $webpki $mlkem" | xargs | tr ' ' ',')
-        echo "::group::dtls13 [$features]"
-        args=(--locked -p dtls13 --no-default-features)
-        [ -n "$features" ] && args+=(--features "$features")
-        "$cargo" clippy "${args[@]}" --all-targets -- -D warnings
-        "$cargo" test "${args[@]}" --doc
-        RUSTDOCFLAGS="-D warnings" "$cargo" doc "${args[@]}" --no-deps
-        echo "::endgroup::"
+        for dtls12 in "" dtls12; do
+          features=$(echo "$server $aws $webpki $mlkem $dtls12" | xargs | tr ' ' ',')
+          echo "::group::dtls13 [$features]"
+          args=(--locked -p dtls13 --no-default-features)
+          [ -n "$features" ] && args+=(--features "$features")
+          "$cargo" clippy "${args[@]}" --all-targets -- -D warnings
+          "$cargo" test "${args[@]}" --doc
+          RUSTDOCFLAGS="-D warnings" "$cargo" doc "${args[@]}" --no-deps
+          echo "::endgroup::"
+        done
       done
     done
   done

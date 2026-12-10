@@ -63,6 +63,10 @@ fn every_case_is_recorded() {
 #[test]
 fn recorded_openssl_handshakes_replay_byte_for_byte() {
     for (file, rec) in recordings() {
+        // the DTLS 1.2 recordings need the `dtls12` feature
+        if !cfg!(feature = "dtls12") && rec.case.starts_with("dtls12_") {
+            continue;
+        }
         let c = case(&rec.case);
         let s = replay(&rec);
         // and what the case is about

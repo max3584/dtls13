@@ -6,6 +6,16 @@ the rules in docs/DESIGN.md ("Library hygiene").
 
 ## Unreleased
 
+### Changed
+
+- `KxPending::agree(&self, peer_share)` (required): completes the key
+  exchange and keeps the private key, so that the same key pair can be
+  completed again with another value. `finish` is now a provided method
+  that calls it. Implementations of `KxPending` implement `agree` instead
+  of `finish`. The DTLS 1.2 server needs it: its ClientKeyExchange comes
+  unprotected and may be forged (docs/DESIGN.md §3.12, "As implemented
+  (M11)").
+
 ### Added
 
 - The provider traits: `CryptoProvider`; AEAD (`AeadAlgorithm`, `AeadKey`)

@@ -1,14 +1,14 @@
-//! DTLS 1.3 ([RFC 9147]) in Rust, sans-I/O: a server with a stateless,
-//! cookie-validating acceptor, certificate authentication both ways,
-//! KeyUpdate, and a deterministic network simulator for tests. DTLS 1.2
-//! ([RFC 6347]), the client and the hybrid X25519MLKEM768 key exchange
-//! ([RFC 10024]) by default come in later milestones
+//! DTLS 1.3 ([RFC 9147]) and DTLS 1.2 ([RFC 6347]) in Rust, sans-I/O: a
+//! server with a stateless, cookie-validating acceptor, certificate
+//! authentication both ways, KeyUpdate, the hybrid X25519MLKEM768 key
+//! exchange ([RFC 10024]), and a deterministic network simulator for tests.
+//! The client comes in a later milestone
 //! ([docs/DESIGN.md](https://github.com/max3584/dtls13/blob/main/docs/DESIGN.md),
 //! "Milestones").
 //!
-//! **Status: in development, not published.** The DTLS 1.3 server
-//! interoperates with OpenSSL 4.1 (`openssl s_client -dtls1_3`) and dimpl
-//! 0.9.
+//! **Status: in development, not published.** The server interoperates
+//! with OpenSSL 4.1 (`openssl s_client -dtls1_3` and `-dtls1_2`) and
+//! dimpl 0.9.
 //!
 //! # Sans-I/O
 //!
@@ -199,16 +199,17 @@
 //!
 //! | Feature | Default | What it turns on |
 //! |---|---|---|
-//! | `server` | yes | [`server`][server]: the DTLS 1.3 acceptor and server connection |
+//! | `server` | yes | [`server`][server]: the acceptor and server connection |
+//! | `dtls12` | yes | DTLS 1.2 in the server (RFC 6347): the HelloVerifyRequest, the DTLS 1.2 state machine, `DEFAULT_VERSIONS` with both versions |
 //! | `aws-lc-rs` | yes | the default crypto provider, `crypto::aws_lc_rs`, and `ServerConfig::builder` |
 //! | `webpki` | yes | `cert::WebPkiClientVerifier`, the client certificate verifier built on rustls-webpki |
 //! | `mlkem` | yes | X25519MLKEM768 (RFC 10024) first in the server's default groups (`DEFAULT_GROUPS`) |
 //!
 //! Without `aws-lc-rs`, bring your own [`crypto::CryptoProvider`] and use
 //! `ServerConfig::builder_with_provider`. Without `mlkem`, the hybrid group
-//! can still be configured with `ServerConfigBuilder::with_groups`. The
-//! features `client` and `dtls12` of the design come with the client and
-//! DTLS 1.2.
+//! can still be configured with `ServerConfigBuilder::with_groups`. Without
+//! `dtls12`, the server speaks DTLS 1.3 only. The feature `client` of the
+//! design comes with the client.
 //!
 //! # The crates
 //!
@@ -296,8 +297,9 @@ pub use dtls13_cookie as cookie;
 /// verification (the [`dtls13-cert`](https://docs.rs/dtls13-cert) crate).
 pub use dtls13_cert as cert;
 
-/// The DTLS 1.3 server: the stateless [`Acceptor`](server::Acceptor) with
-/// HelloRetryRequest cookies, the [`ServerConfig`]
+/// The server: the stateless [`Acceptor`](server::Acceptor) with
+/// HelloRetryRequest (DTLS 1.3) and HelloVerifyRequest (DTLS 1.2) cookies,
+/// the [`ServerConfig`]
 /// and the [`ServerConnection`](server::ServerConnection) (the
 /// [`dtls13-handshake`](https://docs.rs/dtls13-handshake) crate), with the
 /// cookie and certificate types a server needs.

@@ -148,3 +148,10 @@ path = "fuzz_targets/acceptor_pool.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "server12_handshake"
+path = "fuzz_targets/server12_handshake.rs"
+test = false
+doc = false
+bench = false

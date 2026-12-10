@@ -1,8 +1,9 @@
-//! Interoperability with OpenSSL's DTLS 1.3 client (`openssl s_client
-//! -dtls1_3`, OpenSSL 4.1 or later, Apache-2.0), over real UDP on the
-//! loopback: one test per case of `common::interop::CASES` (each group,
-//! each server key type and suite, the HelloRetryRequest paths, client
-//! certificates, KeyUpdate both ways, small MTUs, packet loss). Each run
+//! Interoperability with OpenSSL's DTLS 1.3 and DTLS 1.2 client (`openssl
+//! s_client -dtls1_3`, `-dtls1_2`, OpenSSL 4.1 or later, Apache-2.0), over
+//! real UDP on the loopback: one test per case of `common::interop::CASES`
+//! (each group, each server key type and suite, the HelloRetryRequest and
+//! HelloVerifyRequest paths, client certificates, KeyUpdate both ways,
+//! small MTUs, packet loss). Each run
 //! echoes application data, checks what was negotiated, and replays its
 //! own recording at once (the replay must give the same bytes).
 //!
@@ -173,6 +174,15 @@ fn has_key_update(events: &[Event], dir: KeyUpdateDirection) -> bool {
         .any(|e| matches!(e, Event::KeyUpdated { direction, .. } if *direction == dir))
 }
 
+/// `-dtls1_3`, `-dtls1_2` or `-dtls` (any version).
+fn version_arg(case: &Case) -> &'static str {
+    match (case.any_version, case.version) {
+        (true, _) => "-dtls",
+        (false, dtls13_codec::DtlsVersion::Dtls12) => "-dtls1_2",
+        _ => "-dtls1_3",
+    }
+}
+
 fn run(name: &str) {
     let case: &Case = case(name);
     let bin = openssl();
@@ -185,9 +195,10 @@ fn run(name: &str) {
     let start = Instant::now();
     let mut s = ServerSide::new(case, start, None);
     let fixtures = fixture_dir();
+    let version_arg = version_arg(case);
     let mut args: Vec<String> = [
         "s_client",
-        "-dtls1_3",
+        version_arg,
         "-connect",
         &format!("127.0.0.1:{port}"),
         "-servername",
@@ -409,7 +420,7 @@ fn run(name: &str) {
                 format!("openssl {}", {
                     let mut a: Vec<String> = vec![
                         "s_client".into(),
-                        "-dtls1_3".into(),
+                        version_arg.into(),
                         "-connect".into(),
                         "127.0.0.1:<port>".into(),
                         "-servername".into(),
@@ -497,4 +508,20 @@ cases!(
     lost_final_ack,
     lost_key_update,
     loss,
+    dtls12_defaults,
+    dtls12_secp256r1,
+    dtls12_p384,
+    dtls12_ed25519,
+    dtls12_aes256,
+    dtls12_chacha20,
+    dtls12_server_only,
+    dtls12_client_auth_p256,
+    dtls12_client_auth_ed25519,
+    dtls12_client_auth_optional_none,
+    dtls12_when_needed,
+    dtls12_mtu_fragments,
+    dtls12_lost_flight4,
+    dtls12_lost_flight5,
+    dtls12_lost_flight6,
+    dtls12_loss,
 );

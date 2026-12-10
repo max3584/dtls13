@@ -7,16 +7,19 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dtls13_cert::ClientHelloInfo;
-use dtls13_codec::{AlertDescription, HandshakeType};
+use dtls13_codec::{AlertDescription, DtlsVersion, HandshakeType};
 use dtls13_cookie::{ClientAddress, CookieKeys, HrrState, MAX_DTLS13_COOKIE_LEN, UnixTime};
+#[cfg(feature = "dtls12")]
+use dtls13_cookie::{ClientHelloParams, DTLS12_COOKIE_LEN};
 use dtls13_crypto::{CryptoProvider, HashAlgorithm};
 use dtls13_keys::ClientHello1Hash;
 
 use crate::config::{ServerConfig, SystemTimeProvider, TimeProvider};
+use crate::connection::ServerConnection;
 use crate::error::Error;
 use crate::hello::{self, AfterRetry, BINDING_LEN, Hello};
 use crate::pool::{MAX_FRAGMENTS_PER_DATAGRAM, Pool, PoolConfig, Pooled, StreamDone};
-use crate::server::{Retry, ServerConnection, Setup, first_flight_bound};
+use crate::server::{Connection13, Retry, Setup, first_flight_bound};
 use crate::stream::{MAX_SKELETON_LEN, StreamSetup, StreamedHello};
 use crate::wire;
 
@@ -85,6 +88,10 @@ pub enum DropReason {
     NotClientHello,
     /// The ClientHello does not decode.
     Malformed,
+    /// The ClientHello offers no version the configuration speaks (DTLS
+    /// 1.3, and DTLS 1.2 with the `dtls12` feature; DTLS 1.0 never). Before
+    /// the address is validated no alert is sent.
+    UnsupportedVersion,
     /// A fragment of a ClientHello that the pending ClientHello pool did
     /// not take (longer than [`PoolTuning::max_hello_len`](crate::PoolTuning::max_hello_len), inconsistent,
     /// out of order, no room, or the pool is off), or a ClientHello longer
@@ -99,9 +106,6 @@ pub enum DropReason {
     /// lacks. The address is remembered now: the client's retransmission
     /// (RFC 9147 §5.8.2) is reassembled whole and answered as usual.
     RetryBuffered,
-    /// The ClientHello does not offer DTLS 1.3 (DTLS 1.2 comes with
-    /// milestone M11).
-    NotDtls13,
     /// [`ChooseConfig::choose`] refused the client.
     NoConfig,
     /// No cipher suite in common, so no HelloRetryRequest can be made.
@@ -530,11 +534,21 @@ impl Acceptor {
         let Ok(hello) = Hello::parse(body, dtls13_codec::Limits::DEFAULT) else {
             return Accept::Drop(DropReason::Malformed);
         };
-        if !hello.offers_dtls13 {
-            return Accept::Drop(DropReason::NotDtls13);
-        }
-        let Some(config) = self.chooser.choose(&hello.info()) else {
+        // the configuration is chosen for the highest version the client
+        // offers, and then decides
+        let Some(highest) = hello.highest_version() else {
+            return Accept::Drop(DropReason::UnsupportedVersion);
+        };
+        let Some(config) = self.chooser.choose(&hello.info(highest)) else {
             return Accept::Drop(DropReason::NoConfig);
+        };
+        // docs/DESIGN.md §5.9: DTLS 1.3 whenever both sides speak it
+        let version = if hello.offers_dtls13 && config.supports(DtlsVersion::Dtls13) {
+            DtlsVersion::Dtls13
+        } else if hello.offers_dtls12 && config.supports(DtlsVersion::Dtls12) {
+            DtlsVersion::Dtls12
+        } else {
+            return Accept::Drop(DropReason::UnsupportedVersion);
         };
         let alert =
             |a: AlertDescription, out: &mut [u8]| match wire::plaintext_alert(a, record_seq, out) {
@@ -548,6 +562,11 @@ impl Acceptor {
             record_seq,
             datagram_len: received,
         };
+        #[cfg(feature = "dtls12")]
+        if version == DtlsVersion::Dtls12 {
+            return self.accept12(&config, &hello, peer, unix, setup, require_cookie, out);
+        }
+        let _ = version;
         if let Some(cookie) = hello.cookie {
             let state = match self.cookies.verify_dtls13(unix, peer, cookie) {
                 Ok(state) => state,
@@ -562,7 +581,7 @@ impl Acceptor {
             // From here on the address is validated: every refusal gets
             // its alert.
             return match self.after_cookie(&config, &hello, cookie, state, setup) {
-                Ok(conn) => new_connection(conn, &hello, true),
+                Ok(conn) => new_connection(conn.into(), &hello, true),
                 Err(e) => match e.alert() {
                     Some(a) => alert(a, out),
                     None => Accept::Drop(DropReason::Internal),
@@ -606,11 +625,11 @@ impl Acceptor {
             let fits = first_flight_bound(&config, &hello, &neg)
                 .is_ok_and(|bound| bound.saturating_mul(2) <= received.saturating_mul(3));
             if fits {
-                return match ServerConnection::accept(
+                return match Connection13::accept(
                     &config,
                     setup.into_setup(&hello, neg, None, false),
                 ) {
-                    Ok(conn) => new_connection(conn, &hello, false),
+                    Ok(conn) => new_connection(conn.into(), &hello, false),
                     Err(e) => match e.alert() {
                         Some(a) => alert(a, out),
                         None => Accept::Drop(DropReason::Internal),
@@ -640,7 +659,16 @@ impl Acceptor {
         out: &mut [u8],
     ) -> Accept {
         if !done.hello.dtls13 {
-            return Accept::Drop(DropReason::NotDtls13);
+            // a DTLS 1.2 hello: the HelloVerifyRequest's cookie binds
+            // fields the skeleton does not keep (RFC 6347 §4.2.1), so the
+            // retransmission is buffered whole and answered as usual
+            #[cfg(feature = "dtls12")]
+            {
+                self.pool.remember(peer, now, true);
+                return Accept::Drop(DropReason::RetryBuffered);
+            }
+            #[cfg(not(feature = "dtls12"))]
+            return Accept::Drop(DropReason::UnsupportedVersion);
         }
         // the skeleton buffer is lent out while the hello borrows it
         let mut buf = core::mem::take(&mut self.skeleton);
@@ -700,9 +728,16 @@ impl Acceptor {
         let Ok(hello) = Hello::parse(&buf[..n], dtls13_codec::Limits::DEFAULT) else {
             return Accept::Drop(DropReason::Internal);
         };
-        let Some(config) = self.chooser.choose(&hello.info()) else {
+        let Some(config) = self.chooser.choose(&hello.info(DtlsVersion::Dtls13)) else {
             return Accept::Drop(DropReason::NoConfig);
         };
+        if !config.supports(DtlsVersion::Dtls13) {
+            // a configuration without DTLS 1.3 (`with_versions`): whether
+            // the client also offers DTLS 1.2 is not kept, so the
+            // retransmission is buffered whole and decides
+            self.pool.remember(peer, now, true);
+            return Accept::Drop(DropReason::RetryBuffered);
+        }
         let reply = Reply {
             record_seq: done.record_seq,
             received: done.received,
@@ -851,7 +886,7 @@ impl Acceptor {
         cookie: &[u8],
         state: HrrState<'_>,
         setup: SetupParts<'_>,
-    ) -> Result<ServerConnection, Error> {
+    ) -> Result<Connection13, Error> {
         let suite = config.suite(state.cipher_suite).ok_or(Error::illegal(
             "the cookie's cipher suite is not configured",
         ))?;
@@ -885,7 +920,143 @@ impl Acceptor {
             client_hello1_hash: ch1_hash,
             hello_retry_request: &hrr[..hrr_len],
         };
-        ServerConnection::accept(config, setup.into_setup(hello, neg, Some(retry), true))
+        Connection13::accept(config, setup.into_setup(hello, neg, Some(retry), true))
+    }
+
+    /// A ClientHello answered as DTLS 1.2 (RFC 6347 §4.2.1): a
+    /// HelloVerifyRequest with a cookie bound to the address and the
+    /// ClientHello's fields, and a connection once the client repeats the
+    /// hello with that cookie. An invalid cookie is treated like none
+    /// ("it SHOULD treat it the same as a ClientHello with no cookie"):
+    /// a new HelloVerifyRequest, no alert.
+    #[cfg(feature = "dtls12")]
+    #[allow(clippy::too_many_arguments)]
+    fn accept12(
+        &mut self,
+        config: &Arc<ServerConfig>,
+        hello: &Hello<'_>,
+        peer: &ClientAddress,
+        unix: UnixTime,
+        setup: SetupParts<'_>,
+        require_cookie: bool,
+        out: &mut [u8],
+    ) -> Accept {
+        use crate::server12::{
+            Connection12, Setup12, choose_suite12, first_flight_bound12, negotiate12,
+        };
+        let alert = |e: Error, out: &mut [u8]| match e.alert() {
+            Some(a) => match wire::plaintext_alert12(a, setup.record_seq, out) {
+                Ok(n) => Accept::Reply(n),
+                Err(_) => Accept::Drop(DropReason::BufferTooSmall),
+            },
+            None => Accept::Drop(DropReason::Internal),
+        };
+        let connect = |validated: bool, params| {
+            Connection12::accept(
+                config,
+                Setup12 {
+                    now: setup.now,
+                    hello,
+                    client_hello: setup.body,
+                    message_seq: setup.message_seq,
+                    record_seq: setup.record_seq,
+                    params,
+                    validated,
+                    datagram_len: setup.datagram_len,
+                },
+            )
+        };
+        let Some(fields) = ClientHelloParams::from_client_hello(&hello.ch) else {
+            return Accept::Drop(DropReason::Malformed);
+        };
+        let cookie = hello.ch.cookie;
+        if !cookie.is_empty() {
+            match self.cookies.verify_dtls12(unix, peer, &fields, cookie) {
+                // From here on the address is validated: every refusal gets
+                // its alert.
+                Ok(()) => {
+                    return match negotiate12(config, hello).and_then(|p| connect(true, p)) {
+                        Ok(conn) => new_connection(conn.into(), hello, true),
+                        Err(e) => alert(e, out),
+                    };
+                }
+                // RFC 6347 §4.2.1: "If a server receives a ClientHello with
+                // an invalid cookie, it SHOULD treat it the same as a
+                // ClientHello with no cookie."
+                Err(e) if e.is_invalid() => {}
+                Err(_) => return Accept::Drop(DropReason::Internal),
+            }
+        }
+        if !require_cookie && hello.problem12.is_none() && choose_suite12(config, hello).is_some() {
+            // RFC 6347 §4.2.1: "If the server is being operated in an
+            // environment where amplification is not a problem, the server
+            // MAY be configured not to perform a cookie exchange." As for
+            // DTLS 1.3, only when two transmissions of flight 4 fit in three
+            // times the ClientHello (docs/DESIGN.md §3.13, "As implemented
+            // (M9)")
+            let params = match negotiate12(config, hello) {
+                Ok(p) => p,
+                Err(e) => return alert(e, out),
+            };
+            let fits = first_flight_bound12(config, hello, &params)
+                .is_ok_and(|bound| bound.saturating_mul(2) <= setup.datagram_len.saturating_mul(3));
+            if fits {
+                return match connect(false, params) {
+                    Ok(conn) => new_connection(conn.into(), hello, false),
+                    Err(e) => alert(e, out),
+                };
+            }
+        }
+        self.hello_verify(
+            &fields,
+            peer,
+            unix,
+            setup.record_seq,
+            setup.datagram_len,
+            out,
+        )
+    }
+
+    /// Answers a DTLS 1.2 ClientHello without a valid cookie with a
+    /// HelloVerifyRequest (RFC 6347 §4.2.1).
+    #[cfg(feature = "dtls12")]
+    fn hello_verify(
+        &mut self,
+        fields: &ClientHelloParams<'_>,
+        peer: &ClientAddress,
+        unix: UnixTime,
+        record_seq: u64,
+        datagram_len: usize,
+        out: &mut [u8],
+    ) -> Accept {
+        let mut cookie = [0u8; DTLS12_COOKIE_LEN];
+        let Ok(cookie_len) = self.cookies.mint_dtls12(unix, peer, fields, &mut cookie) else {
+            return Accept::Drop(DropReason::Internal);
+        };
+        let (frag_buf, body_buf) = self.scratch.split_at_mut(MAX_CLIENT_HELLO_LEN / 2);
+        let Ok(hvr_len) = wire::hello_verify_request(&cookie[..cookie_len], body_buf) else {
+            return Accept::Drop(DropReason::Internal);
+        };
+        // RFC 6347 §4.2.2: the HelloVerifyRequest is message 0; §4.2.1: "the
+        // server MUST use the record sequence number in the ClientHello as
+        // the record sequence number in the HelloVerifyRequest"
+        let Ok(n) = wire::plaintext_handshake(
+            HandshakeType::HELLO_VERIFY_REQUEST,
+            0,
+            &body_buf[..hvr_len],
+            record_seq,
+            frag_buf,
+            out,
+        ) else {
+            return Accept::Drop(DropReason::BufferTooSmall);
+        };
+        // RFC 6347 §4.2.1: the cookie exchange keeps the server from being
+        // used "as an amplifier"; the HelloVerifyRequest itself is smaller
+        // than any ClientHello, checked all the same
+        if n > datagram_len.saturating_mul(3) {
+            return Accept::Drop(DropReason::Amplification);
+        }
+        Accept::Reply(n)
     }
 }
 
