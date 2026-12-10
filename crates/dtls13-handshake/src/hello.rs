@@ -472,13 +472,15 @@ pub(crate) fn negotiate<'a>(
 /// follows": a new key_share, early_data removed, the cookie added,
 /// pre_shared_key updated, padding changed). Everything else is hashed:
 /// random, legacy_session_id, the cipher suites, the compression methods,
-/// and every other extension, in order. The first 16 bytes of the suite's
-/// hash.
+/// and every other extension, in order. The first 16 bytes of its SHA-256,
+/// whatever the suite (only this server reads it back, from the cookie; one
+/// hash lets a streamed ClientHello1 run one context for it, docs/DESIGN.md
+/// §7, "As implemented (streaming)").
 ///
 /// `scratch` holds the hashed bytes, which are never longer than the
 /// ClientHello body (`None` if it is too small). No allocation.
 pub(crate) fn retry_binding(
-    suite: &'static Tls13Suite,
+    sha256: &dyn dtls13_crypto::Hash,
     hello: &Hello<'_>,
     scratch: &mut [u8],
 ) -> Option<[u8; BINDING_LEN]> {
@@ -524,7 +526,7 @@ pub(crate) fn retry_binding(
         dtls13_codec::Encode::encode(&e, &mut w).ok()?;
     }
     let n = w.written();
-    let h = suite.hash().hash(scratch.get(..n)?);
+    let h = sha256.hash(scratch.get(..n)?);
     let mut out = [0u8; BINDING_LEN];
     out.copy_from_slice(h.as_bytes().get(..BINDING_LEN)?);
     Some(out)

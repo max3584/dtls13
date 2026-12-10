@@ -18,17 +18,25 @@
 //! The state is a few hundred bytes plus the hash contexts, whatever the
 //! hello's length. Everything kept is bounded: the lists the server reads
 //! are cut where [`Hello`](crate::hello) cuts them, and the names
-//! (server_name, ALPN, certificate_authorities) share [`INFO_BYTES`].
+//! (server_name, ALPN, certificate_authorities) have [`NAME_BYTES`] each.
+//! A hello whose names do not fit is not answered from the stream: it is
+//! marked [`StreamedHello::fallback`], and the acceptor has its
+//! retransmission buffered whole, so that `ChooseConfig` always sees what
+//! it would see in a whole hello.
 
 use dtls13_codec::{CipherSuite, ExtensionType, ProtocolVersion};
 use dtls13_crypto::{CryptoProvider, Hash, HashAlgorithm, HashContext, HashOutput};
 
 use crate::hello::BINDING_LEN;
 
-/// The most bytes of server_name, ALPN protocol names and
-/// certificate_authorities kept for [`ChooseConfig`](crate::ChooseConfig)
-/// (items that do not fit are left out, from the first that does not).
-pub(crate) const INFO_BYTES: usize = 512;
+/// The most bytes of ALPN protocol names, and of certificate_authorities,
+/// kept for [`ChooseConfig`](crate::ChooseConfig) (each list on its own;
+/// the host name has its 255). A list that does not fit makes the hello a
+/// [`StreamedHello::fallback`].
+pub(crate) const NAME_BYTES: usize = 256;
+/// The most server name types told apart (the codec refuses two names of
+/// one type; more types than this make the hello a fallback).
+const MAX_NAME_TYPES: usize = 8;
 
 /// The most entries of each list kept (as `hello.rs` reads them).
 const MAX_SCHEMES: usize = 64;
@@ -41,8 +49,9 @@ const MAX_KEY_SHARES: usize = 16;
 /// What the acceptor tells the streaming parser before it starts.
 #[derive(Debug)]
 pub(crate) struct StreamSetup {
-    /// SHA-256 and SHA-384 from the provider.
-    sha256: Option<&'static dyn Hash>,
+    /// SHA-256 (the binding, and the transcript of the SHA-256 suites) and
+    /// SHA-384 (if the provider has it) from the provider.
+    sha256: &'static dyn Hash,
     sha384: Option<&'static dyn Hash>,
     /// The hash of each TLS 1.3 suite the provider has.
     suite_hashes: Vec<(CipherSuite, HashAlgorithm)>,
@@ -61,7 +70,7 @@ impl StreamSetup {
     ) -> Option<Self> {
         let sha256 = provider.hash(HashAlgorithm::Sha256)?;
         Some(Self {
-            sha256: Some(sha256),
+            sha256,
             sha384: provider.hash(HashAlgorithm::Sha384),
             suite_hashes: provider
                 .tls13_cipher_suites()
@@ -85,21 +94,18 @@ impl StreamSetup {
     }
 }
 
-/// The two running hashes of one hash function.
-struct Hashes {
+/// A running `Hash(ClientHello1)`: the handshake header and the whole
+/// body, with one hash function.
+struct Transcript {
     alg: HashAlgorithm,
-    /// `Hash(ClientHello1)`: the handshake header and the whole body.
-    transcript: Box<dyn HashContext>,
-    /// The fields of [`retry_binding`](crate::hello).
-    binding: Box<dyn HashContext>,
+    ctx: Box<dyn HashContext>,
 }
 
-/// The hashes of a whole hello for one hash function.
+/// `Hash(ClientHello1)` of a whole hello with one hash function.
 #[derive(Debug)]
 pub(crate) struct Digest {
     pub alg: HashAlgorithm,
     pub client_hello1: HashOutput,
-    pub binding: [u8; BINDING_LEN],
 }
 
 /// The lists of the hello that only [`ChooseConfig`](crate::ChooseConfig)
@@ -118,13 +124,11 @@ struct Info {
     /// A host name longer than 255 bytes (not a host name).
     long_name: bool,
     alpn: (usize, usize),
-    alpn_full: bool,
     cas: (usize, usize),
-    cas_full: bool,
 }
 
-/// The host name (255 bytes at most) and [`INFO_BYTES`].
-const NAMES_CAP: usize = 255 + INFO_BYTES;
+/// The host name (255 bytes at most) and [`NAME_BYTES`] for each list.
+const NAMES_CAP: usize = 255 + 2 * NAME_BYTES;
 
 impl Info {
     fn new() -> Box<Self> {
@@ -137,15 +141,8 @@ impl Info {
             server_name: (0, 0),
             long_name: false,
             alpn: (0, 0),
-            alpn_full: false,
             cas: (0, 0),
-            cas_full: false,
         })
-    }
-
-    /// Bytes of ALPN and certificate_authorities kept.
-    fn used(&self) -> usize {
-        self.alpn.1 + self.cas.1
     }
 
     fn range(&self, r: (usize, usize)) -> &[u8] {
@@ -269,13 +266,22 @@ pub(crate) struct StreamHello {
     shares: [u16; MAX_SHARES],
     n_shares: u8,
     /// Server name types seen (the codec refuses two of one type).
-    name_types: [u64; 4],
+    name_types: [u8; MAX_NAME_TYPES],
+    n_name_types: u8,
+    /// Something the stream cannot answer exactly as the whole hello
+    /// would be answered (names that do not fit, many server name types).
+    fallback: bool,
     info: Option<Box<Info>>,
     /// The cookie extension, if any (a ClientHello2): its bytes, up to
     /// one more than the longest cookie (so that a longer one fails the
-    /// check).
+    /// check), allocated when it appears ([`COOKIE_CHARGE`]).
     cookie: Option<Vec<u8>>,
-    hashes: Vec<Hashes>,
+    /// The binding of `retry_binding`, SHA-256.
+    binding: Box<dyn HashContext>,
+    /// `Hash(ClientHello1)` with SHA-256 and SHA-384 until the client's
+    /// suites are read, then only with those a suite the server could
+    /// choose needs.
+    transcripts: [Option<Transcript>; 2],
 }
 
 impl core::fmt::Debug for StreamHello {
@@ -284,7 +290,7 @@ impl core::fmt::Debug for StreamHello {
             .field("len", &self.len)
             .field("pos", &self.pos)
             .field("step", &self.step)
-            .field("hashes", &self.hashes.len())
+            .field("fallback", &self.fallback)
             .finish_non_exhaustive()
     }
 }
@@ -298,28 +304,30 @@ const COOKIE_KEEP: usize = dtls13_cookie::MAX_DTLS13_COOKIE_LEN + 1;
 /// in C (112 bytes for SHA-256, 216 for SHA-384, plus the allocator's
 /// overhead); `tests/pool_memory.rs` measures the whole with glibc's heap
 /// statistics (about 200 bytes for SHA-256 and 300 for SHA-384).
-pub(crate) const HASH_CONTEXT_CHARGE: usize = 320;
+pub(crate) const HASH_CONTEXT_CHARGE: usize = 256;
 /// The bytes on the heap of [`Info`] when it is kept: the box (with the
 /// two lists of schemes) and the names ([`NAMES_CAP`]).
 pub(crate) const INFO_CHARGE: usize = 384 + NAMES_CAP;
-/// The bytes of [`StreamHello`] itself (boxed), with its cookie.
-pub(crate) const STREAM_CHARGE: usize = 512 + COOKIE_KEEP;
+/// The bytes of the cookie of a streamed ClientHello2, charged when it
+/// appears.
+pub(crate) const COOKIE_CHARGE: usize = COOKIE_KEEP + 32;
+/// The hash contexts a streamed hello may hold at once: the binding and
+/// two transcripts, until the client's suites are read.
+pub(crate) const MAX_CONTEXTS: usize = 3;
 
 impl StreamHello {
     /// A hello of `len` bytes.
     pub(crate) fn new(setup: &StreamSetup, len: u32) -> Self {
-        let mut hashes = Vec::with_capacity(2);
-        for h in [setup.sha256, setup.sha384].into_iter().flatten() {
-            let mut transcript = h.start();
+        let start = |h: &'static dyn Hash| {
+            let mut ctx = h.start();
             // RFC 8446 §4.4.1: Hash(msg_type || uint24 length || body)
             let [_, a, b, c] = len.to_be_bytes();
-            transcript.update(&[dtls13_codec::HandshakeType::CLIENT_HELLO.0, a, b, c]);
-            hashes.push(Hashes {
+            ctx.update(&[dtls13_codec::HandshakeType::CLIENT_HELLO.0, a, b, c]);
+            Transcript {
                 alg: h.algorithm(),
-                transcript,
-                binding: h.start(),
-            });
-        }
+                ctx,
+            }
+        };
         Self {
             len,
             pos: 0,
@@ -343,10 +351,13 @@ impl StreamHello {
             n_groups: 0,
             shares: [0; MAX_SHARES],
             n_shares: 0,
-            name_types: [0; 4],
+            name_types: [0; MAX_NAME_TYPES],
+            n_name_types: 0,
+            fallback: false,
             info: (!setup.is_fixed()).then(Info::new),
             cookie: None,
-            hashes,
+            binding: setup.sha256.start(),
+            transcripts: [Some(start(setup.sha256)), setup.sha384.map(start)],
         }
     }
 
@@ -360,11 +371,10 @@ impl StreamHello {
         self.len as usize
     }
 
-    /// The bytes charged for this state now (see the constants).
-    pub(crate) fn charge(&self) -> usize {
-        STREAM_CHARGE
-            + self.hashes.len() * 2 * HASH_CONTEXT_CHARGE
-            + if self.info.is_some() { INFO_CHARGE } else { 0 }
+    /// Whether a cookie extension appeared (its bytes are kept:
+    /// [`COOKIE_CHARGE`]).
+    pub(crate) fn has_cookie(&self) -> bool {
+        self.cookie.is_some()
     }
 
     /// Takes the next bytes of the hello (from [`position`](Self::position)
@@ -387,11 +397,11 @@ impl StreamHello {
             let take = data.len().min(self.want as usize);
             let (chunk, rest) = data.split_at(take);
             data = rest;
-            for h in &mut self.hashes {
-                h.transcript.update(chunk);
-                if self.bind {
-                    h.binding.update(chunk);
-                }
+            for t in self.transcripts.iter_mut().flatten() {
+                t.ctx.update(chunk);
+            }
+            if self.bind {
+                self.binding.update(chunk);
             }
             self.sink(chunk);
             self.pos += take as u32;
@@ -648,7 +658,11 @@ impl StreamHello {
                 }
             }
         }
-        self.hashes.retain(|h| need[slot(h.alg)]);
+        for t in &mut self.transcripts {
+            if t.as_ref().is_some_and(|t| !need[slot(t.alg)]) {
+                *t = None;
+            }
+        }
     }
 
     fn next_extension(&mut self) -> Result<(), Malformed> {
@@ -689,9 +703,7 @@ impl StreamHello {
         );
         if self.bind {
             let header = self.stage;
-            for h in &mut self.hashes {
-                h.binding.update(&header);
-            }
+            self.binding.update(&header);
         }
         let end = self.ext_end;
         match ty {
@@ -785,12 +797,19 @@ impl StreamHello {
                 if n < 1 || self.pos.saturating_add(n) > end {
                     return Err(Malformed);
                 }
-                let bit = 1u64 << (t % 64);
-                let word = &mut self.name_types[usize::from(t / 64)];
-                if *word & bit != 0 {
+                let seen = usize::from(self.n_name_types);
+                if self.name_types[..seen].contains(&t) {
                     return Err(Malformed);
                 }
-                *word |= bit;
+                match self.name_types.get_mut(seen) {
+                    Some(slot) => {
+                        *slot = t;
+                        self.n_name_types += 1;
+                    }
+                    // more types than told apart: a duplicate after this
+                    // would go unseen, so the stream does not answer it
+                    None => self.fallback = true,
+                }
                 // hello.rs: the host name (one at most, the codec refuses
                 // two of one type)
                 self.keep_item = false;
@@ -819,22 +838,20 @@ impl StreamHello {
                 self.keep_item = false;
                 if let Some(info) = self.info.as_deref_mut() {
                     let head = list.head() as usize;
-                    let used = info.used();
-                    let full = if list == List::Alpn {
-                        &mut info.alpn_full
+                    let kept = if list == List::Alpn {
+                        &mut info.alpn
                     } else {
-                        &mut info.cas_full
+                        &mut info.cas
                     };
-                    if !*full && used + head + n as usize <= INFO_BYTES {
+                    if kept.1 + head + n as usize <= NAME_BYTES {
+                        kept.1 += head;
                         info.names.extend_from_slice(&self.stage[..head]);
-                        if list == List::Alpn {
-                            info.alpn.1 += head;
-                        } else {
-                            info.cas.1 += head;
-                        }
                         self.keep_item = true;
                     } else {
-                        *full = true;
+                        // ChooseConfig would see less than in the whole
+                        // hello (and than in ClientHello2): not answered
+                        // from the stream
+                        self.fallback = true;
                     }
                 }
                 self.go(Step::ItemBody(list), n, end)
@@ -867,21 +884,16 @@ impl StreamHello {
         if self.pos != self.len || self.step != Step::Done {
             return Err(Malformed);
         }
-        let digests = self
-            .hashes
-            .into_iter()
-            .filter_map(|h| {
-                let client_hello1 = h.transcript.finish();
-                let b = h.binding.finish();
-                let mut binding = [0u8; BINDING_LEN];
-                binding.copy_from_slice(b.as_bytes().get(..BINDING_LEN)?);
-                Some(Digest {
-                    alg: h.alg,
-                    client_hello1,
-                    binding,
-                })
+        let [a, b] = self.transcripts;
+        let digests = [a, b].map(|t| {
+            t.map(|t| Digest {
+                alg: t.alg,
+                client_hello1: t.ctx.finish(),
             })
-            .collect();
+        });
+        let full = self.binding.finish();
+        let mut binding = [0u8; BINDING_LEN];
+        binding.copy_from_slice(full.as_bytes().get(..BINDING_LEN).ok_or(Malformed)?);
         Ok(StreamedHello {
             random: self.random,
             sid: self.sid,
@@ -894,7 +906,9 @@ impl StreamHello {
             n_shares: self.n_shares,
             info: self.info,
             cookie: self.cookie,
+            fallback: self.fallback,
             digests,
+            binding,
         })
     }
 }
@@ -913,7 +927,12 @@ pub(crate) struct StreamedHello {
     info: Option<Box<Info>>,
     /// The cookie, if the hello had one (a ClientHello2).
     pub cookie: Option<Vec<u8>>,
-    pub digests: Vec<Digest>,
+    /// The hello cannot be answered from what was kept (see
+    /// [`NAME_BYTES`]): the acceptor has its retransmission buffered.
+    pub fallback: bool,
+    digests: [Option<Digest>; 2],
+    /// `retry_binding` (SHA-256).
+    pub binding: [u8; BINDING_LEN],
 }
 
 impl core::fmt::Debug for StreamedHello {
@@ -1076,7 +1095,7 @@ impl StreamedHello {
 
     /// The digests for hash function `alg`, if kept.
     pub(crate) fn digest(&self, alg: HashAlgorithm) -> Option<&Digest> {
-        self.digests.iter().find(|d| d.alg == alg)
+        self.digests.iter().flatten().find(|d| d.alg == alg)
     }
 }
 
@@ -1092,7 +1111,7 @@ impl StreamedHello {
 }
 
 /// The longest skeleton [`StreamedHello::skeleton`] writes: the fixed
-/// fields, 256 suites, the lists at their limits and [`INFO_BYTES`].
+/// fields, 256 suites, the lists at their limits and [`NAME_BYTES`].
 pub(crate) const MAX_SKELETON_LEN: usize = 2
     + 32
     + 33
@@ -1110,7 +1129,7 @@ pub(crate) const MAX_SKELETON_LEN: usize = 2
     + 255
     + 2 * (6 + 2 * MAX_SCHEMES)
     + 2 * 6
-    + INFO_BYTES;
+    + 2 * NAME_BYTES;
 
 #[cfg(test)]
 mod tests {
@@ -1230,20 +1249,15 @@ mod tests {
     }
 
     #[test]
-    fn the_charge_shrinks_with_the_hashes() {
+    fn the_hashes_no_suite_needs_are_dropped() {
+        let count = |s: &StreamHello| s.transcripts.iter().flatten().count();
         let setup = setup(true);
         let s = StreamHello::new(&setup, 300);
-        assert_eq!(s.charge(), STREAM_CHARGE + 4 * HASH_CONTEXT_CHARGE);
+        assert_eq!(count(&s), 2);
         let body = sample();
         let mut s = StreamHello::new(&setup, body.len() as u32);
         s.feed(&setup, &body[..120]).unwrap();
-        assert_eq!(s.charge(), STREAM_CHARGE + 2 * HASH_CONTEXT_CHARGE);
-        let setup = self::setup(false);
-        let s = StreamHello::new(&setup, 300);
-        assert_eq!(
-            s.charge(),
-            STREAM_CHARGE + 4 * HASH_CONTEXT_CHARGE + INFO_CHARGE
-        );
+        assert_eq!(count(&s), 1);
     }
 
     mod differential {
@@ -1407,16 +1421,22 @@ mod tests {
                 whole.extend_from_slice(body);
                 let expected = suite.hash().hash(&whole);
                 prop_assert_eq!(d.client_hello1.as_bytes(), expected.as_bytes());
-                let mut scratch = vec![0u8; body.len() + 64];
-                let b = retry_binding(suite, &h, &mut scratch).unwrap();
-                prop_assert_eq!(d.binding, b);
             }
-            if !fixed {
-                // what ChooseConfig reads, as far as kept
+            let mut scratch = vec![0u8; body.len() + 64];
+            let sha256 = p.hash(HashAlgorithm::Sha256).unwrap();
+            let b = retry_binding(sha256, &h, &mut scratch).unwrap();
+            prop_assert_eq!(s.binding, b);
+            if !fixed && !s.fallback {
+                // what ChooseConfig reads: all of it, or the hello is a
+                // fallback
                 prop_assert_eq!(k.server_name, h.server_name);
                 prop_assert_eq!(k.schemes.as_slice(), h.schemes.as_slice());
-                let alpn = h.alpn.as_slice();
-                prop_assert!(alpn.starts_with(k.alpn.as_slice()));
+                prop_assert_eq!(k.alpn.as_slice(), h.alpn.as_slice());
+                prop_assert_eq!(k.cas.as_slice(), h.cas.as_slice());
+                prop_assert_eq!(
+                    k.schemes_cert.map(|x| x.as_slice().to_vec()),
+                    h.schemes_cert.map(|x| x.as_slice().to_vec())
+                );
             }
             Ok(())
         }

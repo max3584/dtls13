@@ -2350,7 +2350,7 @@ and `memory_usage()` reports the sum. Defaults (to tune with measurements):
 | ClientHello size | 8 KiB | A hybrid ClientHello is around 1.4 KB; two hybrid shares about 2.7 KB |
 | Other handshake messages from the client | 16 KiB (Certificate), 1 KiB (others) | Client certificate chains are the only large message |
 | Reassembly buffer per connection | 24 KiB, of which 8 KiB for messages past the next one | One flight; messages more than 8 ahead of `next_seq` are dropped (M6: 8, not 4, see §3.8 "As implemented") |
-| Pending ClientHello pool (acceptor, before validation) | 2 fragments and 8 KiB per address, 1 MiB in total, 2 s lifetime, oldest evicted first. As implemented (M10, §7, "As implemented"): 4 hellos and 16 KiB per address, hellos up to 8 KiB, 1 MiB in total with 2 KiB charged per hello on top of its length (the measured heap stays within the charge), 10 s from the first fragment; hellos of 256 bytes and up; a new hello takes room only from one that received fewer bytes per byte charged, or from one older than 2 s As implemented (streaming, §7, "As implemented (streaming)"): a budget of 2 MiB, a quarter of it reserved for buffered ClientHello2s of addresses sent a HelloRetryRequest in the last 30 s (4096 addresses remembered); a ClientHello1 under `CookiePolicy::Always` streamed for about 2 KB whatever its length, fragments past a gap dropped (64 bytes held); 5 s without new bytes (a keepalive), 20 s at most; the other rules as in M10 | Fragmented hybrid ClientHellos (§7) must be reassembled before the cookie can be computed or checked |
+| Pending ClientHello pool (acceptor, before validation) | 2 fragments and 8 KiB per address, 1 MiB in total, 2 s lifetime, oldest evicted first. As implemented (M10, §7, "As implemented"): 4 hellos and 16 KiB per address, hellos up to 8 KiB, 1 MiB in total with 2 KiB charged per hello on top of its length (the measured heap stays within the charge), 10 s from the first fragment; hellos of 256 bytes and up; a new hello takes room only from one that received fewer bytes per byte charged, or from one older than 2 s As implemented (streaming, §7, "As implemented (streaming)"): a budget of 2 MiB, a quarter of it reserved for buffered ClientHello2s of addresses sent a HelloRetryRequest in the last 30 s (4096 addresses remembered, 64 KiB of the budget); a ClientHello1 under `CookiePolicy::Always` streamed for about 1.9 KB whatever its length, fragments past a gap dropped (64 bytes held); 5 s without new bytes (a keepalive), 20 s at most; the other rules as in M10 | Fragmented hybrid ClientHellos (§7) must be reassembled before the cookie can be computed or checked |
 | Outgoing flight | Shared `Arc` for the Certificate message; per-connection bytes only for ServerHello, EncryptedExtensions, CertificateVerify, Finished (about 1.5 KB with a hybrid share) | |
 | ACK tracker | 64 record numbers | ACKs are best effort (RFC 9147 §7) |
 | Epochs kept for reading | 3 (previous, in use, next; M5, §3.7) | RFC 9147 §8 requires keeping pre-update keys until the new ones are used; the next epoch's keys are installed when the peer's KeyUpdate arrives |
@@ -2843,9 +2843,9 @@ RFC 8446 §4.1.2, §4.4.1 (fetched 2026-12-10).
   2 Mbit/s.
 - **Streaming ClientHello1** (`stream.rs`, `PoolConfig::streaming`, on).
   A new pending hello is streamed when the acceptor requires a cookie for
-  it (`CookiePolicy::Always`, or `accept_requiring_cookie`) and the pool
-  does not remember sending a HelloRetryRequest to its address. Its bytes
-  are taken in order, each once (first writer wins), into
+  it (`CookiePolicy::Always`, or `accept_requiring_cookie`), its first
+  fragment starts the hello, and the pool does not remember sending a
+  HelloRetryRequest to its address. Its bytes are taken in order into
   `Hash(ClientHello1)` (RFC 8446 §4.4.1, the handshake header first) and
   the 16-byte binding of `hello::retry_binding` (the hash of the fields a
   ClientHello2 must repeat), and into a parser that checks what the codec
@@ -2856,93 +2856,118 @@ RFC 8446 §4.1.2, §4.4.1 (fetched 2026-12-10).
   the TLS 1.3 suites offered, whether DTLS 1.3 is offered, the first 32
   groups and 16 key share groups (not the shares), and, unless the
   acceptor has one fixed configuration, what `ChooseConfig` reads
-  (server_name, the first 64 signature schemes of each list, and ALPN and
-  certificate_authorities items as far as 512 bytes hold them: a
-  `ChooseConfig` that chooses on later items sees fewer than in a whole
-  hello). Bytes the codec would refuse drop the hello at once
-  (`DropReason::Malformed`), so junk does not stay. When the hello is
-  whole, a small ClientHello with those fields (the *skeleton*) goes
-  through `Hello::parse`, `ChooseConfig` and `choose_hrr` like any other,
-  and the HelloRetryRequest is built from the streamed hashes: the same
-  bytes as for the whole hello (a proptest compares the parser, the
-  hashes, the binding and the choices with the codec and `retry_binding`
-  on arbitrary and damaged hellos, `stream.rs`; another the reply for any
-  cuts and duplicates, `tests/pool.rs`; and every OpenSSL recording of
-  M9 and M10 replays byte for byte with streaming on).
-  - The hash: both SHA-256 and SHA-384 run until the client's
-    cipher_suites are read, then only those a suite the server could choose
-    needs (with one configuration, `Acceptor::with_config`: the hash of
-    the suite it will choose). The provider is the configuration's, or
-    aws-lc-rs (`Acceptor::with_crypto_provider` to change it).
-  - **What it costs.** A streamed hello is charged 2061 bytes (one
-    configuration, a SHA-256 suite) whatever its claimed length: about
-    650 for the parser's state and the longest cookie, 2 x 320 for its two
-    hash contexts (aws-lc-rs keeps the hash state in C), 704 for its place
-    in the pool's maps, and the 64 bytes it may hold out of order; before
-    the suites are read 2701 (four contexts), with a `ChooseConfig` 1151
-    more. `tests/pool_memory.rs` measures the whole heap with glibc's
-    statistics (the C allocations included) at 1.6 to 1.9 KB, 2.0 to 2.4 KB
-    and 3.1 to 3.4 KB, for budgets from 0.3 to 2 MiB (the small budgets
-    cost most per hello: the maps' first allocations are shared by few). The owner's target
-    of a few hundred bytes was not reached: the hash contexts and the map
-    entries alone are about 1 KB. To make the maps lighter, the pool
-    finds a hello among its address's few instead of in a map of its own,
-    and keeps the entries boxed.
-  - **Out of order.** A fragment past the bytes taken is dropped unless
-    it fits in `PoolTuning::max_out_of_order_bytes` (64, two fragments at
-    most): OpenSSL 4.1.1 at a 1500-byte MTU sends its hybrid ClientHello1
-    as 1472 + 33 bytes, so a reordered or first-lost tail is held (the
-    recording `hybrid_lost_fragments` replays unchanged). Otherwise the
-    client's retransmission (RFC 9147 §5.8.2) brings the gap again; the
-    simulator's hybrid seeds (2 to 6 fragments, up to 30 % loss, forged
-    fragments) all complete with the defaults; with nothing held out of
-    order and no ACK, 1 of 300 seeds with six fragments at 30 % loss needs
-    more transmissions than the client makes.
+  (server_name, the first 64 signature schemes of each list, and the ALPN
+  and certificate_authorities lists, 256 bytes each). Bytes the codec
+  would refuse drop the hello at once (`DropReason::Malformed`). When the
+  hello is whole, a small ClientHello with those fields (the *skeleton*)
+  goes through `Hello::parse`, `ChooseConfig` and `choose_hrr` like any
+  other, and the HelloRetryRequest is built from the streamed hashes: the
+  bytes the whole hello gets (a proptest compares the parser, the
+  hashes, the binding and every field `ChooseConfig` reads with the codec
+  and `retry_binding` on arbitrary and damaged hellos, `stream.rs`; others
+  the reply for any cuts and duplicates, `tests/pool.rs`).
+  - **The binding is SHA-256 whatever the suite** (it was the suite's
+    hash): only this server reads it back, from its own cookie, and one
+    hash function means one context for it. The cookie of a SHA-384 suite
+    changed: the recording `p384_aes256` was made again.
+  - `Hash(ClientHello1)` runs with SHA-256 and SHA-384 until the client's
+    cipher_suites are read, then only with those a suite the server could
+    choose needs (with `Acceptor::with_config`: the one it will choose).
+    The provider is `ChooseConfig::provider` (the configuration's with
+    `with_config`), else aws-lc-rs, or `Acceptor::with_crypto_provider`
+    (for a FIPS provider). A suite whose hash the provider lacks does not
+    fail the hello: it is answered after its retransmission (below).
+  - **What the stream cannot answer exactly** is not answered from it:
+    an ALPN or certificate_authorities list longer than what is kept (a
+    `ChooseConfig` would see less than in the whole hello, and could
+    choose another configuration than for ClientHello2, which is parsed
+    whole), more than 8 server name types, a missing hash, or a cookie (a
+    ClientHello2, below). The pool then remembers the address, the hello
+    is dropped (`DropReason::RetryBuffered`), and the client's
+    retransmission is buffered whole and answered as usual, one
+    retransmission timeout later.
+  - **Unauthenticated bytes.** A streamed hello cannot replace bytes it
+    has taken (M10's buffered hello does, last writer wins), so forged
+    fragments are handled by rules of their own (the review of this
+    change found two poisonings):
+    - a fragment at offset 0 that is not the head taken starts the hello
+      again from it, so the client's own head wins in the end (a forged
+      head planted before the client's was otherwise kept, and ClientHello2
+      failed against its cookie);
+    - every fragment taken is remembered as a range with a keyed 64-bit
+      hash (8 at most); a fragment of the same range with other bytes
+      drops the hello (which of the two is forged is not known), and the
+      client's retransmission rebuilds it;
+    - nothing is held out of order before the first bytes are taken, a
+      held fragment is used only if it starts exactly where the bytes
+      taken end, and a held fragment of the same offset is replaced (a
+      forged 64-byte fragment at the client's boundary, planted before the
+      head, was otherwise taken: a wrong `Hash(ClientHello1)`, found only
+      at Finished).
+    *Residual*: a forged fragment that arrives between the client's head
+    and its next fragment (the same flight, microseconds apart) and
+    exactly at the boundary is taken; the hello then completes with the
+    forged bytes (the client's Finished fails, the client restarts) or is
+    dropped when the client's own fragment of that range arrives. The
+    forger must know the address, the port, the hello's length, the
+    fragment boundary and the moment; as in M10 such a forger can also
+    forge the server's unprotected HelloRetryRequest or alerts.
+  - **Out of order.** A fragment past the bytes taken is held if it fits
+    in `PoolTuning::max_out_of_order_bytes` (64, two fragments at most,
+    charged when first used), else dropped; the client's retransmission
+    (RFC 9147 §5.8.2) brings it again. The simulator's hybrid seeds (2 to
+    6 fragments, up to 30 % loss, forged fragments) all complete with the
+    defaults; with nothing held and no ACK, at most 1 in 50 may need more
+    transmissions than the client makes (1 of 100 is seen).
 - **ACK requests** (`PoolTuning::ack_requests`, off). When a fragment
   past a gap arrives for a streamed hello, the pool can answer with an ACK
   (RFC 9147 §7) of the records taken in order, so that the client resends
   the rest at once (RFC 9147 §7.3) instead of on its timer
   (`Accept::PendingAck`). Bounded: at most one per position, all of them
-  within the bytes the hello's datagrams brought (once, not the three
-  times of RFC 9147 §5.1: the HelloRetryRequest needs the rest, and its
-  own check subtracts them), and the HelloRetryRequest's record number
-  stays above the ACK's. **Off by default**: OpenSSL 4.1.1 answers an
-  epoch-0 ACK before a ServerHello with unexpected_message
-  ("dtls1_read_bytes: unexpected record", seen with the interop harness:
-  `DTLS13_POOL_ACKS=1` on the case `hybrid_middle_fragment_lost`). It only
-  helps hellos of three fragments or more anyway (a gap is seen only when
-  a later fragment arrives).
+  within the bytes the hello's datagrams brought, the HelloRetryRequest's
+  budget less what they took, and the HelloRetryRequest's record number
+  above the ACK's. **Off by default**: OpenSSL 4.1.1 answers an epoch-0
+  ACK before a ServerHello with unexpected_message ("dtls1_read_bytes:
+  unexpected record", seen with the interop harness:
+  `DTLS13_POOL_ACKS=1` on the case `hybrid_middle_fragment_lost`). It
+  only helps hellos of three fragments or more anyway. (Known and left:
+  the ACK may name a record number twice after a restart, and the reply
+  budget does not count datagrams that only duplicated bytes.)
 - **ClientHello2** still needs all its bytes (the key share is used, and
   the connection keeps its ClientHello). The pool remembers the addresses
-  it sent a HelloRetryRequest to (also for unfragmented hellos: a fixed
-  table of 4-way sets of keyed 64-bit address hashes and times, allocated
-  with the pool, 16 bytes per address, so the stateless path still
-  allocates nothing; `PoolTuning::hrr_cache_size`, one per 512 bytes of the
-  budget, 4096 by default; `hrr_cache_lifetime`, 30 s, the cookie's
-  lifetime). A remembered address's next fragmented hello is buffered as
-  in M10, charged to the reserve (`PoolTuning::reserved_bytes`, a quarter
-  of the budget), else to the rest of the pool. A ClientHello2 from an
-  address the pool forgot (the table full, the time passed) is streamed
-  like a ClientHello1; when whole, its cookie is checked: invalid gets
-  illegal_parameter as before, valid makes the pool remember the address
-  (`DropReason::StreamedClientHello2`), and the client's retransmission
-  is buffered and answered (one retransmission timeout later). Under
-  `CookiePolicy::WhenNeeded` every hello is buffered (its ClientHello1's
-  share may be used).
+  it sent a HelloRetryRequest to, in a fixed table of 4-way sets of
+  keyed 64-bit address hashes and times (16 bytes an address, allocated
+  with the pool and counted in its budget; one address per 512 bytes of
+  the budget, 4096 by default; 30 s, the cookie's lifetime; the stateless
+  path still allocates nothing). It remembers an address only when its
+  ClientHello2 is likely to come in fragments: ClientHello1 came in
+  fragments, or ClientHello2 will be 1000 bytes or more (ClientHello1, its
+  cookie and a requested share). A remembered address's next fragmented
+  hello is buffered as in M10, charged to the reserve
+  (`PoolTuning::reserved_bytes`, a quarter of the budget), else to the
+  rest. A ClientHello2 from an address the pool forgot is streamed; its
+  cookie is checked when it is whole: invalid gets illegal_parameter as
+  before, valid makes the pool remember the address
+  (`DropReason::RetryBuffered`). Under `CookiePolicy::WhenNeeded` every
+  hello is buffered (its ClientHello1's share may be used).
   - *Honestly*: the reserve keeps a flood of streamed ClientHello1s from
     pushing ClientHello2s out, but not a forger who targets it: a spoofer
-    gets any address remembered with one small ClientHello1 (it gets the
-    HelloRetryRequest, which a spoofer need not read), then holds a reserve
-    entry as in M10. Only the cookie proves the address, and OpenSSL puts
-    it after the key share.
+    gets an address remembered with one ClientHello1 of about 900 bytes
+    (it gets the HelloRetryRequest, which a spoofer need not read), then
+    holds a reserve entry as in M10. Only the cookie proves the address,
+    and OpenSSL puts it after the key share. *Cycling the table* so that
+    a genuine client's address is forgotten between its HelloRetryRequest
+    and its ClientHello2 takes 4096 such hellos within the client's round
+    trip (about 31 Mbit/s for one second); the client then gets its
+    ClientHello2 answered after one retransmission, or not at all while
+    the cycling lasts.
 - **Retention.** `PoolConfig::lifetime` is now a keepalive: a hello is
   dropped 5 s after the last fragment that brought new bytes (longer than
   the client's first two retransmission intervals), and at most
   `PoolTuning::max_lifetime` (four times that, 20 s) after its first
   (10 s, as in M10, failed one simulator seed of six fragments at 30 %
-  loss: a hello that keeps making progress may take four transmissions).
-  `PoolTuning::stale_after` (2 s from the first fragment) still lets any
-  new hello evict an older one under pressure; it is not reset by
+  loss). `PoolTuning::stale_after` (2 s from the first fragment) still
+  lets any new hello evict an older one under pressure; it is not reset by
   progress, so a trickle does not buy protection.
 - **Settings.** Like a SYN backlog: `PoolConfig` has the budget
   (`max_bytes`), `streaming` and `lifetime`; everything else is in
@@ -2951,38 +2976,51 @@ RFC 8446 §4.1.2, §4.4.1 (fetched 2026-12-10).
   lifetime), so most users set the budget only. All plain numbers, flags
   and `Duration`s, for rproxy's configuration (M12). The echo example
   takes `--pool-bytes`, `--pool-streaming on|off` and `--pool-lifetime`.
-- **What it costs to deny handshakes now** (`tests/pool.rs`,
-  `what_it_costs_now`; spoofed addresses, the forged bytes renewed every
-  2 s as they go stale; the default 2 MiB, so 1.5 MiB general and 512 KiB
-  reserved):
-  - *ClientHello1*: streamed forgeries (valid ClientHello starts, a few
-    bytes longer than the genuine first fragment) fill the general part
-    with 762 hellos: 3.6 Mbit/s against the test client's hybrid hello at
-    MTU 1200 (first fragment 1150 bytes), 4.5 Mbit/s against OpenSSL's at
-    MTU 1500 (1447 bytes). Per MiB of pool 2.4 to 3.0 Mbit/s, against 2 for
-    M10: the genuine first fragment scores 0.70 per byte charged instead
-    of 0.41.
-  - *ClientHello2*: the reserve held by 152 forged buffered hellos (claims
-    of 1400 bytes sent but one, each address remembered through a small
-    ClientHello1 every 30 s): 0.87 Mbit/s; a genuine ClientHello2 refused
-    there takes the general part, so that must be held too above its
-    score (0.32 x 2061 bytes: 700-byte valid starts, 762 of them): 2.21
-    Mbit/s; both 3.1 Mbit/s for the test client's ClientHello2 (about 3.9
-    estimated for OpenSSL's, 1471 of 1585 bytes in its first fragment,
-    0.41). This is the cheapest way to deny new handshakes with the
-    defaults, against about 2 Mbit/s for M10's default 1 MiB; per MiB of
-    pool it is about what M10 cost, because a ClientHello2 is buffered as
-    in M10. A quarter for the reserve is where blocking ClientHello2s costs
-    no less than blocking ClientHello1s (the general part must stay above
-    about half the budget). Making ClientHello2s cheaper to hold (streaming
-    them into the connection, which today keeps the hello's bytes, or a
-    lighter `ENTRY_OVERHEAD`) is left for later.
-  - Floods of short claims, of one-byte claims of 8 KiB, of nearly
-    complete 256-byte hellos and the ladder of claims of M10 leave a
-    genuine streamed hello in place
-    (`a_flood_of_streamed_claims_between_the_fragments_of_a_hello`); a
-    spoofed flood does not take the reserve
-    (`a_spoofed_flood_does_not_take_the_reserve`).
+- **One charge for every streamed hello.** A streamed hello is charged
+  the same, whatever it receives, so that a new hello and those in the
+  pool are ranked by the same measure (the review found new hellos
+  charged for four hash contexts and those in the pool for two after
+  their suites were read: a forger needed only 77 % of the genuine first
+  fragment). The charge holds every hash context a hello may hold at once
+  (three, before the suites are read), its state and its place in the
+  pool; a cookie and held bytes are charged when they appear (a hello
+  whose larger charge does not fit is dropped).
+- **What it costs to deny handshakes** (`tests/pool.rs`,
+  `what_it_costs_now`; spoofed addresses; forgeries just above what the
+  genuine first fragment scores, renewed every 2 s as they go stale; the
+  default 2 MiB: 64 KiB of address table, 512 KiB reserved, the rest
+  general). Measured at each stage of this change, with the per-hello
+  charge and the heap measured by `tests/pool_memory.rs` (glibc's
+  statistics, the provider's C allocations included, worst over budgets
+  of 0.3 to 2 MiB, one configuration):
+
+  | Stage | Charged per streamed hello | Heap (worst) | ClientHello1: test client MTU 1200 / OpenSSL MTU 1500 | ClientHello2: reserve + general = both |
+  |---|---|---|---|---|
+  | M10, buffered (1 MiB) | 3528 (OpenSSL's hello) | | about 2 / 2 Mbit/s | (the same pool) about 2 Mbit/s |
+  | First version of this change | 2061 (new hellos ranked at 2701) | 1.9 KB | 2.8 / about 3.4 Mbit/s (the review's probe) | |
+  | Review fixes, cheap reductions (binding SHA-256, one box for the transcripts, ACK and held state on first use, the address hashed once, the cookie charged when it appears), one charge | 2312 | 1.7 KB | 3.10 / 3.84 Mbit/s | 0.77 + 2.08 = 2.85 Mbit/s |
+  | The charge measured again | 1864 | 1.71 KB | 3.85 / 4.76 Mbit/s | 0.77 + 2.10 = 2.86 Mbit/s |
+
+  The OpenSSL column is computed from the same number of hellos with
+  OpenSSL's 1447-byte first fragment. *ClientHello2 is the cheapest way
+  to deny new handshakes at the defaults*: its forgeries in the reserve
+  are buffered as in M10 (0.33 of what they are charged, so a claim of
+  about 1043 bytes sent but one), and those in the general part need only
+  0.33 of a streamed hello's charge. Per MiB of pool the ClientHello1
+  route now costs 2.4 to 3.0 Mbit/s against 2 for M10; the ClientHello2
+  route about what M10 cost, because ClientHello2 is buffered as in M10.
+  Making ClientHello2s cheaper to hold (streaming them into the
+  connection, which today keeps the hello's bytes, or a lighter
+  `ENTRY_OVERHEAD`) is left for later.
+- Floods of short claims, of one-byte claims of 8 KiB, of nearly complete
+  256-byte hellos and the ladder of claims of M10 leave a genuine streamed
+  hello in place
+  (`a_flood_of_streamed_claims_between_the_fragments_of_a_hello`); a
+  spoofed flood does not take the reserve
+  (`a_spoofed_flood_does_not_take_the_reserve`); the review's probes are
+  `a_planted_head_does_not_poison_a_streamed_hello`,
+  `a_planted_fragment_does_not_poison_a_streamed_hello` and
+  `long_name_lists_are_answered_after_the_retransmission`.
 
 ---
 

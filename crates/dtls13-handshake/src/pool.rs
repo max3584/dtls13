@@ -63,7 +63,8 @@ use dtls13_fragment::{Message, Protection, Push, Reassembler, ReassemblyLimits};
 
 use crate::error::Error;
 use crate::stream::{
-    HASH_CONTEXT_CHARGE, INFO_CHARGE, STREAM_CHARGE, StreamHello, StreamSetup, StreamedHello,
+    COOKIE_CHARGE, HASH_CONTEXT_CHARGE, INFO_CHARGE, MAX_CONTEXTS, StreamHello, StreamSetup,
+    StreamedHello,
 };
 
 /// The bytes each buffered pending hello is charged besides its claimed
@@ -82,7 +83,7 @@ pub const ENTRY_OVERHEAD: usize = 2048;
 /// allocations count too) with the parser at 1.6 to 1.9 KB in all,
 /// depending on how full the maps are; a buffered hello pays the same
 /// within [`ENTRY_OVERHEAD`].
-const STREAM_ENTRY_OVERHEAD: usize = 704;
+const STREAM_ENTRY_OVERHEAD: usize = 448;
 
 /// The most out-of-order fragments a streamed hello holds.
 const MAX_HELD: usize = 2;
@@ -235,8 +236,10 @@ pub struct PoolTuning {
     /// (streaming)").
     pub ack_requests: bool,
     /// Addresses remembered after a HelloRetryRequest, 16 bytes each,
-    /// allocated with the pool. `None`: one per 512 bytes of the budget
-    /// (4096 for the default); `Some(0)`: none, and no reserve.
+    /// allocated with the pool and part of the budget. `None`: one per 512
+    /// bytes of the budget (4096, 64 KiB, for the default); `Some(0)`:
+    /// none, no reserve, and no streaming (a streamed ClientHello2 is
+    /// recovered through the table).
     pub hrr_cache_size: Option<usize>,
     /// How long an address is remembered after a HelloRetryRequest (at
     /// most 300 s). Default [`DEFAULT_HRR_CACHE_LIFETIME`].
@@ -307,7 +310,8 @@ impl PoolConfig {
                 // implemented (streaming)")
                 let quarter = self.max_bytes / 4;
                 let one = self.tuning.max_hello_len.saturating_add(ENTRY_OVERHEAD);
-                if quarter < one || self.max_bytes - quarter < one {
+                let table = self.effective_hrr_cache_size().saturating_mul(CACHE_SLOT);
+                if quarter < one || self.max_bytes - quarter < one.saturating_add(table) {
                     0
                 } else {
                     quarter
@@ -377,8 +381,9 @@ impl PoolConfig {
         }
         let one = t.max_hello_len.saturating_add(ENTRY_OVERHEAD);
         let reserved = self.effective_reserved_bytes();
+        let table = self.effective_hrr_cache_size().saturating_mul(CACHE_SLOT);
         if reserved > self.max_bytes
-            || self.max_bytes - reserved < one
+            || self.max_bytes - reserved < one.saturating_add(table)
             || (reserved != 0 && reserved < one)
         {
             return Err(Error::Config(
@@ -408,38 +413,51 @@ impl PoolConfig {
     }
 }
 
-/// What a streamed hello with this setup is charged at most (before the
-/// client's suites drop the hashes no suite needs).
-pub(crate) fn stream_charge(setup: &StreamSetup, out_of_order: usize) -> usize {
-    let hashes = 2 * 2 * HASH_CONTEXT_CHARGE;
+/// The bytes of a streamed hello's state besides its hash contexts and
+/// names: the boxed [`Streamed`] (with its parser) and the allocator's
+/// overhead.
+const STREAMED_BOX: usize = core::mem::size_of::<Streamed>() + 32;
+/// What an ACK state costs (with `ack_requests`).
+const ACK_CHARGE: usize = core::mem::size_of::<AckState>() + 32;
+/// What the held state costs besides its bytes, on first use.
+const HELD_CHARGE: usize = core::mem::size_of::<HeldState>() + 64;
+
+/// What a new streamed hello with this setup is charged, the same for every
+/// streamed hello of the acceptor whatever it receives (so that a new
+/// hello and those in the pool are ranked by the same measure): its state
+/// with every hash context it may hold at once, the names kept for a
+/// `ChooseConfig`, its place in the pool, and the ACK state. A cookie
+/// extension and bytes held out of order are charged when they appear.
+pub(crate) fn stream_charge(setup: &StreamSetup, ack: bool) -> usize {
     let info = if setup.is_fixed() { 0 } else { INFO_CHARGE };
-    STREAM_CHARGE + hashes + info + STREAM_ENTRY_OVERHEAD + out_of_order
+    let ack = if ack { ACK_CHARGE } else { 0 };
+    STREAMED_BOX + MAX_CONTEXTS * HASH_CONTEXT_CHARGE + info + STREAM_ENTRY_OVERHEAD + ack
 }
 
 // ------------------------------------------------------------------ cache
 
 /// The addresses the acceptor recently sent a HelloRetryRequest to: a
-/// fixed table of 4-way sets, each slot a 64-bit keyed hash of the address
-/// (SipHash with a random key, so the sets cannot be aimed at) and the
-/// time, the oldest of a set replaced first. Allocated once; never
-/// allocates after (the stateless path of an unfragmented hello writes to
-/// it).
+/// fixed table of 4-way sets, each slot the pool's 64-bit keyed hash of
+/// the address (SipHash with a random key, so the sets cannot be aimed at)
+/// and the time, the oldest of a set replaced first. Allocated once and
+/// charged to the budget ([`CACHE_SLOT`] bytes a slot); never allocates
+/// after (the stateless path of an unfragmented hello writes to it).
 #[derive(Debug)]
 struct HrrCache {
     slots: Vec<(u64, u64)>,
-    hasher: RandomState,
     base: Option<Instant>,
     lifetime_ms: u64,
 }
 
 const WAYS: usize = 4;
+/// The bytes of one slot of the address table.
+pub(crate) const CACHE_SLOT: usize = 16;
 
 impl HrrCache {
     fn new(size: usize, lifetime: Duration) -> Self {
         let size = size.div_ceil(WAYS) * WAYS;
         Self {
             slots: vec![(0, 0); size],
-            hasher: RandomState::new(),
             base: None,
             lifetime_ms: u64::try_from(lifetime.as_millis()).unwrap_or(u64::MAX),
         }
@@ -453,19 +471,17 @@ impl HrrCache {
             .saturating_add(1)
     }
 
-    fn set(&self, peer: &ClientAddress) -> (u64, usize) {
-        let fp = self.hasher.hash_one(peer);
+    fn set(&self, fp: u64) -> usize {
         let sets = self.slots.len() / WAYS;
-        let set = usize::try_from(fp % sets.max(1) as u64).unwrap_or(0);
-        (fp, set * WAYS)
+        usize::try_from(fp % sets.max(1) as u64).unwrap_or(0) * WAYS
     }
 
-    fn insert(&mut self, peer: &ClientAddress, now: Instant) {
+    fn insert(&mut self, fp: u64, now: Instant) {
         if self.slots.is_empty() {
             return;
         }
         let t = self.stamp(now);
-        let (fp, at) = self.set(peer);
+        let at = self.set(fp);
         let Some(set) = self.slots.get_mut(at..at + WAYS) else {
             return;
         };
@@ -483,12 +499,12 @@ impl HrrCache {
         }
     }
 
-    fn contains(&mut self, peer: &ClientAddress, now: Instant) -> bool {
+    fn contains(&mut self, fp: u64, now: Instant) -> bool {
         if self.slots.is_empty() || self.base.is_none() {
             return false;
         }
         let t = self.stamp(now);
-        let (fp, at) = self.set(peer);
+        let at = self.set(fp);
         let lifetime = self.lifetime_ms;
         self.slots.get(at..at + WAYS).is_some_and(|set| {
             set.iter()
@@ -501,7 +517,9 @@ impl HrrCache {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
-    peer: ClientAddress,
+    /// The pool's keyed 64-bit hash of the address (two addresses with the
+    /// same hash, which a sender cannot aim at, share their limits).
+    addr: u64,
     message_seq: u16,
     /// The claimed length.
     length: u32,
@@ -515,41 +533,124 @@ enum Shelf {
     Reserve = 1,
 }
 
-/// A fragment past the bytes taken, held (streamed hellos).
+/// A fragment of a streamed hello: where it is, the keyed hash of its
+/// bytes, and what it brought.
+#[derive(Clone, Copy, Debug, Default)]
+struct Range {
+    offset: u32,
+    len: u32,
+    hash: u64,
+}
+
+/// A fragment past the bytes taken, held.
 #[derive(Clone, Copy, Debug, Default)]
 struct Held {
-    offset: u32,
-    /// Where its bytes are in [`Streamed::held`].
+    range: Range,
+    /// Where its bytes are in [`HeldState::bytes`].
     at: u32,
-    len: u32,
     record_seq: u64,
     datagram_len: u32,
 }
 
+/// Fragments held past a gap (on first use).
 #[derive(Debug)]
-struct Streamed {
-    parser: StreamHello,
-    /// The bytes of the held fragments, allocated (to
-    /// [`PoolTuning::max_out_of_order_bytes`]) with the first.
-    held: Vec<u8>,
+struct HeldState {
+    /// [`PoolTuning::max_out_of_order_bytes`], allocated whole.
+    bytes: Vec<u8>,
     frags: [Held; MAX_HELD],
-    n_held: u8,
-    /// The record numbers that brought bytes in order, for an ACK.
+    n: u8,
+}
+
+impl HeldState {
+    fn bytes_held(&self) -> usize {
+        self.frags[..usize::from(self.n)]
+            .iter()
+            .map(|h| h.range.len as usize)
+            .sum()
+    }
+}
+
+/// What an ACK needs (with [`PoolTuning::ack_requests`]).
+#[derive(Debug, Default)]
+struct AckState {
+    /// The record numbers that brought bytes in order.
     records: [u64; MAX_ACKED],
-    n_records: u8,
+    n: u8,
     /// Where the hello was when the last ACK was sent.
     acked_at: Option<usize>,
     /// The bytes of the ACKs sent, and the record number of the last.
-    acks_sent: usize,
-    ack_seq: Option<u64>,
+    sent: usize,
+    seq: Option<u64>,
+}
+
+/// The most ranges a streamed hello remembers to check (a hello of 8 KiB
+/// in 1200-byte datagrams has 7).
+const MAX_RANGES: usize = 8;
+
+#[derive(Debug)]
+struct Streamed {
+    parser: StreamHello,
+    /// The fragments taken in order, to check a later fragment of the same
+    /// range against (first writer wins only while they agree).
+    ranges: [Range; MAX_RANGES],
+    n_ranges: u8,
+    held: Option<Box<HeldState>>,
+    ack: Option<Box<AckState>>,
+    /// Whether the cookie's bytes are charged.
+    cookie_charged: bool,
 }
 
 impl Streamed {
+    fn new(setup: &StreamSetup, len: u32, ack: bool) -> Self {
+        Self {
+            parser: StreamHello::new(setup, len),
+            ranges: [Range::default(); MAX_RANGES],
+            n_ranges: 0,
+            held: None,
+            ack: ack.then(Box::default),
+            cookie_charged: false,
+        }
+    }
+
     fn held_bytes(&self) -> usize {
-        self.frags[..usize::from(self.n_held)]
-            .iter()
-            .map(|h| h.len as usize)
-            .sum()
+        self.held.as_ref().map_or(0, |h| h.bytes_held())
+    }
+
+    /// The bytes charged besides [`stream_charge`].
+    fn extra(&self, allowance: usize) -> usize {
+        let held = if self.held.is_some() {
+            HELD_CHARGE + allowance
+        } else {
+            0
+        };
+        let cookie = if self.cookie_charged {
+            COOKIE_CHARGE
+        } else {
+            0
+        };
+        held + cookie
+    }
+
+    fn note_range(&mut self, r: Range) {
+        if let Some(slot) = self.ranges.get_mut(usize::from(self.n_ranges)) {
+            *slot = r;
+            self.n_ranges += 1;
+        }
+    }
+
+    /// Remembers a record that brought bytes in order (for an ACK).
+    fn note_record(&mut self, record_seq: u64) {
+        let Some(a) = self.ack.as_deref_mut() else {
+            return;
+        };
+        let n = usize::from(a.n);
+        if a.records[..n].contains(&record_seq) {
+            return;
+        }
+        if let Some(slot) = a.records.get_mut(n) {
+            *slot = record_seq;
+            a.n += 1;
+        }
     }
 }
 
@@ -570,6 +671,9 @@ struct Entry {
     shelf: Shelf,
     /// The bytes charged now.
     cost: usize,
+    /// What it was charged when it came (a streamed hello's extras come
+    /// on top).
+    base: usize,
     /// Bytes of the datagrams that added to the hello: the anti-
     /// amplification budget of the reply (RFC 9147 §5.1).
     received: usize,
@@ -692,8 +796,11 @@ pub(crate) struct Pool {
     shelves: [ShelfState; 2],
     /// (deadline, id): the expiry order.
     deadlines: BTreeSet<(Instant, u64)>,
-    addresses: HashMap<ClientAddress, AddressUse>,
+    /// By the keyed hash of the address.
+    addresses: HashMap<u64, AddressUse>,
     cache: HrrCache,
+    /// The key of the address hashes and of the ranges' hashes.
+    hasher: RandomState,
     next_id: u64,
 }
 
@@ -701,9 +808,14 @@ impl Pool {
     pub(crate) fn new(config: PoolConfig) -> Self {
         let r = config.resolve();
         let limits = reassembly_limits(r.max_hello_len.max(1));
+        // the address table is part of the budget
+        let table = r.hrr_cache_size.div_ceil(WAYS) * WAYS * CACHE_SLOT;
         let shelves = [
             ShelfState {
-                cap: r.max_bytes - r.reserved_bytes,
+                cap: r
+                    .max_bytes
+                    .saturating_sub(r.reserved_bytes)
+                    .saturating_sub(table),
                 ..ShelfState::default()
             },
             ShelfState {
@@ -721,6 +833,7 @@ impl Pool {
             deadlines: BTreeSet::new(),
             addresses: HashMap::new(),
             cache,
+            hasher: RandomState::new(),
             next_id: 0,
         }
     }
@@ -752,16 +865,23 @@ impl Pool {
             .count()
     }
 
+    /// The pool's keyed hash of an address.
+    fn addr(&self, peer: &ClientAddress) -> u64 {
+        self.hasher.hash_one(peer)
+    }
+
     /// Remembers that `peer` was sent a HelloRetryRequest: its next
     /// fragmented hello is buffered, in the reserve.
     pub(crate) fn remember(&mut self, peer: &ClientAddress, now: Instant) {
-        self.cache.insert(peer, now);
+        let fp = self.addr(peer);
+        self.cache.insert(fp, now);
     }
 
     /// Whether `peer` was sent a HelloRetryRequest within the cache's
     /// lifetime (as far as the cache remembers).
     pub(crate) fn recently_retried(&mut self, peer: &ClientAddress, now: Instant) -> bool {
-        self.cache.contains(peer, now)
+        let fp = self.addr(peer);
+        self.cache.contains(fp, now)
     }
 
     /// Drops the hellos past their deadline, and gives back the memory of
@@ -819,7 +939,7 @@ impl Pool {
             return Pooled::Refused;
         }
         let key = Key {
-            peer: *peer,
+            addr: self.addr(peer),
             message_seq: frag.message_seq,
             length: frag.length,
         };
@@ -850,7 +970,7 @@ impl Pool {
     /// map of its own is needed.
     fn find(&self, key: &Key) -> Option<u64> {
         self.addresses
-            .get(&key.peer)?
+            .get(&key.addr)?
             .hellos
             .iter()
             .copied()
@@ -866,32 +986,24 @@ impl Pool {
         frag: &HandshakeFragment<'_>,
         stream: Option<&StreamSetup>,
     ) -> Option<u64> {
-        let cached = self.cache.contains(&key.peer, now);
+        let cached = self.cache.contains(key.addr, now);
         let stream = stream.filter(|_| self.r.streaming && !cached);
         let id = self.next_id;
         let length = key.length as usize;
         let (body, cost, shelves) = match stream {
             Some(setup) => {
-                let allowance = self.r.max_out_of_order_bytes;
-                if frag.fragment_offset != 0 && frag.fragment.len() > allowance {
+                // a streamed hello starts with its first bytes: a fragment
+                // past them is held only once some are taken (a planted
+                // fragment would otherwise wait for the client's head)
+                if frag.fragment_offset != 0 {
                     return None;
                 }
-                let cost = stream_charge(setup, allowance);
+                let cost = stream_charge(setup, self.r.ack_requests);
                 let incoming = score(frag.fragment.len(), cost);
                 if !self.make_room(Shelf::General, key, cost, incoming, now) {
                     return None;
                 }
-                let s = Streamed {
-                    parser: StreamHello::new(setup, key.length),
-                    held: Vec::new(),
-                    frags: [Held::default(); MAX_HELD],
-                    n_held: 0,
-                    records: [0; MAX_ACKED],
-                    n_records: 0,
-                    acked_at: None,
-                    acks_sent: 0,
-                    ack_seq: None,
-                };
+                let s = Streamed::new(setup, key.length, self.r.ack_requests);
                 (Body::Streamed(Box::new(s)), cost, Shelf::General)
             }
             None => {
@@ -923,6 +1035,7 @@ impl Pool {
             body,
             shelf: shelves,
             cost,
+            base: cost,
             received: 0,
             record_seq: 0,
             ranked: 0,
@@ -931,7 +1044,7 @@ impl Pool {
         shelf.bytes = shelf.bytes.saturating_add(cost);
         shelf.ids.insert(id);
         shelf.rank.insert((0, Reverse(id)));
-        let usage = self.addresses.entry(key.peer).or_default();
+        let usage = self.addresses.entry(key.addr).or_default();
         usage.bytes = usage.bytes.saturating_add(length);
         usage.hellos.push(id);
         self.deadlines.insert((deadline, id));
@@ -949,43 +1062,49 @@ impl Pool {
         a.min(b)
     }
 
-    /// The hello `id` got new bytes at `now`: its deadline moves, its
-    /// charge and score are brought up to date.
-    fn progressed(&mut self, id: u64, now: Instant, new_bytes: bool) {
-        let config_deadline = |e: &Entry, pool: &Self| pool.deadline(e.created, now);
+    /// The hello `id` changed at `now`: its deadline moves if it got new
+    /// bytes, its charge (a streamed hello's extras) and score are brought
+    /// up to date. `false` (and the hello dropped) if a larger charge does
+    /// not fit its shelf.
+    fn progressed(&mut self, id: u64, now: Instant, new_bytes: bool) -> bool {
+        let allowance = self.r.max_out_of_order_bytes;
         let Some(entry) = self.entries.get(&id) else {
-            return;
+            return false;
         };
         let (old_deadline, old_cost, old_rank, shelf) =
             (entry.deadline, entry.cost, entry.ranked, entry.shelf);
         let deadline = if new_bytes {
-            config_deadline(entry, self)
+            self.deadline(entry.created, now)
         } else {
             old_deadline
         };
-        let Some(entry) = self.entries.get_mut(&id) else {
-            return;
+        let cost = match &entry.body {
+            Body::Streamed(s) => entry.base + s.extra(allowance),
+            Body::Buffered(_) => old_cost,
         };
-        if let Body::Streamed(s) = &entry.body {
-            // the parser drops the hashes no suite needs: the charge only
-            // shrinks
-            let cost = s.parser.charge() + STREAM_ENTRY_OVERHEAD + self.r.max_out_of_order_bytes;
-            entry.cost = cost.min(old_cost);
+        let state = &self.shelves[shelf as usize];
+        if cost > old_cost && state.bytes - old_cost + cost > state.cap {
+            self.remove(id);
+            return false;
         }
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return false;
+        };
+        entry.cost = cost;
         entry.deadline = deadline;
         let rank = entry.score();
         entry.ranked = rank;
-        let cost = entry.cost;
         if deadline != old_deadline {
             self.deadlines.remove(&(old_deadline, id));
             self.deadlines.insert((deadline, id));
         }
         let shelf = &mut self.shelves[shelf as usize];
-        shelf.bytes = shelf.bytes.saturating_sub(old_cost - cost);
+        shelf.bytes = shelf.bytes - old_cost + cost;
         if rank != old_rank {
             shelf.rank.remove(&(old_rank, Reverse(id)));
             shelf.rank.insert((rank, Reverse(id)));
         }
+        true
     }
 
     fn push_buffered(
@@ -1046,27 +1165,46 @@ impl Pool {
         setup: &StreamSetup,
     ) -> Pooled {
         let allowance = self.r.max_out_of_order_bytes;
-        let ack_requests = self.r.ack_requests;
+        // room for the held state is asked for before it is made
+        let wants_held = self.entries.get(&id).is_some_and(|e| match &e.body {
+            Body::Streamed(s) => {
+                s.held.is_none()
+                    && allowance > 0
+                    && frag.fragment_offset as usize > s.parser.position()
+                    && s.parser.position() > 0
+            }
+            Body::Buffered(_) => false,
+        });
+        let may_hold = wants_held && self.reserve_extra(id, HELD_CHARGE + allowance);
+        let hasher = &self.hasher;
+        let hash = |b: &[u8]| hasher.hash_one(b);
         let Some(entry) = self.entries.get_mut(&id) else {
             return Pooled::Refused;
         };
-        let (new_bytes, ack) = match take_streamed(
+        let taken = take_streamed(
             entry,
             record_seq,
             frag,
             datagram_len,
             setup,
             allowance,
-            ack_requests,
-        ) {
-            Ok(r) => r,
-            Err(()) => {
+            may_hold || !wants_held,
+            &hash,
+        );
+        let (new_bytes, ack) = match taken {
+            Took::Bytes { new, ack } => (new, ack),
+            Took::Conflict | Took::Malformed => {
                 self.remove(id);
                 return Pooled::Malformed;
             }
         };
-        let whole = match &entry.body {
-            Body::Streamed(s) => s.parser.position() == s.parser.len(),
+        let whole = match &mut entry.body {
+            Body::Streamed(s) => {
+                if s.parser.has_cookie() {
+                    s.cookie_charged = true;
+                }
+                s.parser.position() == s.parser.len()
+            }
             Body::Buffered(_) => false,
         };
         if whole {
@@ -1079,8 +1217,8 @@ impl Pool {
             else {
                 return Pooled::Refused;
             };
-            let sent = s.acks_sent;
-            let reply_seq = match s.ack_seq {
+            let (sent, ack_seq) = s.ack.as_deref().map_or((0, None), |a| (a.sent, a.seq));
+            let reply_seq = match ack_seq {
                 Some(a) => record_seq.max(a.saturating_add(1)),
                 None => record_seq,
             };
@@ -1094,11 +1232,22 @@ impl Pool {
                 Err(_) => Pooled::Malformed,
             };
         }
-        self.progressed(id, now, new_bytes);
+        if !self.progressed(id, now, new_bytes) {
+            return Pooled::Refused;
+        }
         match ack {
             Some(a) => Pooled::Ack(a),
             None => Pooled::Pending,
         }
+    }
+
+    /// Whether `extra` more bytes for hello `id` fit its shelf (they are
+    /// charged by [`progressed`](Self::progressed)).
+    fn reserve_extra(&self, id: u64, extra: usize) -> bool {
+        self.entries.get(&id).is_some_and(|e| {
+            let state = &self.shelves[e.shelf as usize];
+            state.bytes.saturating_add(extra) <= state.cap
+        })
     }
 
     /// Evicts until a new hello `key` charged `cost`, whose first fragment
@@ -1124,7 +1273,7 @@ impl Pool {
         }
         // decide first, evict after: a refused hello evicts nothing
         let mut victims: Vec<u64> = Vec::new();
-        if let Some(usage) = self.addresses.get(&key.peer) {
+        if let Some(usage) = self.addresses.get(&key.addr) {
             let mut count = usage.hellos.len();
             let mut bytes = usage.bytes;
             let mut candidates: Vec<u64> = usage.hellos.clone();
@@ -1200,11 +1349,11 @@ impl Pool {
         shelf.ids.remove(&id);
         shelf.rank.remove(&(entry.ranked, Reverse(id)));
         shelf.bytes = shelf.bytes.saturating_sub(entry.cost);
-        if let Some(usage) = self.addresses.get_mut(&entry.key.peer) {
+        if let Some(usage) = self.addresses.get_mut(&entry.key.addr) {
             usage.bytes = usage.bytes.saturating_sub(entry.length());
             usage.hellos.retain(|&h| h != id);
             if usage.hellos.is_empty() {
-                self.addresses.remove(&entry.key.peer);
+                self.addresses.remove(&entry.key.addr);
             }
         }
         Some(entry)
@@ -1253,7 +1402,10 @@ impl Pool {
                 Body::Buffered(r) => assert!(r.buffered_bytes() <= e.length()),
                 Body::Streamed(s) => {
                     assert!(s.held_bytes() <= self.r.max_out_of_order_bytes);
-                    assert!(s.held.capacity() <= self.r.max_out_of_order_bytes);
+                    if let Some(h) = &s.held {
+                        assert!(h.bytes.capacity() <= self.r.max_out_of_order_bytes);
+                    }
+                    assert_eq!(e.cost, e.base + s.extra(self.r.max_out_of_order_bytes));
                 }
             }
         }
@@ -1262,7 +1414,7 @@ impl Pool {
                 .entries
                 .values()
                 .map(|e| &**e)
-                .filter(|e| e.key.peer == *peer)
+                .filter(|e| e.key.addr == *peer)
                 .collect();
             assert_eq!(mine.len(), usage.hellos.len());
             assert!(usage.hellos.len() <= self.r.max_hellos_per_address);
@@ -1279,10 +1431,32 @@ impl Pool {
     }
 }
 
-/// Takes a fragment into a streamed hello: in order into the parser (with
-/// the held fragments the gap closed), past a gap into the held bytes if
-/// they fit. Whether it brought new bytes, and the ACK to send, if any;
-/// `Err` if the hello cannot be a ClientHello.
+/// What [`take_streamed`] did.
+enum Took {
+    /// Kept: whether new bytes were taken or held, and the ACK to send.
+    Bytes { new: bool, ack: Option<AckRequest> },
+    /// The bytes cannot start a ClientHello.
+    Malformed,
+    /// A fragment of a range already taken, with other bytes: one of the
+    /// two was forged (or the client restarted), and which is not known;
+    /// the hello is dropped, the client's retransmission rebuilds it.
+    Conflict,
+}
+
+/// Takes a fragment into a streamed hello.
+///
+/// - At offset 0, and not the first fragment taken: a new start (the
+///   client's retransmission after a forged head, or a forged head after
+///   the client's): the hello starts again from it, so that the client's
+///   own head always wins in the end (last writer wins for heads).
+/// - A fragment of a range taken: compared (keyed hashes); other bytes
+///   drop the hello ([`Took::Conflict`]).
+/// - In order: into the parser, with the held fragments that start where
+///   it ends.
+/// - Past a gap, once bytes are taken: held if `may_hold` and it fits,
+///   else dropped (the client's retransmission brings it again); a held
+///   fragment of the same offset is replaced.
+#[allow(clippy::too_many_arguments)]
 fn take_streamed(
     entry: &mut Entry,
     record_seq: u64,
@@ -1290,109 +1464,170 @@ fn take_streamed(
     datagram_len: usize,
     setup: &StreamSetup,
     allowance: usize,
-    ack_requests: bool,
-) -> Result<(bool, Option<AckRequest>), ()> {
+    may_hold: bool,
+    hash: &dyn Fn(&[u8]) -> u64,
+) -> Took {
     let Body::Streamed(s) = &mut entry.body else {
-        return Err(());
+        return Took::Malformed;
     };
     let off = frag.fragment_offset as usize;
     let end = off + frag.fragment.len();
+    let range = Range {
+        offset: off as u32,
+        len: frag.fragment.len() as u32,
+        hash: hash(frag.fragment),
+    };
+    let same = |r: &Range| r.offset == range.offset && r.len == range.len;
+    if let Some(t) = s.ranges[..usize::from(s.n_ranges)].iter().find(|r| same(r)) {
+        if t.hash == range.hash {
+            // a duplicate
+            return Took::Bytes {
+                new: false,
+                ack: None,
+            };
+        }
+        if off != 0 {
+            return Took::Conflict;
+        }
+    }
+    if off == 0 && s.parser.position() > 0 {
+        // a new start: the hello starts again from it (the ACK state keeps
+        // what was sent)
+        let ack = s.ack.take();
+        **s = Streamed::new(setup, s.parser.len() as u32, ack.is_some());
+        if let Some(mut a) = ack {
+            a.n = 0;
+            a.acked_at = None;
+            s.ack = Some(a);
+        }
+        entry.received = 0;
+        entry.record_seq = 0;
+    }
     let pos = s.parser.position();
     if end <= pos {
-        // nothing new (a duplicate)
-        return Ok((false, None));
+        // within bytes taken, but not a range seen: nothing to check it
+        // against, nothing new
+        return Took::Bytes {
+            new: false,
+            ack: None,
+        };
     }
     if off <= pos {
-        s.parser
-            .feed(setup, &frag.fragment[pos - off..])
-            .map_err(|_| ())?;
+        if s.parser.feed(setup, &frag.fragment[pos - off..]).is_err() {
+            return Took::Malformed;
+        }
         entry.received = entry.received.saturating_add(datagram_len);
         entry.record_seq = entry.record_seq.max(record_seq);
-        note_record(s, record_seq);
-        // the held fragments the gap closed
-        loop {
+        s.note_range(range);
+        s.note_record(record_seq);
+        // the held fragments that start where the bytes taken end (one
+        // that overlaps them cannot be checked: dropped)
+        while let Some(h) = s.held.as_deref_mut() {
             let pos = s.parser.position();
-            let n = usize::from(s.n_held);
-            let Some(i) = s.frags[..n].iter().position(|h| h.offset as usize <= pos) else {
+            let n = usize::from(h.n);
+            h.frags[..n].sort_by_key(|f| f.range.offset);
+            let Some(i) = h.frags[..n]
+                .iter()
+                .position(|f| f.range.offset as usize <= pos)
+            else {
                 break;
             };
-            let h = s.frags[i];
-            s.frags.copy_within(i + 1..n, i);
-            s.n_held -= 1;
-            let start = h.at as usize;
-            let skip = pos - h.offset as usize;
-            if skip < h.len as usize {
-                let tail = s
-                    .held
-                    .get(start + skip..start + h.len as usize)
-                    .unwrap_or(&[])
-                    .to_vec();
-                s.parser.feed(setup, &tail).map_err(|_| ())?;
-                entry.received = entry.received.saturating_add(h.datagram_len as usize);
-                entry.record_seq = entry.record_seq.max(h.record_seq);
-                note_record(s, h.record_seq);
+            let f = h.frags[i];
+            h.frags.copy_within(i + 1..n, i);
+            h.n -= 1;
+            if f.range.offset as usize != pos {
+                continue;
             }
-            if s.n_held == 0 {
-                s.held.clear();
+            let at = f.at as usize;
+            let bytes = h
+                .bytes
+                .get(at..at + f.range.len as usize)
+                .unwrap_or(&[])
+                .to_vec();
+            if h.n == 0 {
+                h.bytes.clear();
             }
+            if s.parser.feed(setup, &bytes).is_err() {
+                return Took::Malformed;
+            }
+            entry.received = entry.received.saturating_add(f.datagram_len as usize);
+            entry.record_seq = entry.record_seq.max(f.record_seq);
+            s.note_range(f.range);
+            s.note_record(f.record_seq);
         }
-        return Ok((true, None));
-    }
-    // past a gap: held if it fits, else dropped (the client's
-    // retransmission brings it again)
-    let dup = s.frags[..usize::from(s.n_held)]
-        .iter()
-        .any(|h| h.offset as usize == off);
-    let hold =
-        !dup && usize::from(s.n_held) < MAX_HELD && s.held.len() + frag.fragment.len() <= allowance;
-    if hold {
-        if s.held.capacity() == 0 {
-            s.held.reserve_exact(allowance);
-        }
-        let at = s.held.len() as u32;
-        s.held.extend_from_slice(frag.fragment);
-        s.frags[usize::from(s.n_held)] = Held {
-            offset: off as u32,
-            at,
-            len: frag.fragment.len() as u32,
-            record_seq,
-            datagram_len: u32::try_from(datagram_len).unwrap_or(u32::MAX),
+        return Took::Bytes {
+            new: true,
+            ack: None,
         };
-        s.n_held += 1;
+    }
+    if pos == 0 {
+        // nothing taken yet: nothing is held (see `create`)
+        return Took::Bytes {
+            new: false,
+            ack: None,
+        };
+    }
+    // past a gap
+    let mut new = false;
+    if may_hold && allowance > 0 {
+        let h = s.held.get_or_insert_with(|| {
+            Box::new(HeldState {
+                bytes: Vec::with_capacity(allowance),
+                frags: [Held::default(); MAX_HELD],
+                n: 0,
+            })
+        });
+        let n = usize::from(h.n);
+        // a fragment of the same offset replaces the one held (last
+        // writer wins until it is taken)
+        if let Some(i) = h.frags[..n]
+            .iter()
+            .position(|f| f.range.offset == range.offset)
+        {
+            h.frags.copy_within(i + 1..n, i);
+            h.n -= 1;
+            if h.n == 0 {
+                h.bytes.clear();
+            }
+        }
+        let n = usize::from(h.n);
+        if n < MAX_HELD && h.bytes.len() + frag.fragment.len() <= allowance {
+            let at = h.bytes.len() as u32;
+            h.bytes.extend_from_slice(frag.fragment);
+            h.frags[n] = Held {
+                range,
+                at,
+                record_seq,
+                datagram_len: u32::try_from(datagram_len).unwrap_or(u32::MAX),
+            };
+            h.n += 1;
+            new = true;
+        }
     }
     // RFC 9147 §7.1: an ACK on a gap, of what was taken in order, once
     // per position
     let mut ack = None;
-    if ack_requests && s.n_records > 0 && s.acked_at != Some(pos) {
-        let n = usize::from(s.n_records);
+    if let Some(a) = s.ack.as_deref_mut()
+        && a.n > 0
+        && a.acked_at != Some(pos)
+    {
+        let n = usize::from(a.n);
         let mut req = AckRequest {
             records: [0; MAX_ACKED],
             n,
             seq: record_seq,
         };
-        req.records[..n].copy_from_slice(&s.records[..n]);
+        req.records[..n].copy_from_slice(&a.records[..n]);
         // within the bytes the hello's datagrams brought (RFC 9147 §5.1
         // allows three times; the HelloRetryRequest needs the rest)
-        if s.acks_sent + req.len() <= entry.received {
-            s.acks_sent += req.len();
-            s.ack_seq = Some(s.ack_seq.map_or(record_seq, |q| q.max(record_seq)));
-            s.acked_at = Some(pos);
+        if a.sent + req.len() <= entry.received {
+            a.sent += req.len();
+            a.seq = Some(a.seq.map_or(record_seq, |q| q.max(record_seq)));
+            a.acked_at = Some(pos);
             ack = Some(req);
         }
     }
-    Ok((hold, ack))
-}
-
-/// Remembers a record that brought bytes in order (for an ACK).
-fn note_record(s: &mut Streamed, record_seq: u64) {
-    let n = usize::from(s.n_records);
-    if s.records[..n].contains(&record_seq) {
-        return;
-    }
-    if let Some(slot) = s.records.get_mut(n) {
-        *slot = record_seq;
-        s.n_records += 1;
-    }
+    Took::Bytes { new, ack }
 }
 
 /// Reassembly limits that take one ClientHello of at most `max` bytes and
@@ -1527,22 +1762,23 @@ mod tests {
 
     #[test]
     fn the_cache_remembers_within_its_lifetime() {
+        let fp = |i: u16| u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut c = HrrCache::new(16, Duration::from_secs(30));
         let t = Instant::now();
-        assert!(!c.contains(&peer(0), t));
-        c.insert(&peer(0), t);
-        assert!(c.contains(&peer(0), t + Duration::from_secs(29)));
-        assert!(!c.contains(&peer(0), t + Duration::from_secs(30)));
-        assert!(!c.contains(&peer(1), t));
+        assert!(!c.contains(fp(0), t));
+        c.insert(fp(0), t);
+        assert!(c.contains(fp(0), t + Duration::from_secs(29)));
+        assert!(!c.contains(fp(0), t + Duration::from_secs(30)));
+        assert!(!c.contains(fp(1), t));
         // full: the oldest of a set goes first, and the table never grows
         for i in 1..1000 {
-            c.insert(&peer(i), t + Duration::from_millis(u64::from(i)));
+            c.insert(fp(i), t + Duration::from_millis(u64::from(i)));
         }
         assert_eq!(c.slots.len(), 16);
-        assert!(c.contains(&peer(999), t + Duration::from_secs(1)));
+        assert!(c.contains(fp(999), t + Duration::from_secs(1)));
         let mut none = HrrCache::new(0, Duration::from_secs(30));
-        none.insert(&peer(0), t);
-        assert!(!none.contains(&peer(0), t));
+        none.insert(fp(0), t);
+        assert!(!none.contains(fp(0), t));
     }
 
     #[test]

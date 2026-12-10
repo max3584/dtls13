@@ -9,7 +9,7 @@ use std::time::Instant;
 use dtls13_cert::ClientHelloInfo;
 use dtls13_codec::{AlertDescription, HandshakeType};
 use dtls13_cookie::{ClientAddress, CookieKeys, HrrState, MAX_DTLS13_COOKIE_LEN, UnixTime};
-use dtls13_crypto::CryptoProvider;
+use dtls13_crypto::{CryptoProvider, HashAlgorithm};
 use dtls13_keys::ClientHello1Hash;
 
 use crate::config::{ServerConfig, SystemTimeProvider, TimeProvider};
@@ -33,11 +33,24 @@ pub const MAX_CLIENT_HELLO_LEN: usize = 16 * 1024;
 pub trait ChooseConfig: Send + Sync + fmt::Debug {
     /// The configuration for this ClientHello, or `None` to drop it.
     fn choose(&self, hello: &ClientHelloInfo<'_>) -> Option<Arc<ServerConfig>>;
+
+    /// The crypto provider the configurations use, if they share one: the
+    /// acceptor hashes streamed ClientHellos with it
+    /// ([`PoolConfig::streaming`]). The default, `None`, leaves the
+    /// acceptor's default (aws-lc-rs with that feature, or
+    /// [`Acceptor::with_crypto_provider`]).
+    fn provider(&self) -> Option<Arc<dyn CryptoProvider>> {
+        None
+    }
 }
 
 impl ChooseConfig for Arc<ServerConfig> {
     fn choose(&self, _hello: &ClientHelloInfo<'_>) -> Option<Arc<ServerConfig>> {
         Some(Arc::clone(self))
+    }
+
+    fn provider(&self) -> Option<Arc<dyn CryptoProvider>> {
+        Some(Arc::clone(&self.provider))
     }
 }
 
@@ -77,13 +90,15 @@ pub enum DropReason {
     /// out of order, no room, or the pool is off), or a ClientHello longer
     /// than [`MAX_CLIENT_HELLO_LEN`].
     Fragmented,
-    /// A ClientHello with a valid cookie (a ClientHello2) that came in
-    /// fragments from an address the pool did not remember sending a
-    /// HelloRetryRequest to, so it was streamed as a ClientHello1 and its
-    /// key share was not kept ([`PoolConfig::streaming`]). The address is
-    /// remembered now: the client's retransmission (RFC 9147 §5.8.2) is
-    /// reassembled whole and answered.
-    StreamedClientHello2,
+    /// A fragmented ClientHello that the pool streamed
+    /// ([`PoolConfig::streaming`]) but that cannot be answered from what
+    /// it kept: a ClientHello2 with a valid cookie from an address the
+    /// pool had forgotten (its key share was not kept), a hello whose ALPN
+    /// or certificate_authorities lists do not fit what is kept for
+    /// [`ChooseConfig`], or one whose suite needs a hash the provider
+    /// lacks. The address is remembered now: the client's retransmission
+    /// (RFC 9147 §5.8.2) is reassembled whole and answered as usual.
+    RetryBuffered,
     /// The ClientHello does not offer DTLS 1.3 (DTLS 1.2 comes with
     /// milestone M11).
     NotDtls13,
@@ -228,17 +243,21 @@ impl Acceptor {
     /// time for the cookies comes from `SystemTime::now()`
     /// ([`with_time_provider`](Self::with_time_provider) to change it).
     /// Streamed ClientHellos ([`PoolConfig::streaming`]) are hashed with
-    /// the aws-lc-rs provider (with the `aws-lc-rs` feature; see
+    /// [`ChooseConfig::provider`], else the aws-lc-rs provider (with the
+    /// `aws-lc-rs` feature; see
     /// [`with_crypto_provider`](Self::with_crypto_provider)).
     pub fn new(chooser: Arc<dyn ChooseConfig>, policy: CookiePolicy) -> Self {
         let (cookies, always) = match policy {
             CookiePolicy::Always(k) => (k, true),
             CookiePolicy::WhenNeeded(k) => (k, false),
         };
-        #[cfg(feature = "aws-lc-rs")]
-        let stream = StreamSetup::new(&*dtls13_crypto::aws_lc_rs::provider(), None);
-        #[cfg(not(feature = "aws-lc-rs"))]
-        let stream = None;
+        let stream = match chooser.provider() {
+            Some(p) => StreamSetup::new(&*p, None),
+            #[cfg(feature = "aws-lc-rs")]
+            None => StreamSetup::new(&*dtls13_crypto::aws_lc_rs::provider(), None),
+            #[cfg(not(feature = "aws-lc-rs"))]
+            None => None,
+        };
         Self {
             chooser,
             cookies,
@@ -252,11 +271,13 @@ impl Acceptor {
     }
 
     /// Hashes streamed ClientHellos ([`PoolConfig::streaming`]) with
-    /// `provider`'s SHA-256 and SHA-384 (any provider gives the same
-    /// hashes). By default the aws-lc-rs provider (with the `aws-lc-rs`
-    /// feature), or the configuration's provider with
-    /// [`with_config`](Self::with_config). Without SHA-256, or without a
-    /// provider, fragmented ClientHellos are buffered whole.
+    /// `provider`'s SHA-256 and SHA-384 (for a FIPS provider, say). By
+    /// default [`ChooseConfig::provider`] (the configuration's with
+    /// [`with_config`](Self::with_config)), else aws-lc-rs (with the
+    /// `aws-lc-rs` feature). Without SHA-256, or without a provider,
+    /// fragmented ClientHellos are buffered whole; a hello whose suite
+    /// needs SHA-384 the provider lacks is answered after its
+    /// retransmission ([`DropReason::RetryBuffered`]).
     pub fn with_crypto_provider(mut self, provider: Arc<dyn CryptoProvider>) -> Self {
         let fixed = self.stream.as_mut().and_then(|s| s.take_fixed());
         self.stream = StreamSetup::new(&*provider, fixed);
@@ -601,6 +622,7 @@ impl Acceptor {
             record_seq,
             received,
             sent: 0,
+            fragmented: !frag.is_complete(),
         };
         self.hello_retry(&config, &hello, None, peer, unix, now, reply, out)
     }
@@ -652,7 +674,7 @@ impl Acceptor {
             return match self.cookies.verify_dtls13(unix, peer, cookie) {
                 Ok(_) => {
                     self.pool.remember(peer, now);
-                    Accept::Drop(DropReason::StreamedClientHello2)
+                    Accept::Drop(DropReason::RetryBuffered)
                 }
                 // RFC 9147 §5.1, as for a whole hello
                 Err(e) if e.is_invalid() => {
@@ -668,10 +690,17 @@ impl Acceptor {
                 Err(_) => Accept::Drop(DropReason::Internal),
             };
         }
+        if done.hello.fallback {
+            // what ChooseConfig would read did not fit: the retransmission
+            // is buffered whole, so that it sees all of it
+            self.pool.remember(peer, now);
+            return Accept::Drop(DropReason::RetryBuffered);
+        }
         let reply = Reply {
             record_seq: done.record_seq,
             received: done.received,
             sent: done.sent,
+            fragmented: true,
         };
         self.hello_retry(
             &config,
@@ -706,8 +735,13 @@ impl Acceptor {
         let computed;
         let (ch1_hash, binding) = match streamed {
             Some(s) => match s.digest(choice.suite.hash().algorithm()) {
-                Some(d) => (d.client_hello1.as_bytes(), d.binding),
-                None => return Accept::Drop(DropReason::Internal),
+                Some(d) => (d.client_hello1.as_bytes(), s.binding),
+                // the suite's hash is not the streaming provider's: the
+                // retransmission is buffered whole
+                None => {
+                    self.pool.remember(peer, now);
+                    return Accept::Drop(DropReason::RetryBuffered);
+                }
             },
             None => {
                 let body = hello.ch_body;
@@ -721,7 +755,10 @@ impl Acceptor {
                 header_and_body[..4].copy_from_slice(&[HandshakeType::CLIENT_HELLO.0, a, b, c]);
                 header_and_body[4..].copy_from_slice(body);
                 computed = choice.suite.hash().hash(header_and_body);
-                let Some(binding) = hello::retry_binding(choice.suite, hello, &mut self.scratch)
+                let Some(binding) = config
+                    .provider
+                    .hash(HashAlgorithm::Sha256)
+                    .and_then(|h| hello::retry_binding(h, hello, &mut self.scratch))
                 else {
                     return Accept::Drop(DropReason::Internal);
                 };
@@ -774,8 +811,23 @@ impl Acceptor {
             return Accept::Drop(DropReason::Amplification);
         }
         // its next fragmented hello is most likely the ClientHello2: the
-        // pool buffers it whole, in its reserve
-        self.pool.remember(peer, now);
+        // pool buffers it whole, in its reserve. Only when ClientHello2 is
+        // likely to come in fragments (ClientHello1 did, or ClientHello2
+        // will be long: its cookie and a requested share added), so that
+        // small spoofed hellos cannot cycle the table cheaply
+        let ch2 = hello
+            .ch_body
+            .len()
+            .saturating_add(4 + cookie_len)
+            .saturating_add(
+                choice
+                    .selected_group
+                    .and_then(|g| g.client_share_len())
+                    .unwrap_or(0),
+            );
+        if reply.fragmented || ch2 >= REMEMBER_FROM {
+            self.pool.remember(peer, now);
+        }
         Accept::Reply(n)
     }
 
@@ -794,7 +846,10 @@ impl Acceptor {
         ))?;
         // RFC 8446 §4.1.2: ClientHello2 repeats ClientHello1 but for the
         // fields a HelloRetryRequest may change
-        let binding = hello::retry_binding(suite, hello, &mut self.scratch)
+        let binding = config
+            .provider
+            .hash(HashAlgorithm::Sha256)
+            .and_then(|h| hello::retry_binding(h, hello, &mut self.scratch))
             .ok_or(Error::Internal("ClientHello2 binding"))?;
         if state.extra.len() != BINDING_LEN || !config.provider.ct_eq(state.extra, &binding) {
             return Err(Error::illegal(
@@ -832,7 +887,15 @@ struct Reply {
     received: usize,
     /// The bytes already sent for the hello (ACKs).
     sent: usize,
+    /// The hello came in fragments.
+    fragmented: bool,
 }
+
+/// The ClientHello2 length (estimated) from which the pool remembers the
+/// address of an unfragmented ClientHello1 it answers: below that,
+/// ClientHello2 most likely comes whole on today's paths (and if not, it is
+/// answered after its retransmission, [`DropReason::RetryBuffered`]).
+const REMEMBER_FROM: usize = 1000;
 
 /// Gives the ClientHello fragments of `datagram` (unprotected handshake
 /// records of epoch 0) to the pool. The datagram's length goes to the

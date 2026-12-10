@@ -7,8 +7,12 @@ Each file is one DTLS 1.3 handshake between OpenSSL 4.1.1's client
 this crate's server over UDP on the loopback, recorded on 2026-12-09 (22
 cases in M9; `defaults` again and eight new X25519MLKEM768 cases in M10)
 and 2026-12-10 (two cases of the streamed ClientHello1, `hybrid_lost_tail`
-and `hybrid_middle_fragment_lost`; the others were not recorded again:
-they replay byte for byte with streaming on) by
+and `hybrid_middle_fragment_lost`, and two recorded again:
+`hybrid_lost_fragments`, whose second fragment, arriving before the first,
+is no longer held, so the HelloRetryRequest follows the client's
+retransmission one datagram later, and `p384_aes256`, whose cookie now
+binds ClientHello1 with SHA-256 whatever the suite; the others replay byte
+for byte) by
 `tests/openssl.rs` with
 
 ```sh
