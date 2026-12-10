@@ -8,6 +8,10 @@ the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Added
 
+- The echo example's `--pool-bytes`, `--pool-streaming on|off` and
+  `--pool-lifetime` (the three settings of the pending ClientHello pool),
+  and it sends the pool's ACKs (`Accept::PendingAck`).
+
 - The default feature `mlkem`: X25519MLKEM768 (RFC 10024) first in the
   server's default groups. The echo example handles `Accept::Pending`
   (fragments of a ClientHello in the acceptor's pool).

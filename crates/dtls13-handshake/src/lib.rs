@@ -87,6 +87,7 @@ mod error;
 mod hello;
 mod pool;
 mod server;
+mod stream;
 mod wire;
 
 pub use acceptor::{
@@ -100,9 +101,10 @@ pub use config::{
 };
 pub use error::{Disposition, Error};
 pub use pool::{
-    DEFAULT_POOL_BYTES, DEFAULT_POOL_BYTES_PER_ADDRESS, DEFAULT_POOL_HELLO_LEN,
-    DEFAULT_POOL_HELLOS_PER_ADDRESS, DEFAULT_POOL_LIFETIME, DEFAULT_POOL_MIN_HELLO_LEN,
-    ENTRY_OVERHEAD, PoolConfig, STALE_AFTER,
+    DEFAULT_HRR_CACHE_LIFETIME, DEFAULT_POOL_BYTES, DEFAULT_POOL_BYTES_PER_ADDRESS,
+    DEFAULT_POOL_HELLO_LEN, DEFAULT_POOL_HELLOS_PER_ADDRESS, DEFAULT_POOL_LIFETIME,
+    DEFAULT_POOL_MIN_HELLO_LEN, DEFAULT_POOL_OUT_OF_ORDER_BYTES, ENTRY_OVERHEAD, PoolConfig,
+    PoolTuning, STALE_AFTER,
 };
 pub use server::{
     Event, Incoming, KEY_UPDATE_RESERVE, KeyUpdateDirection, MAX_INCOMING_RECORDS, Negotiated,

@@ -5,7 +5,14 @@ Each file is one DTLS 1.3 handshake between OpenSSL 4.1.1's client
 `openssl-4.1.1.tar.gz`, SHA-256
 `cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62`) and
 this crate's server over UDP on the loopback, recorded on 2026-12-09 (22
-cases in M9; `defaults` again and eight new X25519MLKEM768 cases in M10) by
+cases in M9; `defaults` again and eight new X25519MLKEM768 cases in M10)
+and 2026-12-10 (two cases of the streamed ClientHello1, `hybrid_lost_tail`
+and `hybrid_middle_fragment_lost`, and two recorded again:
+`hybrid_lost_fragments`, whose second fragment, arriving before the first,
+is no longer held, so the HelloRetryRequest follows the client's
+retransmission one datagram later, and `p384_aes256`, whose cookie now
+binds ClientHello1 with SHA-256 whatever the suite; the others replay byte
+for byte) by
 `tests/openssl.rs` with
 
 ```sh
@@ -17,7 +24,8 @@ and replayed on every `cargo test` by `tests/recorded.rs`. The cases (one
 file each, named after the case) are the table `CASES` of
 `tests/common/interop.rs`: OpenSSL's defaults (X25519MLKEM768); the
 hybrid group on a 1500-byte path (fragmented ClientHellos, the server's
-MTU 1472 or 1200, fragments lost, random loss), alone, asked for by a
+MTU 1472 or 1200, the first or the second fragment lost, random loss) and
+on a 600-byte path (three fragments, the middle one lost), alone, asked for by a
 HelloRetryRequest and asked away from, and under
 `CookiePolicy::WhenNeeded`; each group (X25519,
 secp256r1, secp384r1); each server key type (ECDSA P-256 and P-384,

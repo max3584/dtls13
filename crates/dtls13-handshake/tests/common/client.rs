@@ -1100,7 +1100,24 @@ impl TestClient {
     }
 
     fn on_ack(&mut self, now: Instant, rn: RecordNumber, protected: bool, body: &[u8]) {
-        if !protected {
+        // an unprotected ACK only of ClientHello1's records, before any
+        // ServerHello (the server's pool asking for the missing fragments,
+        // RFC 9147 §7.3)
+        let ch1_ack = !protected && rn.epoch == 0 && self.state == ClientState::WaitServerHello;
+        if !protected && !ch1_ack {
+            return;
+        }
+        if ch1_ack {
+            let Ok(ack) = Ack::decode_exact(body) else {
+                return;
+            };
+            self.acks_received += 1;
+            if let Ok(o) = self.flight.on_ack(now, 0, ack.record_numbers.iter())
+                && o.newly_acked
+                && !o.complete
+            {
+                self.flight.begin_transmission(now);
+            }
             return;
         }
         let Ok(ack) = Ack::decode_exact(body) else {

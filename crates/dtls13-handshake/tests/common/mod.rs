@@ -130,6 +130,8 @@ pub struct Pair {
     pub drops: Vec<DropReason>,
     /// ClientHello fragments the acceptor kept in its pool.
     pub pending: usize,
+    /// ACKs the acceptor sent for pending hellos (PoolTuning::ack_requests).
+    pub acks: Vec<Vec<u8>>,
     pub peer: ClientAddress,
 }
 
@@ -149,6 +151,7 @@ impl Pair {
             replies: Vec::new(),
             drops: Vec::new(),
             pending: 0,
+            acks: Vec::new(),
             peer: client_address(),
         }
     }
@@ -185,6 +188,11 @@ impl Pair {
                     }
                 }
                 Accept::Pending => self.pending += 1,
+                Accept::PendingAck(n) => {
+                    self.pending += 1;
+                    out.truncate(n);
+                    self.acks.push(out);
+                }
                 Accept::Drop(r) => self.drops.push(r),
                 _ => {}
             }
@@ -198,7 +206,8 @@ impl Pair {
 
     /// Datagrams the server side sends now (replies first).
     pub fn server_output(&mut self) -> Vec<Vec<u8>> {
-        let mut v: Vec<Vec<u8>> = core::mem::take(&mut self.replies);
+        let mut v: Vec<Vec<u8>> = core::mem::take(&mut self.acks);
+        v.append(&mut self.replies);
         if let Some(c) = &mut self.conn {
             let mut out = vec![0u8; 2048];
             while let Some(n) = c.poll_transmit(self.now, &mut out) {

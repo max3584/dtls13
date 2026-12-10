@@ -4,7 +4,8 @@
 //! ```sh
 //! cargo run -p dtls13 --example echo_server -- cert.pem key.pem \
 //!     [--listen 127.0.0.1:4433] [--client-ca ca.pem [--require-client-cert]] \
-//!     [--mtu 1200] [--when-needed] [--max-connections 1000] [--idle-timeout 300]
+//!     [--mtu 1200] [--when-needed] [--max-connections 1000] [--idle-timeout 300] \
+//!     [--pool-bytes 2097152] [--pool-streaming on|off] [--pool-lifetime 5]
 //! ```
 //!
 //! `cert.pem` is the server's chain (leaf first) and `key.pem` its private
@@ -17,7 +18,11 @@
 //! `--max-connections` connections are kept (1000; a ClientHello beyond
 //! that still gets its stateless HelloRetryRequest but no connection), and
 //! a connection quiet for `--idle-timeout` seconds ends (300; 0 turns it
-//! off). A send that fails concerns one peer only (for example a source
+//! off). The pool of fragmented ClientHellos (`PoolConfig`) has the three
+//! settings most servers need: its memory budget in bytes (2 MiB; 0 turns
+//! it off), whether ClientHello1s are streamed instead of buffered (on),
+//! and how long a pending hello waits for new bytes, in seconds (5). The
+//! rest of `PoolConfig::tuning` follows from the budget. A send that fails concerns one peer only (for example a source
 //! port 0 or a broadcast address): it is logged and that peer dropped.
 //! Try it with OpenSSL
 //! 4.1 or later:
@@ -44,7 +49,7 @@ use dtls13::cert::{CertifiedKey, ClientCertVerifier, WebPkiClientVerifier};
 use dtls13::cookie::{CookieConfig, CookieKeys, CookieSecret, UnixTime};
 use dtls13::crypto::{CryptoProvider, PrivateKeyDer};
 use dtls13::server::{
-    Accept, Acceptor, CookiePolicy, Event, Route, ServerConfig, ServerConnection,
+    Accept, Acceptor, CookiePolicy, Event, PoolConfig, Route, ServerConfig, ServerConnection,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -59,11 +64,13 @@ struct Args {
     when_needed: bool,
     max_connections: usize,
     idle_timeout: Option<Duration>,
+    pool: PoolConfig,
 }
 
 const USAGE: &str = "usage: echo_server <cert> <key> [--listen ADDR] [--client-ca ROOT \
                      [--require-client-cert]] [--mtu N] [--when-needed] \
-                     [--max-connections N] [--idle-timeout SECONDS]";
+                     [--max-connections N] [--idle-timeout SECONDS] [--pool-bytes N] \
+                     [--pool-streaming on|off] [--pool-lifetime SECONDS]";
 
 fn parse_args() -> Result<Args> {
     let mut positional = Vec::new();
@@ -71,6 +78,7 @@ fn parse_args() -> Result<Args> {
     let (mut client_ca, mut require, mut mtu, mut when_needed) = (None, false, None, false);
     let mut max_connections = 1000;
     let mut idle_timeout = Some(Duration::from_secs(300));
+    let mut pool = PoolConfig::default();
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = || {
@@ -89,6 +97,15 @@ fn parse_args() -> Result<Args> {
                 let secs: u64 = value()?.parse()?;
                 idle_timeout = (secs > 0).then(|| Duration::from_secs(secs));
             }
+            "--pool-bytes" => pool.max_bytes = value()?.parse()?,
+            "--pool-streaming" => {
+                pool.streaming = match value()?.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    v => return Err(format!("--pool-streaming {v}: on or off\n{USAGE}").into()),
+                }
+            }
+            "--pool-lifetime" => pool.lifetime = Duration::from_secs(value()?.parse()?),
             "-h" | "--help" => return Err(USAGE.into()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}").into()),
             _ => positional.push(a),
@@ -105,6 +122,7 @@ fn parse_args() -> Result<Args> {
         when_needed,
         max_connections,
         idle_timeout,
+        pool,
     })
 }
 
@@ -188,7 +206,7 @@ fn main() -> Result<()> {
     };
     let mut server = Server {
         socket: UdpSocket::bind(args.listen)?,
-        acceptor: Acceptor::with_config(config, policy),
+        acceptor: Acceptor::with_config(config, policy).with_pool_config(args.pool)?,
         conns: HashMap::new(),
         max_connections: args.max_connections,
         out: vec![0; 2048],
@@ -308,6 +326,11 @@ impl Server {
             // X25519MLKEM768 share on a 1500-byte path): the acceptor's
             // bounded pool keeps it until the hello is whole
             Accept::Pending => {}
+            // the same, with an ACK of what came so far for the client
+            // (only with PoolTuning::ack_requests)
+            Accept::PendingAck(n) => {
+                Self::send(&self.socket, &self.out[..n], peer);
+            }
             // not a usable ClientHello: dropped silently
             Accept::Drop(_) => {}
             _ => {}
