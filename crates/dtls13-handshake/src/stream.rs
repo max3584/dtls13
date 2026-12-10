@@ -278,11 +278,22 @@ pub(crate) struct StreamHello {
     cookie: Option<Vec<u8>>,
     /// The binding of `retry_binding`, SHA-256.
     binding: Box<dyn HashContext>,
-    /// `Hash(ClientHello1)` with SHA-256 and SHA-384 until the client's
-    /// suites are read, then only with those a suite the server could
-    /// choose needs.
+    /// The handshake header and the bytes up to the end of the client's
+    /// cipher_suites ([`PREFIX_MAX`] at most, allocated with the hello):
+    /// `Hash(ClientHello1)` starts once the suites say which hash is
+    /// needed, so no context runs for a hash no suite needs. `None` once
+    /// the suites are read (or if the prefix was longer: a fallback).
+    prefix: Option<Vec<u8>>,
+    /// `Hash(ClientHello1)` with the hashes a suite the server could
+    /// choose needs, from the end of the client's suites on.
     transcripts: [Option<Transcript>; 2],
 }
+
+/// The longest prefix of a hello (handshake header, version, random,
+/// legacy_session_id, legacy_cookie and cipher_suites) kept until the
+/// suites are read; real ones are about 80 to 160 bytes. A longer one
+/// makes the hello a fallback (answered after its retransmission).
+pub(crate) const PREFIX_MAX: usize = 256;
 
 impl core::fmt::Debug for StreamHello {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -311,23 +322,22 @@ pub(crate) const INFO_CHARGE: usize = 384 + NAMES_CAP;
 /// The bytes of the cookie of a streamed ClientHello2, charged when it
 /// appears.
 pub(crate) const COOKIE_CHARGE: usize = COOKIE_KEEP + 32;
-/// The hash contexts a streamed hello may hold at once: the binding and
-/// two transcripts, until the client's suites are read.
-pub(crate) const MAX_CONTEXTS: usize = 3;
+/// What the hash contexts (and the prefix kept until the suites are read)
+/// of a streamed hello cost at most: the binding, then the prefix or the
+/// transcripts the suites need (one with a fixed configuration, two
+/// otherwise).
+pub(crate) fn contexts_charge(fixed: bool) -> usize {
+    let transcripts = if fixed { 1 } else { 2 };
+    HASH_CONTEXT_CHARGE + (transcripts * HASH_CONTEXT_CHARGE).max(PREFIX_MAX + 32)
+}
 
 impl StreamHello {
     /// A hello of `len` bytes.
     pub(crate) fn new(setup: &StreamSetup, len: u32) -> Self {
-        let start = |h: &'static dyn Hash| {
-            let mut ctx = h.start();
-            // RFC 8446 §4.4.1: Hash(msg_type || uint24 length || body)
-            let [_, a, b, c] = len.to_be_bytes();
-            ctx.update(&[dtls13_codec::HandshakeType::CLIENT_HELLO.0, a, b, c]);
-            Transcript {
-                alg: h.algorithm(),
-                ctx,
-            }
-        };
+        let mut prefix = Vec::with_capacity(PREFIX_MAX);
+        // RFC 8446 §4.4.1: Hash(msg_type || uint24 length || body)
+        let [_, a, b, c] = len.to_be_bytes();
+        prefix.extend_from_slice(&[dtls13_codec::HandshakeType::CLIENT_HELLO.0, a, b, c]);
         Self {
             len,
             pos: 0,
@@ -357,7 +367,8 @@ impl StreamHello {
             info: (!setup.is_fixed()).then(Info::new),
             cookie: None,
             binding: setup.sha256.start(),
-            transcripts: [Some(start(setup.sha256)), setup.sha384.map(start)],
+            prefix: Some(prefix),
+            transcripts: [None, None],
         }
     }
 
@@ -397,8 +408,19 @@ impl StreamHello {
             let take = data.len().min(self.want as usize);
             let (chunk, rest) = data.split_at(take);
             data = rest;
-            for t in self.transcripts.iter_mut().flatten() {
-                t.ctx.update(chunk);
+            match &mut self.prefix {
+                Some(p) if p.len() + chunk.len() <= PREFIX_MAX => p.extend_from_slice(chunk),
+                Some(_) => {
+                    // a prefix longer than real hellos have: the stream
+                    // does not answer this hello
+                    self.prefix = None;
+                    self.fallback = true;
+                }
+                None => {
+                    for t in self.transcripts.iter_mut().flatten() {
+                        t.ctx.update(chunk);
+                    }
+                }
             }
             if self.bind {
                 self.binding.update(chunk);
@@ -658,9 +680,21 @@ impl StreamHello {
                 }
             }
         }
-        for t in &mut self.transcripts {
-            if t.as_ref().is_some_and(|t| !need[slot(t.alg)]) {
-                *t = None;
+        // the transcripts start now, from the prefix
+        let Some(prefix) = self.prefix.take() else {
+            return;
+        };
+        let hashes = [Some(setup.sha256), setup.sha384];
+        for (i, t) in self.transcripts.iter_mut().enumerate() {
+            if need[i]
+                && let Some(h) = hashes[i]
+            {
+                let mut ctx = h.start();
+                ctx.update(&prefix);
+                *t = Some(Transcript {
+                    alg: h.algorithm(),
+                    ctx,
+                });
             }
         }
     }
@@ -1252,8 +1286,10 @@ mod tests {
     fn the_hashes_no_suite_needs_are_dropped() {
         let count = |s: &StreamHello| s.transcripts.iter().flatten().count();
         let setup = setup(true);
+        // none before the suites are read: the prefix is kept instead
         let s = StreamHello::new(&setup, 300);
-        assert_eq!(count(&s), 2);
+        assert_eq!(count(&s), 0);
+        assert!(s.prefix.is_some());
         let body = sample();
         let mut s = StreamHello::new(&setup, body.len() as u32);
         s.feed(&setup, &body[..120]).unwrap();
@@ -1410,7 +1446,7 @@ mod tests {
                 );
                 let Some(d) = s.digest(suite.hash().algorithm()) else {
                     // only dropped when no suite needs it
-                    if fixed {
+                    if fixed || s.fallback {
                         continue;
                     }
                     prop_assert!(!h.ch.cipher_suites.contains(&suite.suite()));

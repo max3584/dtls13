@@ -12,7 +12,7 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   will get a HelloRetryRequest anyway (`CookiePolicy::Always`, or
   `accept_requiring_cookie`): its fragments are taken in order into the
   hashes the cookie needs and a parser that keeps only what the
-  HelloRetryRequest and `ChooseConfig` read, about 1.9 KB per pending
+  HelloRetryRequest and `ChooseConfig` read, about 1.7 KB per pending
   hello whatever its length (the HelloRetryRequest and its cookie are the
   bytes the whole hello gets). Fragments past a gap are dropped (up to 64
   bytes held) and the client's retransmission fills it. ClientHello2s and
@@ -22,6 +22,7 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   (streaming)").
 - The cookie binds ClientHello1's fields with SHA-256 whatever the
   suite (it was the suite's hash).
+- `ENTRY_OVERHEAD` is 1536 (was 2048): the pool's bookkeeping is lighter.
 - `PoolConfig` has three settings, `max_bytes` (now 2 MiB), `streaming`
   (on) and `lifetime` (now a keepalive: 5 s without new bytes); the
   others moved to `PoolConfig::tuning` (`PoolTuning`), whose defaults

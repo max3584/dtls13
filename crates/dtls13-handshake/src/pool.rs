@@ -63,18 +63,18 @@ use dtls13_fragment::{Message, Protection, Push, Reassembler, ReassemblyLimits};
 
 use crate::error::Error;
 use crate::stream::{
-    COOKIE_CHARGE, HASH_CONTEXT_CHARGE, INFO_CHARGE, MAX_CONTEXTS, StreamHello, StreamSetup,
-    StreamedHello,
+    COOKIE_CHARGE, INFO_CHARGE, StreamHello, StreamSetup, StreamedHello, contexts_charge,
 };
 
 /// The bytes each buffered pending hello is charged besides its claimed
-/// length: everything but its body, measured with a counting allocator
-/// (`tests/pool_memory.rs`) for the costliest hello (32 received ranges,
-/// the most a message may have): the reassembler (its limits, its
-/// message slot and ranges), the entries in the pool's maps and their
-/// spare capacity, about 1.8 KB, rounded up. The body itself is the
+/// length: everything but its body, measured (`tests/pool_memory.rs`, the
+/// larger of a counting allocator's and glibc's figures) for the costliest
+/// hello (32 received ranges, the most a message may have): the
+/// reassembler (its limits, its message slot and ranges), the entry and
+/// its places in the pool's maps, about 1.4 KB. The body itself is the
 /// claimed length, allocated (and zeroed) whole with the first fragment.
-pub const ENTRY_OVERHEAD: usize = 2048;
+/// (2 KiB in M10, when the pool kept a map more and unboxed entries.)
+pub const ENTRY_OVERHEAD: usize = 1536;
 
 /// The bytes each streamed pending hello is charged besides its parser and
 /// hash contexts ([`stream_charge`]): the entry and its places in the
@@ -83,7 +83,7 @@ pub const ENTRY_OVERHEAD: usize = 2048;
 /// allocations count too) with the parser at 1.6 to 1.9 KB in all,
 /// depending on how full the maps are; a buffered hello pays the same
 /// within [`ENTRY_OVERHEAD`].
-const STREAM_ENTRY_OVERHEAD: usize = 448;
+const STREAM_ENTRY_OVERHEAD: usize = 576;
 
 /// The most out-of-order fragments a streamed hello holds.
 const MAX_HELD: usize = 2;
@@ -431,7 +431,7 @@ const HELD_CHARGE: usize = core::mem::size_of::<HeldState>() + 64;
 pub(crate) fn stream_charge(setup: &StreamSetup, ack: bool) -> usize {
     let info = if setup.is_fixed() { 0 } else { INFO_CHARGE };
     let ack = if ack { ACK_CHARGE } else { 0 };
-    STREAMED_BOX + MAX_CONTEXTS * HASH_CONTEXT_CHARGE + info + STREAM_ENTRY_OVERHEAD + ack
+    STREAMED_BOX + contexts_charge(setup.is_fixed()) + info + STREAM_ENTRY_OVERHEAD + ack
 }
 
 // ------------------------------------------------------------------ cache
@@ -535,11 +535,14 @@ enum Shelf {
 
 /// A fragment of a streamed hello: where it is, the keyed hash of its
 /// bytes, and what it brought.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Range {
-    offset: u32,
-    len: u32,
-    hash: u64,
+    /// Within a hello of at most `MAX_CLIENT_HELLO_LEN` (16 KiB) bytes.
+    offset: u16,
+    len: u16,
+    /// 32 bits of the keyed hash: a forger who cannot see the key matches
+    /// a range's bytes by chance once in 2^32 tries.
+    hash: u32,
 }
 
 /// A fragment past the bytes taken, held.
@@ -1472,10 +1475,11 @@ fn take_streamed(
     };
     let off = frag.fragment_offset as usize;
     let end = off + frag.fragment.len();
+    // (the pool takes hellos of at most MAX_CLIENT_HELLO_LEN, 16 KiB)
     let range = Range {
-        offset: off as u32,
-        len: frag.fragment.len() as u32,
-        hash: hash(frag.fragment),
+        offset: off as u16,
+        len: frag.fragment.len() as u16,
+        hash: hash(frag.fragment) as u32,
     };
     let same = |r: &Range| r.offset == range.offset && r.len == range.len;
     if let Some(t) = s.ranges[..usize::from(s.n_ranges)].iter().find(|r| same(r)) {

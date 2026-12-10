@@ -63,8 +63,9 @@ fn record(seq: u64, list: &[(usize, usize, &[u8])]) -> Vec<u8> {
 }
 
 /// Fills a fresh acceptor's pool from many addresses with hellos made by
-/// `datagrams`, and returns (hellos, bytes charged, live heap growth,
-/// live heap growth after the hellos expired).
+/// `datagrams`, and returns (hellos, bytes charged, live heap growth (the
+/// larger of the counting allocator's and glibc's, which counts each
+/// allocation's overhead), live heap growth after the hellos expired).
 fn fill(datagrams: impl Fn() -> Vec<Vec<u8>>) -> (usize, usize, isize, isize) {
     // hellos of any length: the shortest ones cost the most bookkeeping
     // per byte charged (DEFAULT_POOL_MIN_HELLO_LEN refuses them by default)
@@ -77,15 +78,16 @@ fn fill(datagrams: impl Fn() -> Vec<Vec<u8>>) -> (usize, usize, isize, isize) {
     let mut out = vec![0u8; 4096];
     let ds = datagrams();
     let base = LIVE.load(Ordering::SeqCst);
+    let cbase = glibc::in_use();
     for i in 0..5000u32 {
         for d in &ds {
             let r = a.accept(now, &spoofed(i), d, &mut out);
             assert!(!matches!(r, Accept::Reply(_) | Accept::New { .. }));
         }
     }
-    let live = LIVE.load(Ordering::SeqCst) - base;
+    let live = (LIVE.load(Ordering::SeqCst) - base).max(glibc::in_use() - cbase);
     let (hellos, charged) = (a.pending_hellos(), a.pending_bytes());
-    a.expire_pending(now + a.pool_config().lifetime);
+    a.expire_pending(now + a.pool_config().effective_max_lifetime());
     assert_eq!(a.pending_hellos(), 0);
     let after = LIVE.load(Ordering::SeqCst) - base;
     (hellos, charged, live, after)

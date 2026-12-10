@@ -1013,7 +1013,8 @@ fn nearly_complete_short_claims_do_not_outrank_a_genuine_hello() {
             &(0..4).map(|s| (s, 256, 0, &bytes[..])).collect::<Vec<_>>(),
         );
         assert!(d.len() < 1100);
-        for i in 0..128 {
+        // (128 ports filled it with M10's 2 KiB ENTRY_OVERHEAD; 200 now)
+        for i in 0..200 {
             let _ = p.acceptor.accept(start, &port(i), &d, &mut out);
         }
         assert!(
