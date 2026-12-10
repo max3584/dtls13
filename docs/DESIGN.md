@@ -3946,8 +3946,13 @@ branch (6be11fd) and master (3733e3e). So the server sends DTLS 1.3
 clients that announce no record_size_limit (OpenSSL announces none) at
 most 2^14 - 1 bytes of data a record (§4.2), and the `large_records` case
 checks that 2^14 is refused locally (`PayloadTooLarge { max: 16383 }`)
-while 16383 goes through. Not reported upstream yet (an issue is
-drafted).
+while 16383 goes through. Two OpenSSL endpoints hit it too: `s_server
+-dtls1_3` writing 16384 bytes from stdin as one record ends the
+connection with `s_client -dtls1_3` (16383 bytes, `-dtls1_2` and `-tls1_3`
+go through). OpenSSL pull request #34268 (open, 2026-12-07) changes this
+check, for Max Fragment Length, and mentions the 16384-byte case; no
+issue of ours was filed. Once a fixed OpenSSL is common the cap can be
+reconsidered.
 ### 9.6 State-machine learning and protocol fuzzers (later)
 
 DTLS-Fuzzer and model learning (as in the published DTLS state machine
