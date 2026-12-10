@@ -174,6 +174,23 @@ fn dtls13_our_record_size_limit_bounds_what_we_accept() {
 }
 
 #[test]
+fn our_record_size_limit_is_announced_within_the_protocol_maximum() {
+    // RFC 8449 §4: "Endpoints MUST NOT send a value higher than the
+    // protocol-defined maximum record size unless explicitly allowed by
+    // such a future version or extension" (2^14 + 1 in TLS 1.3); a larger
+    // configured value is announced as that maximum, and full records
+    // still go both ways
+    for configured in [16386u16, 30000, u16::MAX] {
+        let mut c = ClientConfig::new();
+        c.record_size_limit = Some(16385);
+        let mut p = connected(config(Some(configured)), c);
+        assert_eq!(p.client.peer_record_size_limit, Some(16385), "{configured}");
+        client_sends(&mut p, MAX_DATA);
+        server_sends(&mut p, MAX_DATA, OVERHEAD_13);
+    }
+}
+
+#[test]
 fn handshake_flights_stay_within_the_mtu() {
     // the server's flights are still cut to the MTU
     let mut p = Pair::new(server_config(), ClientConfig::new());

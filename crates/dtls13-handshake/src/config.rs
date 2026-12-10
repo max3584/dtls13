@@ -503,7 +503,9 @@ impl ServerConfigBuilder {
 
     /// The record_size_limit the server advertises when the client sends
     /// one (RFC 8449): the longest protected record the server accepts.
-    /// Default 2^14 + 1 (no limit below the protocol's).
+    /// Default 2^14 + 1 (no limit below the protocol's). A larger value is
+    /// announced as the protocol's maximum (RFC 8449 §4): 2^14 + 1 in DTLS
+    /// 1.3, 2^14 in DTLS 1.2.
     pub fn with_record_size_limit(mut self, limit: u16) -> Self {
         self.record_size_limit = limit;
         self

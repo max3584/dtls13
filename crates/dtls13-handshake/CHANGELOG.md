@@ -18,6 +18,21 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   needed. `PayloadTooLarge` now means the protocol limit only; an `out`
   too short for the record is `BufferTooSmall { needed }` (docs/DESIGN.md
   §4.2, "Application data and the MTU").
+
+  Migrating: a caller that passes an `out` of MTU size gets
+  `BufferTooSmall { needed }` for data that does not fit it where it got
+  `PayloadTooLarge { max }`; give `send` an `out` of `MAX_RECORD_LEN`
+  bytes to send any record. Records longer than the path MTU, refused
+  before, now go out as one datagram that IP fragments (or that a path
+  with DF set drops); a caller that relied on the refusal checks the
+  length itself. Peers have their own receive limits: webrtc-rs `dtls`
+  0.17 reads datagrams into 8192 bytes and loses longer records, and
+  OpenSSL 4.1's DTLS 1.3 refuses a record with the full 2^14 bytes
+  (record_overflow; docs/DESIGN.md §9.5), so keep records at 2^14 - 1
+  bytes towards it.
+- The `Display` of errors that name an alert gives the alert's IANA name
+  through the codec's `AlertDescription::name` (for example "sent
+  handshake_failure", was "sent HANDSHAKE_FAILURE").
 - The pending ClientHello pool streams a fragmented ClientHello1 that
   will get a HelloRetryRequest anyway (`CookiePolicy::Always`, or
   `accept_requiring_cookie`): its fragments are taken in order into the
@@ -173,6 +188,10 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   handshake only).
 
 ### Fixed
+
+- DTLS 1.3: the record_size_limit in EncryptedExtensions is at most
+  2^14 + 1, as RFC 8449 §4 requires, whatever `with_record_size_limit`
+  says (it was sent as configured; DTLS 1.2 already clamped it).
 
 - `CookiePolicy::WhenNeeded` no longer starts a connection whose first
   flight would not fit twice in three times the ClientHello: such a hello

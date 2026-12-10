@@ -359,8 +359,14 @@ fn encrypted_extensions_body(
     }
     if hello.record_size_limit.is_some() {
         // RFC 8449 §4: an endpoint that receives the extension sends
-        // its own
-        ee_items.push(Extension::RecordSizeLimit(config.record_size_limit));
+        // its own, at most 2^14 + 1 in TLS 1.3 ("MUST NOT send a value
+        // higher than the protocol-defined maximum record size"); the
+        // record layer applies the same bound to what it accepts
+        ee_items.push(Extension::RecordSizeLimit(
+            config
+                .record_size_limit
+                .min(dtls13_record::MAX_INNER_PLAINTEXT_LEN as u16),
+        ));
     }
     encode(&EncryptedExtensions {
         extensions: Extensions::new(&ee_items),
