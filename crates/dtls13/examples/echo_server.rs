@@ -295,29 +295,43 @@ impl Server {
             }
             return;
         }
+        // validate first (the cookie, the parsing, the negotiation: no
+        // public-key operation), admit, and only then build the connection
+        // (the key exchange and the signature)
         let result = if route == Route::AcceptRequiringCookie {
             // a new ClientHello on an address with a connection: it must
             // prove the address before it replaces that connection
             // (RFC 9147 §5.11)
             self.acceptor
-                .accept_requiring_cookie(now, &peer.into(), datagram, &mut self.out)
+                .validate_requiring_cookie(now, &peer.into(), datagram, &mut self.out)
         } else {
             self.acceptor
-                .accept(now, &peer.into(), datagram, &mut self.out)
+                .validate(now, &peer.into(), datagram, &mut self.out)
         };
-        match result {
-            // a HelloRetryRequest or an alert; nothing was kept
-            Accept::Reply(n) => {
-                Self::send(&self.socket, &self.out[..n], peer);
-            }
-            Accept::New { conn, hello } => {
-                if route == Route::AcceptRequiringCookie && !hello.may_replace_existing() {
-                    return; // never with accept_requiring_cookie
+        let result = match result {
+            Accept::Validated(hello) => {
+                if route == Route::AcceptRequiringCookie && !hello.hello().may_replace_existing() {
+                    return; // never with validate_requiring_cookie
                 }
+                // admission before the expensive part: a refused client
+                // (here, over the connection cap) costs no key exchange
+                // and no signature, however often it comes back
                 if route == Route::Accept && self.conns.len() >= self.max_connections {
                     eprintln!("{peer}: refused, {} connections", self.conns.len());
                     return;
                 }
+                hello.build(now, &mut self.out)
+            }
+            other => other,
+        };
+        match result {
+            // a HelloRetryRequest or an alert (from the acceptor, or from
+            // the build: an invalid key share); nothing was kept
+            Accept::Reply(n) => {
+                Self::send(&self.socket, &self.out[..n], peer);
+            }
+            // admitted above
+            Accept::New { conn, hello } => {
                 eprintln!(
                     "{peer}: new connection (server name {:?})",
                     hello.server_name

@@ -2519,6 +2519,54 @@ bytes, which is what the server sends a client without record_size_limit
 the server both ways (dimpl announces a record_size_limit of 2^14 + 1 in
 DTLS 1.3; webrtc-rs's receive buffer aside).
 
+**Admission before the expensive part (as implemented, after M11).**
+`Acceptor::accept` builds the connection (the key exchange, with
+X25519MLKEM768 an ML-KEM encapsulation, the CertificateVerify or
+ServerKeyExchange signature, the key schedule) before it returns
+`Accept::New`, so an embedder's admission checks (session caps, limits
+per source, an fd budget) came only after that work, and a host with one
+valid cookie could resend its ClientHello2 for the cookie's lifetime to
+have it done each time while being refused (found in the review of
+rproxy-api#450: 3000 resent ClientHello2s built 3000 connections that
+were then refused). `Acceptor::validate` and `validate_requiring_cookie`
+take the same path as `accept` and `accept_requiring_cookie` up to the
+point where a connection would be built: the cookie (DTLS 1.3 and the
+DTLS 1.2 HelloVerifyRequest path), the pool's `Pending`/`PendingAck` and
+streamed hellos, the configuration, the binding of ClientHello2 to the
+cookie, the negotiation and its alerts, the `WhenNeeded` size rule. Where
+`accept` would build, they return `Accept::Validated(Box<ValidatedHello>)`
+instead (a new variant; `Accept` is `#[non_exhaustive]`, and `accept`
+never returns it). A `ValidatedHello` owns what the build needs (the
+ClientHello body, the record and message sequence numbers, the datagram
+length for the anti-amplification budget, the chosen configuration, the
+cookie's suite, group, `Hash(ClientHello1)` and rebuilt
+HelloRetryRequest, or DTLS 1.2's negotiated parameters) and is `Send`.
+`ValidatedHello::build(now, out)` parses the hello again from its own
+copy, negotiates again (deterministic, cheap) and makes the connection:
+`Accept::New`, or `Accept::Reply` with the alert of a refusal found by
+the build itself (an invalid key share), or `Accept::Drop`. `accept` is
+implemented as the same path with the build done in place, without the
+copy, so its output, its allocations and the recorded vectors are
+unchanged (every OpenSSL recording also replays byte for byte through
+`validate` + `build`, `tests/recorded.rs`; a provider that counts key
+exchanges and signatures shows none before `build`, `tests/deferred.rs`).
+The routing rules stay: a `ValidatedHello` carries the same
+`AcceptedHello` (`may_replace_existing`) the connection would have. Until
+it is built `Acceptor::route` knows nothing of it, so the embedder keeps
+its pending hellos (and builds in flight) by address and routes as for a
+connection: the same hello again (`ValidatedHello::is_retransmission`) is
+dropped, another goes to `validate_requiring_cookie` and replaces the
+pending one only if `may_replace_existing` (under `WhenNeeded` a spoofed
+hello must not displace a legitimate pending one). A value holds a copy
+of its ClientHello (up to 16 KiB), and under `WhenNeeded` unvalidated
+values come at packet rate, so the embedder bounds them by count and
+`memory_usage`, prefers validated ones, and drops stale ones
+(`validated_at`, the `now` of the `validate` call). In DTLS 1.3 the build
+negotiates again, so `ResolvesServerCert::resolve` is called at
+`validate` and at `build` (once with `accept`); a resolver should be
+pure, and a `None` at the build gives `Reply` with handshake_failure.
+DTLS 1.2 keeps the parameters `validate` negotiated.
+
 ### 4.3 How rproxy drives it
 
 ```rust

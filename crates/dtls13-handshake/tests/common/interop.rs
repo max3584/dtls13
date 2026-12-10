@@ -1177,6 +1177,12 @@ pub struct ServerSide {
     /// The last `key_update` was refused (the ticket is not acknowledged
     /// yet): the live test tries again.
     pub key_update_refused: bool,
+    /// New connections through `Acceptor::validate` and
+    /// `ValidatedHello::build` instead of `Acceptor::accept` (the output
+    /// must be the same).
+    pub deferred: bool,
+    /// `ValidatedHello`s built (with `deferred`).
+    pub built: usize,
     start: Instant,
     mtu: Option<usize>,
 }
@@ -1240,6 +1246,8 @@ impl ServerSide {
             pending: 0,
             pool_acks: 0,
             key_update_refused: false,
+            deferred: false,
+            built: 0,
             start,
             mtu: case.mtu,
         }
@@ -1282,11 +1290,29 @@ impl ServerSide {
                 }
                 route => {
                     let peer = super::addr(1);
-                    let r = if route == Route::Accept {
-                        self.acceptor.accept(now, &peer, &d, &mut out)
-                    } else {
-                        self.acceptor
-                            .accept_requiring_cookie(now, &peer, &d, &mut out)
+                    let r = match (route == Route::Accept, self.deferred) {
+                        (true, false) => self.acceptor.accept(now, &peer, &d, &mut out),
+                        (false, false) => self
+                            .acceptor
+                            .accept_requiring_cookie(now, &peer, &d, &mut out),
+                        (true, true) => self.acceptor.validate(now, &peer, &d, &mut out),
+                        (false, true) => self
+                            .acceptor
+                            .validate_requiring_cookie(now, &peer, &d, &mut out),
+                    };
+                    let r = match r {
+                        Accept::Validated(v) => {
+                            assert!(self.deferred);
+                            assert_eq!(v.peer(), &peer);
+                            let validated = v.hello().clone();
+                            self.built += 1;
+                            let r = v.build(now, &mut out);
+                            if let Accept::New { hello, .. } = &r {
+                                assert_eq!(hello, &validated);
+                            }
+                            r
+                        }
+                        r => r,
                     };
                     match r {
                         Accept::Reply(n) => {
@@ -1437,8 +1463,15 @@ impl ServerSide {
 
 /// Replays `rec` against a fresh server and compares every output.
 pub fn replay(rec: &Recording) -> ServerSide {
+    replay_with(rec, false)
+}
+
+/// As [`replay`], with the new connection made through
+/// `Acceptor::validate` and `ValidatedHello::build` when `deferred`.
+pub fn replay_with(rec: &Recording, deferred: bool) -> ServerSide {
     let case = case(&rec.case);
     let mut s = ServerSide::new(case, Instant::now(), Some(rec));
+    s.deferred = deferred;
     let mut expected_outs = Vec::new();
     for op in &rec.ops {
         if op.is_input() || matches!(op, Op::LostIn(..)) {

@@ -199,6 +199,85 @@
 //! server's first flight fits twice in three times the ClientHello; it is for
 //! networks where amplification is not a concern.
 //!
+//! # Admission before the expensive part
+//!
+//! [`Acceptor::accept`][server::Acceptor::accept] builds the connection
+//! before it returns: the key exchange (with X25519MLKEM768, an ML-KEM
+//! encapsulation) and the signature are done by then. A server with its
+//! own admission checks (a cap on sessions, limits per source address or
+//! prefix, a file descriptor budget) would apply them only after that
+//! work, and a host with one valid cookie can resend its ClientHello for
+//! the cookie's lifetime to have it done again and again. Split the two
+//! steps instead:
+//!
+//! 1. [`Acceptor::validate`][server::Acceptor::validate] (or
+//!    [`validate_requiring_cookie`][server::Acceptor::validate_requiring_cookie]
+//!    for [`Route::AcceptRequiringCookie`][server::Route::AcceptRequiringCookie])
+//!    in the receive loop: it answers exactly as `accept` does
+//!    (HelloRetryRequest, HelloVerifyRequest, alerts, the pool's
+//!    `Pending`, drops), but where `accept` would return
+//!    [`Accept::New`][server::Accept::New] it returns
+//!    [`Accept::Validated`][server::Accept::Validated]: the cookie checked,
+//!    the configuration chosen, the parameters negotiated, no public-key
+//!    operation done.
+//! 2. Admission: look at the [`ValidatedHello`][server::ValidatedHello]
+//!    (its address, `hello()` with the server name and
+//!    `may_replace_existing()`, the version) and your own counters. To
+//!    refuse, drop it: nothing was sent and nothing is kept.
+//! 3. [`ValidatedHello::build`][server::ValidatedHello::build], here or in
+//!    the session's own task (the value is `Send`): `Accept::New` with the
+//!    connection and its first flight ready, or `Accept::Reply` with an
+//!    alert to send. `accept` is `validate` followed at once by `build`,
+//!    and gives the same bytes.
+//!
+//! ```no_run
+//! # #[cfg(all(feature = "server", feature = "aws-lc-rs"))]
+//! # fn f(acceptor: &mut dtls13::server::Acceptor, peer: std::net::SocketAddr,
+//! #      datagram: &[u8], out: &mut [u8], sessions: usize, max_sessions: usize) {
+//! use std::time::Instant;
+//! use dtls13::server::Accept;
+//!
+//! let now = Instant::now();
+//! let reply = match acceptor.validate(now, &peer.into(), datagram, out) {
+//!     // admission before any public-key operation
+//!     Accept::Validated(_) if sessions >= max_sessions => return,
+//!     Accept::Validated(hello) => hello.build(now, out),
+//!     other => other,
+//! };
+//! match reply {
+//!     Accept::New { conn, .. } => { /* keep `conn` for `peer` */ drop(conn) }
+//!     Accept::Reply(n) | Accept::PendingAck(n) => { /* send out[..n] to `peer` */ }
+//!     _ => {}
+//! }
+//! # }
+//! ```
+//!
+//! Until `build` returns a connection, [`Acceptor::route`][server::Acceptor::route]
+//! knows nothing of the hello, so keep the hellos not built yet (and the
+//! builds in flight) by address and apply the routing rules above to them
+//! as to a connection:
+//!
+//! - the same ClientHello again
+//!   ([`ValidatedHello::is_retransmission`][server::ValidatedHello::is_retransmission]):
+//!   drop it, the build answers it;
+//! - another ClientHello from that address: `validate_requiring_cookie`,
+//!   and replace the pending hello only with a result that
+//!   [`may_replace_existing`][server::AcceptedHello::may_replace_existing].
+//!   Under `CookiePolicy::WhenNeeded` an unvalidated hello could come from
+//!   anyone who knows the address and must not displace a legitimate
+//!   pending one.
+//!
+//! Bound what you keep: each value holds a copy of its ClientHello (up to
+//! 16 KiB, [`ValidatedHello::memory_usage`][server::ValidatedHello::memory_usage]),
+//! and under `WhenNeeded` unvalidated values can arrive at packet rate.
+//! Cap them by count and bytes (overall and per source), prefer
+//! address-validated ones when shedding, and drop stale ones
+//! ([`ValidatedHello::validated_at`][server::ValidatedHello::validated_at]).
+//! In DTLS 1.3 the build negotiates again, so the certificate resolver is
+//! called at `validate` and at `build`: keep it pure (a `None` at the
+//! build gives a handshake_failure alert). The echo example
+//! (`examples/echo_server.rs`) admits before it builds.
+//!
 //! # Features
 //!
 //! | Feature | Default | What it turns on |
@@ -244,6 +323,17 @@
 [server::ServerConnection]: server::ServerConnection
 [server::ServerConnection::is_closed]: server::ServerConnection::is_closed
 [server::ServerConnection::poll_timeout]: server::ServerConnection::poll_timeout
+[server::ValidatedHello::is_retransmission]: server::ValidatedHello::is_retransmission
+[server::ValidatedHello::memory_usage]: server::ValidatedHello::memory_usage
+[server::ValidatedHello::validated_at]: server::ValidatedHello::validated_at
+[server::Acceptor::validate]: server::Acceptor::validate
+[server::Acceptor::validate_requiring_cookie]: server::Acceptor::validate_requiring_cookie
+[server::Route::AcceptRequiringCookie]: server::Route::AcceptRequiringCookie
+[server::Accept::New]: server::Accept::New
+[server::Accept::Validated]: server::Accept::Validated
+[server::ValidatedHello]: server::ValidatedHello
+[server::ValidatedHello::build]: server::ValidatedHello::build
+[server::ValidatedHello::client_random]: server::ValidatedHello::client_random
 [server]: server
 "#
 )]
@@ -260,6 +350,17 @@
 [server::ServerConnection]: https://docs.rs/dtls13-handshake
 [server::ServerConnection::is_closed]: https://docs.rs/dtls13-handshake
 [server::ServerConnection::poll_timeout]: https://docs.rs/dtls13-handshake
+[server::ValidatedHello::is_retransmission]: https://docs.rs/dtls13-handshake
+[server::ValidatedHello::memory_usage]: https://docs.rs/dtls13-handshake
+[server::ValidatedHello::validated_at]: https://docs.rs/dtls13-handshake
+[server::Acceptor::validate]: https://docs.rs/dtls13-handshake
+[server::Acceptor::validate_requiring_cookie]: https://docs.rs/dtls13-handshake
+[server::Route::AcceptRequiringCookie]: https://docs.rs/dtls13-handshake
+[server::Accept::New]: https://docs.rs/dtls13-handshake
+[server::Accept::Validated]: https://docs.rs/dtls13-handshake
+[server::ValidatedHello]: https://docs.rs/dtls13-handshake
+[server::ValidatedHello::build]: https://docs.rs/dtls13-handshake
+[server::ValidatedHello::client_random]: https://docs.rs/dtls13-handshake
 [server]: https://docs.rs/dtls13-handshake
 "#
 )]

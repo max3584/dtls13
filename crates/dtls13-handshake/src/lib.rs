@@ -106,7 +106,7 @@ mod wire;
 
 pub use acceptor::{
     Accept, AcceptedHello, Acceptor, ChooseConfig, CookiePolicy, DropReason, MAX_CLIENT_HELLO_LEN,
-    Route,
+    Route, ValidatedHello,
 };
 pub use config::{
     DEFAULT_CIPHER_SUITES, DEFAULT_DTLS12_CIPHER_SUITES, DEFAULT_FINAL_FLIGHT_LINGER,
