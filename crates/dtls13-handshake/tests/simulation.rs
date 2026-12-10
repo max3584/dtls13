@@ -64,6 +64,13 @@ fn server_with_key(sim: &Sim, mtu: usize, key: &str) -> ServerEndpoint {
     let config = Arc::new(
         ServerConfig::builder()
             .with_single_cert(server_key(key))
+            // DEFAULT_GROUPS with the `mlkem` feature, whatever the features
+            .with_groups(&[
+                dtls13_codec::NamedGroup::X25519_MLKEM768,
+                dtls13_codec::NamedGroup::X25519,
+                dtls13_codec::NamedGroup::SECP256R1,
+                dtls13_codec::NamedGroup::SECP384R1,
+            ])
             .with_time_provider(Arc::new(SimTime(sim.clock())))
             .with_mtu(mtu)
             .with_timer(patient_timer())
@@ -79,9 +86,24 @@ fn server_with_key(sim: &Sim, mtu: usize, key: &str) -> ServerEndpoint {
 }
 
 fn client_for(mtu: usize) -> ClientEndpoint {
+    client_with(mtu, false)
+}
+
+/// A client; `hybrid`: X25519MLKEM768 first with a share, and an X25519
+/// share (OpenSSL 4.1's default), so its ClientHellos are fragmented at
+/// every MTU of the scenarios.
+fn client_with(mtu: usize, hybrid: bool) -> ClientEndpoint {
     let mut cfg = ClientConfig::new();
     cfg.timer = patient_timer();
     cfg.mtu = mtu;
+    if hybrid {
+        cfg.groups
+            .insert(0, dtls13_codec::NamedGroup::X25519_MLKEM768);
+        cfg.key_shares = vec![
+            dtls13_codec::NamedGroup::X25519_MLKEM768,
+            dtls13_codec::NamedGroup::X25519,
+        ];
+    }
     ClientEndpoint::new(TestClient::new(provider(), cfg), SERVER)
 }
 
@@ -101,7 +123,7 @@ fn forgeries(
     let mut out = Vec::new();
     for _ in 0..rng.range_inclusive(1, 3) {
         let delay = rng.duration_up_to(Duration::from_millis(50));
-        let kind = rng.below(4);
+        let kind = rng.below(5);
         let mut body = vec![0u8; rng.range_inclusive(0, 200) as usize];
         rng.fill(&mut body);
         let d = match kind {
@@ -142,6 +164,28 @@ fn forgeries(
                 buf.truncate(n);
                 buf
             }
+            3 => {
+                // a ClientHello fragment of a hello of another length
+                // (4000 bytes and up; the client's are shorter): another
+                // pending hello for the pool, which must not disturb the
+                // genuine one. (A forgery of the genuine length that fills
+                // a missing range is the residual risk of docs/DESIGN.md
+                // §7.2: the hello is then garbage and the handshake fails.)
+                let len = 4000 + body.len() as u32 + rng.below(3000) as u32;
+                let off = rng.below(u64::from(len - body.len() as u32)) as u32;
+                let f = HandshakeFragment {
+                    msg_type: HandshakeType::CLIENT_HELLO,
+                    length: len,
+                    message_seq: rng.below(2) as u16,
+                    fragment_offset: off,
+                    fragment: &body,
+                };
+                let f = dtls13_codec::Encode::encode_to_vec(&f).unwrap();
+                let mut buf = vec![0u8; f.len() + 13];
+                let n = client::plaintext(ContentType::HANDSHAKE, rng.below(50), &f, &mut buf);
+                buf.truncate(n);
+                buf
+            }
             _ => {
                 // a unified header of epoch 2 or 3 with garbage
                 let mut d = vec![0x2c | rng.below(4) as u8, 0, rng.below(256) as u8];
@@ -162,11 +206,23 @@ fn run_seed(seed: u64) -> Result<(Duration, u64), String> {
     run_seed_with(seed, "server-p384")
 }
 
+fn run_seed_with(seed: u64, key: &str) -> Result<(Duration, u64), String> {
+    run_seed_full(seed, key, false)
+}
+
 /// As [`run_seed`] with another server key. ECDSA signatures differ in
 /// length from one run to the next (DER), Ed25519 ones do not, so only an
 /// Ed25519 run has the same trace twice.
-fn run_seed_with(seed: u64, key: &str) -> Result<(Duration, u64), String> {
-    let sc = Scenario::from_seed(seed);
+fn run_seed_full(seed: u64, key: &str, hybrid: bool) -> Result<(Duration, u64), String> {
+    let mut sc = Scenario::from_seed(seed);
+    if hybrid && sc.loss >= 0.5 && sc.server_mtu < 1200 {
+        // a hybrid hello in 3 to 6 fragments arrives whole with
+        // probability (1 - loss)^k per transmission; at 50 % loss that is
+        // 1.5 % to 12 %, and the client gives up first. Real clients fare
+        // the same (every DTLS stack), so 50 % loss is run with two
+        // fragments only.
+        sc.loss = 0.3;
+    }
     let mut sim = Sim::new(seed, 2);
     let mut link = LinkConfig::default()
         .with_loss(sc.loss)
@@ -184,7 +240,7 @@ fn run_seed_with(seed: u64, key: &str) -> Result<(Duration, u64), String> {
         sim.set_interceptor(Box::new(forgeries));
     }
     let mut server = server_with_key(&sim, sc.server_mtu, key);
-    let mut client = client_for(sc.server_mtu);
+    let mut client = client_with(sc.server_mtu, hybrid);
     let limit = Duration::from_secs(600);
     let mut restarts = 0;
     let mut last_mtu = None;
@@ -192,8 +248,8 @@ fn run_seed_with(seed: u64, key: &str) -> Result<(Duration, u64), String> {
     loop {
         if sim.elapsed() > limit {
             return Err(format!(
-                "{sc:?}: time limit; client {:?}, server {:?}",
-                client.client.state, server.events
+                "{sc:?}: time limit; client {:?}, server {:?}, connections made {:?}",
+                client.client.state, server.events, server.made
             ));
         }
         // the endpoints learn the path MTU (as an ICMP message would tell
@@ -209,7 +265,15 @@ fn run_seed_with(seed: u64, key: &str) -> Result<(Duration, u64), String> {
             }
         }
         if let Some(e) = server.failure(1) {
-            return Err(format!("{sc:?}: server failed {e:?}"));
+            return Err(format!(
+                "{sc:?}: server failed {e:?}; client {:?}, dropped records {:?}",
+                client.client.state,
+                {
+                    let mut e = client.client.record_errors.clone();
+                    e.dedup();
+                    e
+                }
+            ));
         }
         if client.client.is_failed() {
             // RFC 9147 §5.1: an invalid cookie (here: expired, after a long
@@ -225,7 +289,18 @@ fn run_seed_with(seed: u64, key: &str) -> Result<(Duration, u64), String> {
                 && !server.conns.contains_key(&1);
             if expired && restarts < 3 {
                 restarts += 1;
-                client = client_for(client.client.config.mtu);
+                client = client_with(client.client.config.mtu, hybrid);
+                if hybrid {
+                    // The restarted client has the same address and port.
+                    // Fragments of the old client's hellos may still be in
+                    // the pool, and fragments of two hellos with the same
+                    // address, message_seq and length combine where they
+                    // do not overlap (unprotected input; the residual risk
+                    // of docs/DESIGN.md §7.2): a hello of another length
+                    // keeps this run about the network. Real clients that
+                    // restart usually get another port.
+                    client.client.config.extra_extensions = vec![(21, vec![0; restarts])];
+                }
                 continue;
             }
             return Err(format!("{sc:?}: client failed {:?}", client.client.state));
@@ -249,6 +324,12 @@ fn run_seed_with(seed: u64, key: &str) -> Result<(Duration, u64), String> {
         }
     }
     assert_eq!(client.client.received[0], b"ping");
+    if hybrid {
+        assert_eq!(
+            server.conns[&1].negotiated().group,
+            dtls13_codec::NamedGroup::X25519_MLKEM768
+        );
+    }
     // no connection ever sent more than its MTU, and forgeries never
     // ended it
     assert!(server.conns.len() == 1);
@@ -283,6 +364,37 @@ fn handshakes_complete_over_bad_networks() {
         failures.join("\n")
     );
     assert!(worst < Duration::from_secs(600));
+}
+
+#[test]
+fn fragmented_hybrid_hellos_over_bad_networks() {
+    // as above, with X25519MLKEM768 ClientHellos in 2 to 6 fragments
+    // (docs/DESIGN.md §7.2): the acceptor's pool under loss, duplication,
+    // reordering, path MTU changes and forged ClientHello fragments
+    let seeds: Vec<u64> = match std::env::var("SIM_SEED") {
+        Ok(s) => vec![s.parse().unwrap()],
+        Err(_) => {
+            let n: u64 = std::env::var("SIM_HYBRID_SEEDS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(300);
+            (0..n).collect()
+        }
+    };
+    let mut failures = Vec::new();
+    for &seed in &seeds {
+        match run_seed_full(seed, "server-ed25519", true) {
+            Ok(_) => {}
+            Err(e) => failures.push(format!("seed {seed}: {e}")),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} failed:\n{}",
+        failures.len(),
+        seeds.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]

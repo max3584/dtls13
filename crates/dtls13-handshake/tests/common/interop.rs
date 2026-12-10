@@ -13,6 +13,14 @@
 //!   SHA-256 counter and ECDHE groups with fixed private keys (the
 //!   server's share and the shared secret are then a function of the
 //!   client's share);
+//! - [`RecordedKem`]: ML-KEM encapsulation is randomized inside aws-lc-rs
+//!   (no deterministic API), so the recording keeps each encapsulation
+//!   (a digest of the client's encapsulation key, the ciphertext and the
+//!   ML-KEM secret) and the replay returns them in order. The secret of a
+//!   test handshake is no secret; OpenSSL decapsulated the ciphertext to
+//!   the same secret, or the recorded handshake would not have
+//!   completed. X25519MLKEM768 is then the crate's own hybrid of this KEM
+//!   and the fixed X25519;
 //! - [`RecordedSigner`]: ECDSA signatures are randomized, so the
 //!   recording keeps the signatures the server made, and the replay
 //!   returns them in order, after checking each one against the message
@@ -33,9 +41,10 @@ use aws_lc_rs::{agreement, digest};
 use dtls13_cert::{CertifiedKey, ClientCertVerifier, WebPkiClientVerifier};
 use dtls13_codec::{CipherSuite, NamedGroup, SignatureScheme};
 use dtls13_crypto::{
-    CryptoError, CryptoProvider, Hash, HashAlgorithm, Hkdf, Hmac, KxAccepted, KxError, KxGroup,
-    KxPending, PrivateKeyDer, SharedSecret, SignatureVerifier, SigningKey, Tls12Suite, Tls13Suite,
-    check_ecdhe_share, check_x25519_shared_secret,
+    CryptoError, CryptoProvider, Encapsulated, Hash, HashAlgorithm, Hkdf, Hmac, Kem, KemAlgorithm,
+    KemDecapsulationKey, KxAccepted, KxError, KxGroup, KxPending, PrivateKeyDer, SharedSecret,
+    SignatureVerifier, SigningKey, Tls12Suite, Tls13Suite, X25519MlKem768, check_ecdhe_share,
+    check_x25519_shared_secret,
 };
 use dtls13_handshake::{
     Accept, Acceptor, CookiePolicy, Event, Route, ServerConfig, ServerConnection,
@@ -51,18 +60,81 @@ use super::{FixedTime, NOW_UNIX, cert, cookie_keys, fixture, provider};
 pub struct DeterministicProvider {
     inner: Arc<dyn CryptoProvider>,
     counter: Mutex<u64>,
+    groups: Vec<&'static dyn KxGroup>,
 }
 
 impl DeterministicProvider {
-    pub fn new() -> Arc<Self> {
+    /// With X25519MLKEM768 from `kem` and the fixed X25519 (the
+    /// components are leaked: the hybrid takes `&'static` parts, as a
+    /// provider's statics are).
+    pub fn new(kem: RecordedKem) -> Arc<Self> {
+        let kem: &'static RecordedKem = Box::leak(Box::new(kem));
+        let hybrid: &'static X25519MlKem768 =
+            Box::leak(Box::new(X25519MlKem768::new(kem, &DET_X25519)));
         Arc::new(Self {
             inner: provider(),
             counter: Mutex::new(0),
+            groups: vec![hybrid, &DET_X25519, &DET_P256, &DET_P384],
         })
     }
 }
 
-static DET_GROUPS: [&'static dyn KxGroup; 3] = [&DET_X25519, &DET_P256, &DET_P384];
+/// One ML-KEM encapsulation: SHA-256 of the encapsulation key, the
+/// ciphertext and the shared secret.
+pub type Encapsulation = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// ML-KEM-768 that records its encapsulations (live) or returns recorded
+/// ones (replay); see the module documentation.
+#[derive(Debug)]
+pub struct RecordedKem {
+    replay: bool,
+    /// Live: those made, in order. Replay: those still to return.
+    pub encapsulations: Arc<Mutex<Vec<Encapsulation>>>,
+}
+
+impl RecordedKem {
+    pub fn new(replay: Option<Vec<Encapsulation>>) -> Self {
+        Self {
+            replay: replay.is_some(),
+            encapsulations: Arc::new(Mutex::new(replay.unwrap_or_default())),
+        }
+    }
+}
+
+impl Kem for RecordedKem {
+    fn algorithm(&self) -> KemAlgorithm {
+        KemAlgorithm::MlKem768
+    }
+
+    fn encapsulate(&self, ek: &[u8]) -> Result<Encapsulated, KxError> {
+        let digest = digest::digest(&digest::SHA256, ek).as_ref().to_vec();
+        let real = provider().kem(KemAlgorithm::MlKem768).unwrap();
+        let mut list = self.encapsulations.lock().unwrap();
+        if self.replay {
+            assert!(
+                !list.is_empty(),
+                "the replay asks for more encapsulations than recorded"
+            );
+            // the key check runs as it did live
+            dtls13_crypto::check_encapsulation_key(KemAlgorithm::MlKem768, ek)?;
+            let (d, ct, ss) = list.remove(0);
+            assert_eq!(d, digest, "the replay encapsulates to another key");
+            Ok(Encapsulated::new(ct, SharedSecret::new(&ss)?))
+        } else {
+            let e = real.encapsulate(ek)?;
+            list.push((
+                digest,
+                e.ciphertext().to_vec(),
+                e.secret().secret_bytes().to_vec(),
+            ));
+            Ok(e)
+        }
+    }
+
+    fn generate(&self) -> Result<Box<dyn KemDecapsulationKey>, CryptoError> {
+        provider().kem(KemAlgorithm::MlKem768).unwrap().generate()
+    }
+}
 
 impl CryptoProvider for DeterministicProvider {
     fn tls13_cipher_suites(&self) -> &[&'static Tls13Suite] {
@@ -74,7 +146,11 @@ impl CryptoProvider for DeterministicProvider {
     }
 
     fn kx_groups(&self) -> &[&'static dyn KxGroup] {
-        &DET_GROUPS
+        &self.groups
+    }
+
+    fn kem(&self, alg: KemAlgorithm) -> Option<&'static dyn Kem> {
+        self.inner.kem(alg)
     }
 
     fn hash(&self, alg: HashAlgorithm) -> Option<&'static dyn Hash> {
@@ -292,6 +368,9 @@ pub struct Case {
     pub hello_retry: bool,
     /// A client certificate is expected to be accepted.
     pub client_cert: bool,
+    /// A ClientHello is expected to come in fragments (the acceptor's
+    /// pool, docs/DESIGN.md §7.2).
+    pub fragmented_hello: bool,
 }
 
 const BASE: Case = Case {
@@ -310,14 +389,87 @@ const BASE: Case = Case {
     group: NamedGroup::X25519,
     hello_retry: true,
     client_cert: false,
+    fragmented_hello: false,
 };
 
 /// Every case, run live by the interop workflow and replayed from its
 /// recording by `cargo test`.
 pub const CASES: &[Case] = &[
-    // OpenSSL's defaults: which groups and shares it offers
+    // OpenSSL's defaults: X25519MLKEM768 first with a share, and an X25519
+    // share; the server prefers the hybrid group (docs/DESIGN.md §7.4).
+    // On the loopback the 1480-byte ClientHello is one datagram.
     Case {
         name: "defaults",
+        group: NamedGroup::X25519_MLKEM768,
+        ..BASE
+    },
+    // ... on a path with a 1500-byte MTU (s_client -mtu 1500, the server's
+    // MTU 1472: UDP over IPv4 leaves 1472 bytes) the ClientHellos come in
+    // two fragments, which the acceptor's pool reassembles (docs/DESIGN.md
+    // §7.2)
+    Case {
+        name: "hybrid_mtu1500",
+        mtu: Some(1472),
+        client_args: &["-mtu", "1500"],
+        group: NamedGroup::X25519_MLKEM768,
+        fragmented_hello: true,
+        ..BASE
+    },
+    // ... with the default MTU of the server (1200): its ServerHello, with
+    // the 1120-byte share, is in two records
+    Case {
+        name: "hybrid_mtu1500_server_1200",
+        client_args: &["-mtu", "1500"],
+        group: NamedGroup::X25519_MLKEM768,
+        fragmented_hello: true,
+        ..BASE
+    },
+    // ... the first fragment of ClientHello1 lost: the pool joins the
+    // second fragment with the first of the client's retransmission;
+    // then the second fragment of ClientHello2 lost
+    Case {
+        name: "hybrid_lost_fragments",
+        mtu: Some(1472),
+        client_args: &["-mtu", "1500"],
+        drops: &[(true, 0), (true, 5)],
+        group: NamedGroup::X25519_MLKEM768,
+        fragmented_hello: true,
+        ..BASE
+    },
+    // ... random loss of one datagram in five both ways
+    Case {
+        name: "hybrid_loss",
+        mtu: Some(1472),
+        client_args: &["-mtu", "1500"],
+        loss_seed: Some(11),
+        group: NamedGroup::X25519_MLKEM768,
+        fragmented_hello: true,
+        ..BASE
+    },
+    // the hybrid group alone
+    Case {
+        name: "hybrid_only",
+        client_args: &["-groups", "X25519MLKEM768"],
+        group: NamedGroup::X25519_MLKEM768,
+        ..BASE
+    },
+    // an X25519 share, X25519MLKEM768 listed: the cookie HelloRetryRequest
+    // asks for the hybrid share (docs/DESIGN.md §7.3)
+    Case {
+        name: "hrr_to_hybrid",
+        mtu: Some(1472),
+        client_args: &["-groups", "X25519:X25519MLKEM768", "-mtu", "1500"],
+        group: NamedGroup::X25519_MLKEM768,
+        fragmented_hello: true,
+        ..BASE
+    },
+    // a hybrid share alone, and a server without the hybrid group: the
+    // HelloRetryRequest asks for a classical group
+    Case {
+        name: "hrr_from_hybrid",
+        groups: Some(&[NamedGroup::X25519, NamedGroup::SECP256R1]),
+        client_args: &["-groups", "X25519MLKEM768:P-256", "-mtu", "1500"],
+        group: NamedGroup::SECP256R1,
         ..BASE
     },
     // each group, with the cookie exchange
@@ -375,8 +527,21 @@ pub const CASES: &[Case] = &[
     // within three times its size, so no HelloRetryRequest at all ...
     Case {
         name: "no_cookie",
+        groups: Some(&[
+            NamedGroup::X25519,
+            NamedGroup::SECP256R1,
+            NamedGroup::SECP384R1,
+        ]),
         cookie_when_needed: true,
         hello_retry: false,
+        ..BASE
+    },
+    // ... while with the hybrid group (its 1120-byte ServerHello share)
+    // twice the flight does not fit in three times that hello
+    Case {
+        name: "no_cookie_hybrid",
+        cookie_when_needed: true,
+        group: NamedGroup::X25519_MLKEM768,
         ..BASE
     },
     // ... but an X25519-only hello is not, and gets the cookie exchange
@@ -669,6 +834,7 @@ pub struct Recording {
     /// command line, the date).
     pub header: Vec<(String, String)>,
     pub signatures: Vec<Vec<u8>>,
+    pub encapsulations: Vec<Encapsulation>,
     pub ops: Vec<Op>,
 }
 
@@ -684,6 +850,9 @@ impl Recording {
         }
         for sig in &self.signatures {
             let _ = writeln!(s, "signature = {}", hex(sig));
+        }
+        for (d, ct, ss) in &self.encapsulations {
+            let _ = writeln!(s, "encapsulation = {} {} {}", hex(d), hex(ct), hex(ss));
         }
         for op in &self.ops {
             s.push_str(&op.line());
@@ -703,6 +872,12 @@ impl Recording {
                 match k {
                     "case" => r.case = v.to_owned(),
                     "signature" => r.signatures.push(unhex(v)),
+                    "encapsulation" => {
+                        let mut it = v.split(' ').map(unhex);
+                        let (d, ct, ss) = (it.next(), it.next(), it.next());
+                        r.encapsulations
+                            .push((d.unwrap(), ct.unwrap(), ss.unwrap()));
+                    }
                     _ => r.header.push((k.to_owned(), v.to_owned())),
                 }
                 continue;
@@ -724,7 +899,10 @@ pub struct ServerSide {
     pub events: Vec<Event>,
     pub received: Vec<Vec<u8>>,
     pub signatures: Signatures,
+    pub encapsulations: Arc<Mutex<Vec<Encapsulation>>>,
     pub hello_retries: usize,
+    /// ClientHello fragments the acceptor kept in its pool.
+    pub pending: usize,
     /// The last `key_update` was refused (the ticket is not acknowledged
     /// yet): the live test tries again.
     pub key_update_refused: bool,
@@ -733,16 +911,24 @@ pub struct ServerSide {
 }
 
 impl ServerSide {
-    /// The server of `case`; `replay` has the recorded signatures.
-    pub fn new(case: &Case, start: Instant, replay: Option<Vec<Vec<u8>>>) -> Self {
-        let det = DeterministicProvider::new();
-        let (key, signatures) = recorded_key(case.server_key, replay);
+    /// The server of `case`; `replay` has the recorded signatures and
+    /// encapsulations.
+    pub fn new(case: &Case, start: Instant, replay: Option<&Recording>) -> Self {
+        let kem = RecordedKem::new(replay.map(|r| r.encapsulations.clone()));
+        let encapsulations = kem.encapsulations.clone();
+        let det = DeterministicProvider::new(kem);
+        let (key, signatures) = recorded_key(case.server_key, replay.map(|r| r.signatures.clone()));
         let mut b = ServerConfig::builder_with_provider(det.clone())
             .with_single_cert(key)
             .with_time_provider(Arc::new(FixedTime(NOW_UNIX)));
-        if let Some(g) = case.groups {
-            b = b.with_groups(g);
-        }
+        // the groups of the `mlkem` feature's DEFAULT_GROUPS unless the case
+        // sets its own, so that the recordings replay without the feature
+        b = b.with_groups(case.groups.unwrap_or(&[
+            NamedGroup::X25519_MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::SECP256R1,
+            NamedGroup::SECP384R1,
+        ]));
         match case.client_auth {
             ClientAuth::None => {}
             ClientAuth::Optional => b = b.with_client_cert_verifier(verifier(false)),
@@ -769,7 +955,9 @@ impl ServerSide {
             events: Vec::new(),
             received: Vec::new(),
             signatures,
+            encapsulations,
             hello_retries: 0,
+            pending: 0,
             key_update_refused: false,
             start,
             mtu: case.mtu,
@@ -832,6 +1020,7 @@ impl ServerSide {
                                 self.conn = Some(conn);
                             }
                         }
+                        Accept::Pending => self.pending += 1,
                         Accept::Drop(r) => self.log.push(Op::Event(format!("drop {r:?}"))),
                         other => panic!("{other:?}"),
                     }
@@ -929,6 +1118,9 @@ impl ServerSide {
             "{}",
             case.name
         );
+        if case.fragmented_hello {
+            assert!(self.pending > 0, "{}: no fragmented ClientHello", case.name);
+        }
         assert!(
             !self.received.is_empty(),
             "{}: no application data",
@@ -952,7 +1144,7 @@ impl ServerSide {
 /// Replays `rec` against a fresh server and compares every output.
 pub fn replay(rec: &Recording) -> ServerSide {
     let case = case(&rec.case);
-    let mut s = ServerSide::new(case, Instant::now(), Some(rec.signatures.clone()));
+    let mut s = ServerSide::new(case, Instant::now(), Some(rec));
     let mut expected_outs = Vec::new();
     for op in &rec.ops {
         if op.is_input() || matches!(op, Op::LostIn(..)) {
@@ -997,6 +1189,11 @@ pub fn replay(rec: &Recording) -> ServerSide {
     assert!(
         s.signatures.lock().unwrap().is_empty(),
         "{}: recorded signatures left over",
+        rec.case
+    );
+    assert!(
+        s.encapsulations.lock().unwrap().is_empty(),
+        "{}: recorded encapsulations left over",
         rec.case
     );
     s

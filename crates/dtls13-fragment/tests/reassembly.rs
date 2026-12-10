@@ -562,3 +562,32 @@ fn errors_change_nothing() {
         assert_eq!(format!("{r:?}"), snapshot);
     }
 }
+
+/// `received_bytes` counts the bytes held: overlaps once, a message that
+/// an unprotected conflicting fragment replaced only for what it brought,
+/// a complete message whole.
+#[test]
+fn received_bytes() {
+    let mut r = reassembler();
+    let b = body(300, 1);
+    assert_eq!(r.received_bytes(), 0);
+    r.push(&piece(CERT, 0, &b, 0, 100), Protection::Unprotected)
+        .unwrap();
+    r.push(&piece(CERT, 0, &b, 50, 100), Protection::Unprotected)
+        .unwrap();
+    r.push(&piece(CERT, 0, &b, 200, 50), Protection::Unprotected)
+        .unwrap();
+    assert_eq!(r.received_bytes(), 200);
+    assert_eq!(r.buffered_bytes(), 300);
+    // a conflicting unprotected fragment replaces the message
+    let other = body(300, 9);
+    r.push(&piece(CERT, 0, &other, 0, 30), Protection::Unprotected)
+        .unwrap();
+    assert_eq!(r.received_bytes(), 30);
+    r.push(&piece(CERT, 0, &other, 0, 300), Protection::Unprotected)
+        .unwrap();
+    assert_eq!(r.received_bytes(), 300);
+    let m = r.pop().unwrap();
+    assert_eq!(m.body, other);
+    assert_eq!(r.received_bytes(), 0);
+}

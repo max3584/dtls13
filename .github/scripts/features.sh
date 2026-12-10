@@ -13,7 +13,7 @@ crates=(
   "dtls13-crypto:aws-lc-rs conformance"
   "dtls13-cert:webpki"
   "dtls13-keys:dangerous-keylog"
-  "dtls13-handshake:aws-lc-rs"
+  "dtls13-handshake:aws-lc-rs mlkem"
 )
 for entry in "${crates[@]}"; do
   crate=${entry%%:*}
@@ -25,18 +25,26 @@ for entry in "${crates[@]}"; do
   echo "::endgroup::"
 done
 
-# the facade: all eight combinations
+# the handshake's tests without `mlkem` (the hybrid group is then not a
+# default; the tests set the groups they need)
+echo "::group::dtls13-handshake tests without mlkem"
+"$cargo" test --locked -p dtls13-handshake --no-default-features --features aws-lc-rs
+echo "::endgroup::"
+
+# the facade: all sixteen combinations
 for server in "" server; do
   for aws in "" aws-lc-rs; do
     for webpki in "" webpki; do
-      features=$(echo "$server $aws $webpki" | xargs | tr ' ' ',')
-      echo "::group::dtls13 [$features]"
-      args=(--locked -p dtls13 --no-default-features)
-      [ -n "$features" ] && args+=(--features "$features")
-      "$cargo" clippy "${args[@]}" --all-targets -- -D warnings
-      "$cargo" test "${args[@]}" --doc
-      RUSTDOCFLAGS="-D warnings" "$cargo" doc "${args[@]}" --no-deps
-      echo "::endgroup::"
+      for mlkem in "" mlkem; do
+        features=$(echo "$server $aws $webpki $mlkem" | xargs | tr ' ' ',')
+        echo "::group::dtls13 [$features]"
+        args=(--locked -p dtls13 --no-default-features)
+        [ -n "$features" ] && args+=(--features "$features")
+        "$cargo" clippy "${args[@]}" --all-targets -- -D warnings
+        "$cargo" test "${args[@]}" --doc
+        RUSTDOCFLAGS="-D warnings" "$cargo" doc "${args[@]}" --no-deps
+        echo "::endgroup::"
+      done
     done
   done
 done

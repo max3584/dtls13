@@ -48,9 +48,8 @@ dtls13-handshake = { version = "0.0.0", path = "../dtls13-handshake", default-fe
 # docs/DESIGN.md §3.13 plans server, client, dtls12, mlkem, aws-lc-rs,
 # webpki and std. Each comes with what it turns on, so that no feature is
 # a no-op: `client` with the client (M13), `dtls12` with the DTLS 1.2 state
-# machines (M11), `mlkem` with the hybrid groups in the default
-# configuration (M10). `std` stays out: no_std is not a goal (decision Q7).
-default = ["server", "aws-lc-rs", "webpki"]
+# machines (M11). `std` stays out: no_std is not a goal (decision Q7).
+default = ["server", "aws-lc-rs", "webpki", "mlkem"]
 # The DTLS 1.3 server, `dtls13::server`: Acceptor, ServerConfig,
 # ServerConnection.
 server = ["dep:dtls13-handshake"]
@@ -59,6 +58,10 @@ server = ["dep:dtls13-handshake"]
 aws-lc-rs = ["dtls13-crypto/aws-lc-rs", "dtls13-handshake?/aws-lc-rs"]
 # The default client certificate verifier, `dtls13::cert::WebPkiClientVerifier`.
 webpki = ["dtls13-cert/webpki"]
+# X25519MLKEM768 (RFC 10024) first in the server's default groups
+# (`dtls13::server::DEFAULT_GROUPS`, docs/DESIGN.md §7.4). Without it the
+# group can still be configured with `ServerConfigBuilder::with_groups`.
+mlkem = ["dtls13-handshake?/mlkem"]
 
 [[example]]
 name = "echo_server"

@@ -284,13 +284,14 @@ fn what_is_not_a_client_hello_is_dropped_silently() {
             },
             DropReason::NotClientHello,
         ),
-        // a fragment of a ClientHello
+        // a fragment of a ClientHello longer than the pool takes (a
+        // fragment of a shorter one waits in the pool: tests/pool.rs)
         (
             {
                 let (seq, mseq, t, body) = plain_handshake(&ch1).unwrap();
                 let frag = dtls13_codec::HandshakeFragment {
                     msg_type: t,
-                    length: body.len() as u32,
+                    length: 9000,
                     message_seq: mseq,
                     fragment_offset: 0,
                     fragment: &body[..100],

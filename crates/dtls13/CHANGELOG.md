@@ -8,6 +8,10 @@ the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Added
 
+- The default feature `mlkem`: X25519MLKEM768 (RFC 10024) first in the
+  server's default groups. The echo example handles `Accept::Pending`
+  (fragments of a ClientHello in the acceptor's pool).
+
 - `dtls13::codec`, a re-export of `dtls13-codec`.
 - `dtls13::crypto`, a re-export of `dtls13-crypto`, and the default feature
   `aws-lc-rs` that builds its aws-lc-rs provider.

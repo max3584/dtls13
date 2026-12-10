@@ -9,15 +9,19 @@ name: Interop
 # pinned by version and SHA-256, and cached. Then:
 #
 # - `cargo test -p dtls13-handshake --test openssl -- --ignored`: one test
-#   per case (each group, each server key type and suite, both
-#   HelloRetryRequest paths, no cookie, client certificates, KeyUpdate both
-#   ways, small MTUs, lost datagrams), `openssl s_client -dtls1_3` against
+#   per case (each group, X25519MLKEM768 with fragmented ClientHellos on a
+#   1500-byte path and lost fragments, each server key type and suite, the
+#   HelloRetryRequest paths to and from the hybrid group, no cookie,
+#   client certificates, KeyUpdate both ways, small MTUs, lost datagrams),
+#   `openssl s_client -dtls1_3` against
 #   the server over UDP on the loopback. Each run is recorded and replayed
 #   at once; the recordings are uploaded as the artifact
 #   `openssl-recordings` (the ones in
 #   crates/dtls13-handshake/tests/vectors/openssl/ were made this way).
 # - the echo example (crates/dtls13/examples/echo_server.rs) with each
-#   server key type and three s_client processes at once.
+#   server key type and three s_client processes at once, and with three
+#   clients on a 1500-byte path (OpenSSL's default X25519MLKEM768
+#   ClientHellos in two fragments each).
 on:
   push:
     branches: [main]
@@ -145,3 +149,35 @@ jobs:
             [ "$(grep -c 'client certificate: true' "$log")" = 3 ]
             port=$((port + 1))
           done
+
+      - name: the echo example with fragmented X25519MLKEM768 ClientHellos
+        run: |
+          set -euo pipefail
+          fixtures=crates/dtls13-cert/tests/fixtures
+          server=target/debug/examples/echo_server
+          port=24500
+          log="$RUNNER_TEMP/echo-hybrid.log"
+          # a 1500-byte path: 1472-byte datagrams over IPv4
+          "$server" "$fixtures/server-p256.der" "$fixtures/server-p256.key.der" \
+            --listen "127.0.0.1:$port" --mtu 1472 >"$log" 2>&1 &
+          pid=$!
+          sleep 1
+          pids=()
+          for i in 1 2 3; do
+            ( sleep 1; echo "hybrid $i"; sleep 2 ) | "$OPENSSL_BIN" s_client -dtls1_3 \
+              -connect "127.0.0.1:$port" -nocommands -mtu 1500 \
+              >"$RUNNER_TEMP/client-hybrid-$i.log" 2>&1 &
+            pids+=($!)
+          done
+          for p in "${pids[@]}"; do wait "$p" || true; done
+          kill "$pid"
+          cat "$log"
+          for i in 1 2 3; do
+            grep -q "hybrid $i" "$RUNNER_TEMP/client-hybrid-$i.log" || {
+              echo "client $i got no echo"
+              cat "$RUNNER_TEMP/client-hybrid-$i.log"
+              exit 1
+            }
+          done
+          [ "$(grep -c 'handshake complete' "$log")" = 3 ]
+          [ "$(grep -c 'handshake complete: .*X25519_MLKEM768' "$log")" = 3 ]

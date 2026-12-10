@@ -17,7 +17,10 @@
 //!   ClientHello with a valid cookie becomes a [`ServerConnection`]
 //!   ([`Accept::New`]); an invalid cookie gets illegal_parameter (RFC
 //!   9147 §5.1). [`ChooseConfig`] picks the [`ServerConfig`] per
-//!   ClientHello (for example by server name).
+//!   ClientHello (for example by server name). A ClientHello in several
+//!   fragments (an X25519MLKEM768 hello on a 1500-byte path) waits in a
+//!   bounded pool until it is whole ([`Accept::Pending`], [`PoolConfig`]),
+//!   then is answered the same way.
 //! - [`ServerConnection`] sends its flight (ServerHello, then
 //!   EncryptedExtensions, Certificate, CertificateVerify and Finished in
 //!   epoch 2), retransmits it on timeout or partial ACK (RFC 9147 §5.8),
@@ -82,6 +85,7 @@ mod acceptor;
 mod config;
 mod error;
 mod hello;
+mod pool;
 mod server;
 mod wire;
 
@@ -95,6 +99,11 @@ pub use config::{
     ServerConfig, ServerConfigBuilder, SystemTimeProvider, TimeProvider,
 };
 pub use error::{Disposition, Error};
+pub use pool::{
+    DEFAULT_POOL_BYTES, DEFAULT_POOL_BYTES_PER_ADDRESS, DEFAULT_POOL_HELLO_LEN,
+    DEFAULT_POOL_HELLOS_PER_ADDRESS, DEFAULT_POOL_LIFETIME, DEFAULT_POOL_MIN_HELLO_LEN,
+    ENTRY_OVERHEAD, PoolConfig, STALE_AFTER,
+};
 pub use server::{
     Event, Incoming, KEY_UPDATE_RESERVE, KeyUpdateDirection, MAX_INCOMING_RECORDS, Negotiated,
     ServerConnection, Stats,

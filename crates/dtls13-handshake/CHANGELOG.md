@@ -6,7 +6,33 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
 
 ## Unreleased
 
+### Changed
+
+- `Acceptor::route` sends a retransmitted later fragment of a
+  connection's own ClientHello to the connection during the handshake,
+  which compares its bytes; after a mismatch (a hello joined wrongly from
+  unprotected fragments) the hello's fragments go to the acceptor, whose
+  validated connection replaces it. A fragment of another ClientHello
+  goes to the acceptor.
+- `DropReason::Fragmented` now means a ClientHello fragment the pool did
+  not take, or a ClientHello longer than `MAX_CLIENT_HELLO_LEN`.
+
 ### Added
+
+- The pending ClientHello pool of the `Acceptor` (docs/DESIGN.md §7.2):
+  a ClientHello in several fragments (an X25519MLKEM768 hello on a path
+  with a 1500-byte MTU) is reassembled before the cookie is computed or
+  checked, then answered as an unfragmented one. Bounded in all (1 MiB)
+  and per address (4 hellos, 16 KiB), hellos up to 8 KiB, 10 s from the
+  first fragment, hellos of 256 bytes and up; a new hello takes room only
+  from a hello that received fewer bytes per byte charged, or one older
+  than `STALE_AFTER` (2 s). `Accept::Pending`, `PoolConfig`,
+  `Acceptor::with_pool_config`, `pending_hellos`, `pending_bytes`,
+  `expire_pending`, `ENTRY_OVERHEAD` and the `DEFAULT_POOL_*` constants.
+- The `mlkem` feature (default): X25519MLKEM768 first in `DEFAULT_GROUPS`
+  (docs/DESIGN.md §7.4). With the cookie exchange, a client that lists it
+  but sent only a classical share is asked for it in the
+  HelloRetryRequest.
 
 - `Acceptor::route` and `Route`: where a datagram goes (the connection,
   `accept`, or `accept_requiring_cookie`), from the datagram and the

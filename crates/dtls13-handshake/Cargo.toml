@@ -23,9 +23,11 @@ dtls13-cookie = { version = "0.0.0", path = "../dtls13-cookie" }
 dtls13-cert = { version = "0.0.0", path = "../dtls13-cert", default-features = false }
 
 [features]
-default = ["aws-lc-rs"]
+default = ["aws-lc-rs", "mlkem"]
 # The default crypto provider: `ServerConfig::builder` uses it.
 aws-lc-rs = ["dtls13-crypto/aws-lc-rs"]
+# X25519MLKEM768 (RFC 10024) first in `DEFAULT_GROUPS` (docs/DESIGN.md §7.4).
+mlkem = []
 
 [dev-dependencies]
 dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", features = ["aws-lc-rs"] }

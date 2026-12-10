@@ -1681,7 +1681,8 @@ client certificates and KeyUpdate.) The rules were checked against the RFC texts
   is not armed while the budget holds its flight back; the client's
   datagrams, ACKs included, extend the budget).
 - **`Accept::{Reply(n), New { conn, hello }, Drop(DropReason)}`**;
-  `Pending` comes with the pool of milestone M10. Until then a fragmented
+  `Pending` comes with the pool of milestone M10 (it did: §7, "As
+  implemented (M10)"). Until then a fragmented
   ClientHello (or one over 16 KiB) is dropped (`DropReason::Fragmented`),
   and X25519MLKEM768 is not in the default groups (`DEFAULT_GROUPS`:
   X25519, secp256r1, secp384r1); it can be configured for hellos that fit
@@ -2349,7 +2350,7 @@ and `memory_usage()` reports the sum. Defaults (to tune with measurements):
 | ClientHello size | 8 KiB | A hybrid ClientHello is around 1.4 KB; two hybrid shares about 2.7 KB |
 | Other handshake messages from the client | 16 KiB (Certificate), 1 KiB (others) | Client certificate chains are the only large message |
 | Reassembly buffer per connection | 24 KiB, of which 8 KiB for messages past the next one | One flight; messages more than 8 ahead of `next_seq` are dropped (M6: 8, not 4, see §3.8 "As implemented") |
-| Pending ClientHello pool (acceptor, before validation) | 2 fragments and 8 KiB per address, 1 MiB in total, 2 s lifetime, oldest evicted first | Fragmented hybrid ClientHellos (§7) must be reassembled before the cookie can be computed or checked |
+| Pending ClientHello pool (acceptor, before validation) | 2 fragments and 8 KiB per address, 1 MiB in total, 2 s lifetime, oldest evicted first. As implemented (M10, §7, "As implemented"): 4 hellos and 16 KiB per address, hellos up to 8 KiB, 1 MiB in total with 2 KiB charged per hello on top of its length (the measured heap stays within the charge), 10 s from the first fragment; hellos of 256 bytes and up; a new hello takes room only from one that received fewer bytes per byte charged, or from one older than 2 s | Fragmented hybrid ClientHellos (§7) must be reassembled before the cookie can be computed or checked |
 | Outgoing flight | Shared `Arc` for the Certificate message; per-connection bytes only for ServerHello, EncryptedExtensions, CertificateVerify, Finished (about 1.5 KB with a hybrid share) | |
 | ACK tracker | 64 record numbers | ACKs are best effort (RFC 9147 §7) |
 | Epochs kept for reading | 3 (previous, in use, next; M5, §3.7) | RFC 9147 §8 requires keeping pre-update keys until the new ones are used; the next epoch's keys are installed when the peer's KeyUpdate arrives |
@@ -2599,6 +2600,234 @@ EC chain is typically 1 to 2 KB), CertificateVerify and Finished: about 3 to 4
 KB, i.e. 3 or 4 datagrams. With cookies on, the address is already validated,
 so the 3x limit does not apply. With `CookiePolicy::Never`, a 1.4 KB ClientHello
 gives a 4.2 KB budget, which normally suffices; otherwise the flight waits.
+
+### As implemented (M10)
+
+Differences from §7.1 to §7.5 and from §5.4, and why. The rules were
+checked against the RFC texts (RFC 10024 §4, §7; RFC 9147 §5.1, §5.5,
+§5.8.2, §5.11; RFC 8446 §4.1.2, §4.1.4, §4.2.8; FIPS 203 §7.2; fetched
+2026-12-09).
+
+- **The group** was already in `dtls13-crypto` (M3: `X25519MlKem768`,
+  ML-KEM first in the client share, the server share and the secret,
+  which RFC 10024 §4.1 to §4.3 confirm; the FIPS 203 §7.2 key check and
+  the all-zero X25519 check on both sides). M10 adds known-answer tests
+  (`dtls13-crypto/tests/hybrid_kat.rs`): RFC 10024 has no test vectors,
+  so the hybrid values are built from the NIST ACVP ML-KEM-768 cases and
+  the RFC 7748 §6.1 X25519 example, on the server side (the hybrid with
+  the vectors' encapsulation results) and the client side (aws-lc-rs
+  decapsulating the vectors' keys, modified ciphertexts included); the
+  provider's own group against the same keys; and its refusals (the
+  ACVP `encapsulationKeyCheck` cases, the small-order X25519 points, every
+  wrong length, a client's all-zero result and wrong ciphertext length).
+  OpenSSL 4.1.1 decapsulating the server's encapsulations is the interop
+  matrix (§9.5).
+- **Default groups** (`DEFAULT_GROUPS`, the `mlkem` feature of
+  `dtls13-handshake` and of the facade, on by default): X25519MLKEM768,
+  X25519, secp256r1, secp384r1, as §7.4 planned. Without the feature the
+  hybrid group is not a default but can be configured. The decision for
+  the first place: with the default `CookiePolicy::Always` the cookie
+  HelloRetryRequest is sent anyway, so asking a client that lists the
+  hybrid group but sent only an X25519 share (§7.3) costs no round trip,
+  and the address is validated before the server sends its 1120-byte
+  share, so the amplification limit does not apply to the flight. Under
+  `CookiePolicy::WhenNeeded` the rule of M9 (§3.13: two transmissions of
+  the whole first flight in three times the ClientHello) decides, and
+  with the hybrid share it usually asks for the cookie: OpenSSL's
+  1480-byte hello gives a budget of 4440 bytes, the hybrid flight with a
+  P-256 chain is 2325 bytes (case `no_cookie_hybrid`). A client's share
+  for a less preferred group is taken without a HelloRetryRequest when
+  the cookie is skipped (§7.3); `require_post_quantum` of §7.3 and Q6 is
+  not a separate switch: `with_groups(&[X25519_MLKEM768])` is that
+  policy.
+- **The HelloRetryRequest group request** (§7.3) was in place since M8
+  (`choose_hrr`: the server's most preferred group the client lists,
+  requested only without a share for it); M10 tests it with the hybrid
+  group both ways, in memory and against OpenSSL (`hrr_to_hybrid`: an
+  X25519 share, X25519MLKEM768 listed; `hrr_from_hybrid`: a hybrid share
+  alone, a server without the group asks for P-256).
+- **The pending ClientHello pool** (`pool.rs`; `Accept::Pending`,
+  `PoolConfig`, `Acceptor::with_pool_config`, `pending_hellos`,
+  `pending_bytes`, `expire_pending`). A ClientHello whose first record
+  holds all of it takes the stateless path of M8 and never touches the
+  pool (and still allocates nothing). Otherwise every ClientHello
+  fragment of the datagram's unprotected handshake records (at most 8)
+  goes to a pending hello keyed by address, `message_seq` and claimed
+  length, reassembled by `dtls13-fragment` as `Protection::Unprotected`
+  (last writer wins on conflicting bytes; never an error). When the
+  hello is whole it leaves the pool and is answered exactly as an
+  unfragmented one: a HelloRetryRequest, a connection after a valid
+  cookie (checked only now, the cookie may be in any fragment), or an
+  alert, with the record number of its last record (§3.12) and within
+  three times the bytes of the datagrams that added to it (each datagram
+  counts for one hello at most, so all replies to an address stay within
+  three times all it sent). Nothing is sent for a fragment.
+  - **Bounds.** Each pending hello is charged its claimed length plus
+    `ENTRY_OVERHEAD` before its buffer is allocated (whole and zeroed,
+    the claimed length). `ENTRY_OVERHEAD` is 2 KiB: everything but the
+    body (the reassembler with its limits, message slot and up to 32
+    ranges; the entries in the pool's maps and their spare capacity),
+    measured with a counting allocator at about 1.8 KB for the costliest
+    hello (`tests/pool_memory.rs`: with the pool full of the costliest
+    hellos, the live heap stays within the bytes charged, and once they
+    expire the maps give their memory back). It was 1 KiB at first; the
+    review of the M10 pull request measured about twice the charge.
+    Defaults: hellos of 256 bytes to 8 KiB (`DEFAULT_POOL_MIN_HELLO_LEN`,
+    `DEFAULT_MAX_CLIENT_HELLO_LEN`, Q2), 4 hellos and 16 KiB of claimed
+    length per address, 1 MiB in all (at most 455 hellos, all of the
+    shortest; about 290 of OpenSSL's 1.5 KB hellos), 10 s from the first
+    fragment, however many follow.
+  - **The shortest hello taken: 256 bytes** (second review of the M10
+    pull request). Only a ClientHello longer than the client's datagrams
+    is fragmented. A DTLS 1.3 ClientHello with one X25519 share is about
+    180 to 240 bytes (OpenSSL 4.1.1, the test client); a client would
+    have to send datagrams below 256 bytes to fragment it, far below
+    every path's minimum (576 bytes for IPv4, 1280 for IPv6). The hellos
+    that need the pool (X25519MLKEM768, 1.4 KB and up) are far longer,
+    while short claims are the cheapest way to take room: they are
+    refused (`PoolConfig::min_hello_len`).
+  - **Eviction: by bytes received per byte charged** (reviews of the
+    M10 pull request). A hello's *score* is the bytes received so far
+    (what the reassembler holds) divided by what the pool charges for it,
+    its claimed length plus `ENTRY_OVERHEAD`: what the sender paid against
+    what the pool pays. A new hello, scored by its first fragment, may
+    evict, first within its address and then in the whole pool: any hello
+    older than `STALE_AFTER` (2 s; a genuine hello is usually whole within
+    a round trip, or waits for a retransmission), the oldest first;
+    otherwise the hello with the lowest score, the newest among equal
+    scores, and only if it scores below the new one. A tie keeps the hello
+    already there, and a new hello that deserves no room is refused and
+    evicts nothing.
+    - The first version evicted the oldest hello of the pool: a 26-byte
+      datagram with a one-byte fragment claiming 8 KiB was charged 9 KiB
+      (about 350 times what it cost to send), and 114 of them between
+      the two fragments of a genuine hello pushed it out.
+    - The second scored the share of the *claimed length* received,
+      ignoring the overhead: a claim of 100 bytes with 99 sent scored
+      0.99 for about 111 bytes on the wire and 2148 bytes charged, so
+      one host (no spoofing; 122 ports, four hellos per datagram with
+      message_seq 0 to 3) filled the pool with 488 such hellos and every
+      genuine first fragment (a score of about 0.8) was refused; renewed
+      every 2 s that cost about 30 KB/s, and a ladder of claims (100,
+      101, 102 ...) evicted genuine hellos before staleness at about
+      350 kbit/s.
+    - Now, with the overhead in the score and claims below 256 bytes
+      refused, a hello scores at most `length / (length + 2048)`. A
+      genuine first fragment of a 1472-byte datagram, for OpenSSL's
+      1480-byte hello, scores about 0.41; the test client's 1150 bytes of
+      a 1450-byte hello about 0.33. To outrank it a forged hello must
+      claim about 1.4 KB and send nearly all of it, so its wire cost is
+      at least about 0.4 of what it is charged. Holding the whole pool
+      then means about 260 hellos of 2 KB renewed every 2 s: about 260
+      KB/s, 2 Mbit/s (the test `what_it_costs_to_hold_the_pool`), and
+      the cost grows with `max_bytes` (16 MiB: about 32 Mbit/s).
+      Nothing cheaper displaces a genuine hello: floods of short claims,
+      of nearly complete short claims (the review's 488-hello fill, also
+      1.999 s after it) and the ladder of claims all leave the genuine
+      hello in place (`a_flood_between_the_fragments_of_a_hello`, up to
+      20,000 one-byte claims of 8 KiB;
+      `nearly_complete_short_claims_do_not_outrank_a_genuine_hello`;
+      `a_ladder_of_claims_does_not_push_out_a_genuine_hello`).
+      Unfragmented hellos never use the pool.
+    - Within an address the first version also evicted the older of two
+      equal hellos, usually the genuine one, and never the new one.
+  - **Why 10 s, not 2 s** (§5.4 said 2 s). A client resends its
+    ClientHello after 1, 3 and 7 s (RFC 9147 §5.8.2), and the fragments of
+    every resend join the pending hello; with 2 s, a hello whose fragments
+    were lost had to arrive whole in one resend after the first two, and
+    the simulator showed hybrid handshakes failing at 50 % loss that
+    complete with 10 s. The lifetime does not raise the memory bound
+    (the byte limits do); it only says how long a hello waits when
+    nothing presses on the pool.
+  - **Why the length is part of the key** (an earlier version replaced
+    a pending hello by any fragment that claimed another length, the
+    reassembler's "last writer wins"). Found in the simulator: forged
+    ClientHello fragments of other lengths reset the genuine hello again
+    and again, and at a 300-byte MTU it never completed. Now a forgery of
+    another length is another pending hello, ranked as above.
+  - **Security analysis.** The pool is the only state the acceptor keeps
+    before an address is validated, and it is unauthenticated.
+    *Memory*: bounded as above, whatever arrives (proptests and the fuzz
+    target `acceptor_pool` check the bounds after every step;
+    `tests/pool_memory.rs` the real heap).
+    *Amplification*: no reply before a hello is whole; the reply is the
+    one the whole hello gets (a proptest: any fragmentation, order and
+    duplicates of a genuine hello give the HelloRetryRequest the whole
+    hello gets) and stays within three times the bytes that carried it.
+    *State*: a pending hello never answers anything by itself and is
+    never trusted: a whole hello goes through the cookie check like any
+    other, so the pool cannot make a connection without a cookie bound to
+    the address. *Floods*: see "Eviction" above. Unfragmented hellos are
+    never affected. An operator under such a flood can shrink the
+    lifetime or the per-hello limit, or turn the pool off (`max_bytes`
+    0). *Residual risk*, as for every unprotected flight (§3.8, "As
+    implemented (M6)"): an attacker who knows the client's address and
+    port and the hello's exact length can send a fragment that fills a
+    missing range with garbage; the hello is then garbage (dropped as
+    malformed, or answered with a HelloRetryRequest whose cookie binds
+    the garbage, so ClientHello2 gets illegal_parameter, or a connection
+    made from a hello the client never sent, which the routing below
+    replaces once the client retransmits). Such an attacker can also
+    forge the server's unprotected ServerHello or alerts towards the
+    client, so the pool adds no new capability. The same mixing can join
+    fragments of two genuine hellos of the same address, `message_seq`
+    and length, for example a client that restarts from the same port
+    within 10 s of an earlier attempt (seen in the simulator).
+  - **Routing** (`Acceptor::route`). A retransmitted ClientHello
+    fragment other than the first carries no random, so M9's rule (same
+    random, to the connection) sent it to the acceptor. A connection now
+    keeps its ClientHello during the handshake (at most one hello, freed
+    when the handshake completes). Until a record of the client
+    deprotects, `route` sends every fragment of that `message_seq` and
+    length to the connection, which compares its bytes: a match is a
+    retransmission (the flight is resent, rate-limited); the first
+    mismatch makes the connection *disown* its hello, and from then on
+    all of that hello's fragments go to `accept_requiring_cookie`. So a
+    connection made from a hello that the pool joined wrongly is
+    replaced by the validated connection of the client's next whole
+    retransmission (RFC 9147 §5.11; the test
+    `a_wrongly_joined_hello_is_replaced`, the review's probe). The first
+    plan (route by bytes alone) did not recover: the fragments that
+    matched went to the bad connection and only the one that differed
+    to the pool, which never completed it (review of the M10 pull
+    request). A restarted client of the same port and hello length is
+    handled the same way (`a_restart_during_the_handshake_replaces_the_connection`,
+    one retransmission later). Once a record of the client deprotects,
+    the client has the keys of this connection's ServerHello, so its
+    hello is confirmed: only fragments with its bytes go to the
+    connection, and nothing disowns it (a forged fragment, then a
+    replayed ClientHello2, cannot reset a handshake the client is
+    completing). Fragments of another length go to the acceptor.
+    Residual (second review): before the client has the keys, one forged
+    fragment of the exact length disowns the hello for good, so the
+    client's next retransmission, though byte for byte the connection's
+    own, goes to the acceptor and builds a validated connection that
+    replaces it. A client retransmits ClientHello2 only while it has no
+    ServerHello, so it takes the new connection's flight; the cost is one
+    more connection (key exchange and signature) per forgery, and a
+    stall only if a delayed datagram of the old flight reaches the
+    client before the new one. The forger must know the address, the
+    port, the hello's length and the moment. Re-claiming the hello on a
+    byte-identical fragment would undo the recovery above (those
+    fragments are exactly the ones the pool needs), so it is not done. After
+    the handshake a first fragment is recognised by its random, as
+    before.
+  - **SO_REUSEPORT.** The pool is per acceptor, and an acceptor per
+    receive loop: the kernel hashes a client's 4-tuple to one socket, so
+    all of a hello's fragments reach the same pool.
+- **Measured sizes** (OpenSSL 4.1.1, §7.2 and §7.5 estimated them).
+  OpenSSL's default ClientHello is 1480 bytes (shares for X25519MLKEM768
+  and X25519), its ClientHello2 after a cookie-only HelloRetryRequest
+  1560; X25519MLKEM768 alone 1424 and 1504. With `-mtu 1500` (1472-byte
+  datagrams) it sends 1472 + 33 and 1471 + 114 bytes. The
+  HelloRetryRequest is 151 bytes (159 with a key_share request). The
+  server's hybrid flight with the P-256 chain is 2325 bytes: two
+  datagrams at MTU 1200 (the ServerHello alone is 1205 bytes, so its
+  record is split) or at 1472.
+- **The echo example** handles `Accept::Pending`; the interop workflow
+  runs it with three `s_client -mtu 1500` at once (fragmented hybrid
+  hellos, the server at `--mtu 1472`).
+- **Not done**: SecP256r1MLKEM768 and SecP384r1MLKEM1024 (§10, later).
 
 ---
 
@@ -2875,6 +3104,13 @@ Uses:
   duplication and jitter, half of them with a client certificate. The
   nightly rotating set is not set up yet (no nightly workflow exists).
 
+- As done in M10: 300 more seeds (`SIM_HYBRID_SEEDS`; 5,000 passed
+  locally) with an X25519MLKEM768 client (OpenSSL's default shares), whose
+  ClientHellos come in two to six fragments, with forged ClientHello
+  fragments among the forgeries; 50 % loss only at the 1200-byte MTU (two
+  fragments: a hello in k fragments arrives whole with probability
+  (1 - loss)^k per transmission).
+
 ### 9.3 Fuzzing (cargo-fuzz)
 
 Targets, each with a seed corpus from the unit tests and the recorded interop
@@ -2893,6 +3129,7 @@ captures:
 | `fragment_flight` | Pushes, transmissions with chosen record sizes and ACKs of chosen records on a `Flight`, against a model of the acknowledged bytes: nothing acknowledged is sent again, the record cap holds (M6) |
 | `cookie_verify` | Arbitrary cookies and addresses into `verify` (must never accept); genuine cookies under arbitrary masks, addresses, ages and rotations, accepted exactly when untouched, from their address, fresh and under a held key (M7) |
 | `acceptor` | Datagrams into `Acceptor::accept` (checks no allocation outside the pool, reply size). M8: arbitrary bytes and masked genuine ClientHello1 and ClientHello2 of the test client; replies within three times the datagram and one unprotected record; no connection without a valid cookie (the allocation check is the counting-allocator test) |
+| `acceptor_pool` | M10: sequences of ClientHello fragments (pieces of the test client's genuine hybrid ClientHello1 and ClientHello2 cut anywhere, arbitrary fragments, arbitrary records after a ClientHello header) from four addresses with time passing, into a small pool: the byte bound and the per-address count after every step, the replies to an address within three times all it sent, one unprotected record each, a connection only for the genuine address, an empty pool after the lifetime |
 | `server_handshake` | A structured sequence of datagrams and timer events into a `ServerConnection`, starting from a valid validated ClientHello, with the client side's keys known so the fuzzer can produce encrypted records. M8: the test client's genuine, replayed and masked datagrams, protected records of any handshake payload and content type, arbitrary bytes, KeyUpdates on either side, time and application data; datagrams within the MTU, memory bounded, an alert sent at most once |
 | `client_handshake` | Same for the client (later) |
 | `cert_parse` | Arbitrary bytes into dtls13-cert's DER reader and, as a one-certificate chain, into `CertifiedKey::new` with a fixed key: what is read lies inside the input, only the key's own certificate is accepted (M7) |
@@ -3038,6 +3275,26 @@ and CertificateVerify and decrypted our records in every recording.
   Neither is filed upstream yet; drafts of both reports were written for
   the owner. OpenSSL issues #32891 and #33715 are close but not the same.
 
+**As done in M10 (X25519MLKEM768).** Nine more cases, 31 in all, every
+one passing against OpenSSL 4.1.1 and replayed from its recording (the
+replay returns the recorded ML-KEM encapsulations, `tests/vectors/openssl/README.md`):
+OpenSSL's defaults now negotiate X25519MLKEM768 (`defaults`, recorded
+again); on a 1500-byte path (`s_client -mtu 1500`) its ClientHellos come
+in two fragments each, which the pool reassembles, with the server's MTU
+1472 or 1200 (`hybrid_mtu1500`, `hybrid_mtu1500_server_1200`), with the
+first fragment of ClientHello1 and the second of ClientHello2 lost (the
+pool joins a fragment of the first transmission with one of the resend,
+`hybrid_lost_fragments`) and with random loss (`hybrid_loss`); the hybrid
+group alone (`hybrid_only`); a HelloRetryRequest that asks for it
+(`hrr_to_hybrid`, ClientHello2 fragmented) and one that asks a hybrid-only
+client for P-256 (`hrr_from_hybrid`); `CookiePolicy::WhenNeeded` with the
+hybrid group, which takes the cookie exchange (`no_cookie_hybrid`; the
+M9 case `no_cookie` keeps its classical groups). The echo example serves
+three `s_client -mtu 1500` at once with X25519MLKEM768. No new OpenSSL
+issue was found; nothing of ours failed against OpenSSL. Found in the
+simulator and fixed before the interop runs: the pool's first eviction
+rule (above, §7 "As implemented (M10)") and its 2 s lifetime.
+
 ### 9.6 State-machine learning and protocol fuzzers (later)
 
 DTLS-Fuzzer and model learning (as in the published DTLS state machine
@@ -3091,6 +3348,7 @@ Each step is one pull request (or a few small ones), with its tests.
    4.1 and the recorded-handshake vectors.
 10. **M10 X25519MLKEM768.** The hybrid group, the pending ClientHello pool for
     fragmented hellos, the HRR group request; interop with OpenSSL 4.1.
+    (Done: §7, "As implemented (M10)"; §9.5.)
 11. **M11 DTLS 1.2 server.** HVR, the 1.2 state machine, EMS, downgrade
     sentinel; interop with OpenSSL, webrtc-rs, dimpl.
 12. **M12 rproxy integration.** Replace `dtls` 0.17 in rproxy-api's DTLS
@@ -3164,8 +3422,8 @@ draft).
   licences.
 - RFC 9147 errata relevant to the implementation: checked for M5 (§3.7,
   "As implemented"); check again before M8.
-- Size estimates for ClientHello and server flights (§7.2, §7.5) are estimates,
-  to be replaced by measured values.
+- ~~Size estimates for ClientHello and server flights (§7.2, §7.5)~~:
+  measured in M10 with OpenSSL 4.1.1 (§7, "As implemented (M10)").
 
 [RFC 9147]: https://www.rfc-editor.org/rfc/rfc9147
 [RFC 8446]: https://www.rfc-editor.org/rfc/rfc8446

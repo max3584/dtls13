@@ -5,7 +5,7 @@ Each file is one DTLS 1.3 handshake between OpenSSL 4.1.1's client
 `openssl-4.1.1.tar.gz`, SHA-256
 `cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62`) and
 this crate's server over UDP on the loopback, recorded on 2026-12-09 (22
-cases) by
+cases in M9; `defaults` again and eight new X25519MLKEM768 cases in M10) by
 `tests/openssl.rs` with
 
 ```sh
@@ -15,7 +15,11 @@ OPENSSL_BIN=/path/to/openssl-4.1.1/apps/openssl DTLS13_RECORD_DIR=dir \
 
 and replayed on every `cargo test` by `tests/recorded.rs`. The cases (one
 file each, named after the case) are the table `CASES` of
-`tests/common/interop.rs`: OpenSSL's defaults; each group (X25519,
+`tests/common/interop.rs`: OpenSSL's defaults (X25519MLKEM768); the
+hybrid group on a 1500-byte path (fragmented ClientHellos, the server's
+MTU 1472 or 1200, fragments lost, random loss), alone, asked for by a
+HelloRetryRequest and asked away from, and under
+`CookiePolicy::WhenNeeded`; each group (X25519,
 secp256r1, secp384r1); each server key type (ECDSA P-256 and P-384,
 Ed25519) and cipher suite; a HelloRetryRequest that asks for another group;
 `CookiePolicy::WhenNeeded` with a large and with a small ClientHello, and
@@ -39,6 +43,7 @@ start, and everything that came out, in order.
 | `case = name` | The case of `CASES` (the server's configuration) |
 | `openssl = ...`, `client = ...` | OpenSSL's version and the client's command line |
 | `signature = hex` | The signatures the server's key made, in order |
+| `encapsulation = hex hex hex` | The server's ML-KEM encapsulations, in order: SHA-256 of the client's encapsulation key, the ciphertext, the ML-KEM shared secret |
 | `in t hex` | A datagram from the client, given to the server at `t` |
 | `lost-in t hex` | A datagram from the client that the test dropped |
 | `timeout t` | `handle_timeout` |
@@ -63,6 +68,14 @@ alike:
   from a SHA-256 counter (the server random) and ECDHE groups with fixed
   private keys, so the server's key share and the shared secret depend on
   the client's share only;
+- ML-KEM encapsulation is randomized inside aws-lc-rs, which has no
+  deterministic API, so the file keeps each encapsulation
+  (`encapsulation` lines) and the replay's KEM returns them in order,
+  after the FIPS 203 §7.2 key check and after checking the digest of the
+  key it is asked to encapsulate to; the X25519 half of X25519MLKEM768 is
+  the fixed X25519 key above. The ML-KEM secret of a test handshake is
+  no secret, and OpenSSL decapsulated the ciphertext to it, or the
+  recorded handshake would not have completed;
 - ECDSA signatures are randomized, so the file keeps the signatures the
   server made (`signature` lines) and the replay's key returns them in
   order, after verifying each one over what the replayed server asks it to
