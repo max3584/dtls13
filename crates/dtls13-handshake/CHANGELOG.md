@@ -8,6 +8,16 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Changed
 
+- `ServerConnection::send` is no longer limited by the MTU: a record
+  carries up to the client's record_size_limit, else 2^14 bytes of data,
+  in DTLS 1.3 and DTLS 1.2 (application data is never split across
+  records, so a record longer than the path MTU is fragmented by IP). The
+  MTU still shapes the handshake flights, ACKs and alerts. The record is
+  sealed into the caller's buffer as before, so the connection's memory
+  does not grow; raising the MTU to send large records is no longer
+  needed. `PayloadTooLarge` now means the protocol limit only; an `out`
+  too short for the record is `BufferTooSmall { needed }` (docs/DESIGN.md
+  §4.2, "Application data and the MTU").
 - The pending ClientHello pool streams a fragmented ClientHello1 that
   will get a HelloRetryRequest anyway (`CookiePolicy::Always`, or
   `accept_requiring_cookie`): its fragments are taken in order into the
@@ -50,6 +60,8 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Added
 
+- `MAX_RECORD_LEN` (2^14 + 256): an `out` buffer that holds any record
+  `send` writes.
 - `PoolTuning` (the reserve for ClientHello2s, the address cache, the
   absolute lifetime, the stale threshold, the bytes held out of order,
   ACK requests, the per-address limits), `PoolConfig::effective_*`,

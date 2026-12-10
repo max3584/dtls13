@@ -499,3 +499,51 @@ fn closed_by_the_server() {
         "dimpl saw the server's close_notify: {o:#?}"
     );
 }
+
+// ------------------------------------------------------------ record sizes
+
+/// Application data of these lengths, distinguishable.
+fn payloads(sizes: &[usize]) -> Vec<Vec<u8>> {
+    sizes
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| (0..n).map(|j| (i * 13 + j) as u8).collect())
+        .collect()
+}
+
+/// Records longer than the MTU both ways, up to 2^14 bytes of data: one
+/// record per datagram on each side (dimpl, like our server, never splits
+/// application data; the MTU only packs its handshake flights).
+fn large_records(mode: Mode, version: ProtocolVersion) {
+    let server = ServerOptions {
+        mtu: Some(400),
+        ..ServerOptions::default()
+    };
+    let mut c = DimplCase::new(server);
+    c.mode = mode;
+    c.config = config(None, None, Some(400));
+    c.extra = payloads(&[399, 1200, 4000, 8000, 16383, 1 << 14]);
+    let o = run(c);
+    o.assert_ok();
+    assert_eq!(o.version, Some(version));
+    assert!(
+        o.server.max_datagram_in > 1 << 14,
+        "{}",
+        o.server.max_datagram_in
+    );
+    assert!(
+        o.server.max_datagram_out > 1 << 14,
+        "{}",
+        o.server.max_datagram_out
+    );
+}
+
+#[test]
+fn large_records_dtls12() {
+    large_records(Mode::Dtls12, ProtocolVersion::DTLS1_2);
+}
+
+#[test]
+fn large_records_dtls13() {
+    large_records(Mode::Auto, ProtocolVersion::DTLS1_3);
+}

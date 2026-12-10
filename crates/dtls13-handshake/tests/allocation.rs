@@ -138,3 +138,47 @@ fn the_hello_verify_request_does_not_allocate() {
     assert!(matches!(r, Accept::New { .. }));
     assert!(n > 0);
 }
+
+/// Sends `sizes` from the server and the client of a connected pair and
+/// checks that neither the server's `send` nor its `handle_datagram`
+/// allocates, and that the connection's memory stays the same
+/// (docs/DESIGN.md §4.2: application data is sealed straight into the
+/// caller's buffer, whatever its size).
+fn application_data_does_not_allocate<C: PeerClient>(p: &mut Pair<C>) {
+    let now = p.now;
+    let mut out = vec![0u8; dtls13_handshake::MAX_RECORD_LEN];
+    let mut from_client = vec![0u8; dtls13_handshake::MAX_RECORD_LEN];
+    // warm up anything lazy in the provider
+    let _ = p.conn().send(now, &[1; 100], &mut out);
+    let memory = p.conn().memory_usage();
+    let mtu = p.conn().mtu();
+    for n in [0, 100, mtu, 8000, 1 << 14] {
+        let data = vec![7u8; n];
+        let (a, r) = allocations(|| p.conn().send(now, &data, &mut out));
+        assert!(r.is_ok(), "{n}: {r:?}");
+        assert_eq!(a, 0, "send of {n} bytes");
+        let len = p.client.send(&data, &mut from_client).unwrap();
+        let conn = p.conn.as_mut().unwrap();
+        let (a, got) = allocations(|| {
+            conn.handle_datagram(now, &mut from_client[..len])
+                .map(<[u8]>::len)
+                .sum::<usize>()
+        });
+        assert_eq!(got, n);
+        assert_eq!(a, 0, "receiving {n} bytes");
+        assert_eq!(p.conn().memory_usage(), memory, "{n}");
+    }
+}
+
+#[test]
+fn application_data_of_any_size_does_not_allocate() {
+    let mut p = connected(server_config(), ClientConfig::new());
+    application_data_does_not_allocate(&mut p);
+}
+
+#[cfg(feature = "dtls12")]
+#[test]
+fn dtls12_application_data_of_any_size_does_not_allocate() {
+    let mut p = connected12(server_config(), Client12Config::new());
+    application_data_does_not_allocate(&mut p);
+}

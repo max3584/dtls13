@@ -1694,14 +1694,17 @@ impl Connection12 {
             State::Closed | State::Failed => return Err(Error::Closed),
             _ => return Err(Error::NotEstablished),
         }
-        let space = out.len().min(self.mtu);
-        let max = self.record.max_payload_within(space);
+        // bounded by the protocol (the client's record_size_limit, else
+        // 2^14 bytes; RFC 8449 §4, RFC 5246 §6.2.1), not by the MTU: see
+        // `Connection13::send`
+        let max = self.record.max_payload();
         if data.len() > max {
             return Err(Error::PayloadTooLarge { max });
         }
-        let out = out
-            .get_mut(..space)
-            .ok_or(Error::BufferTooSmall { needed: space })?;
+        let needed = data.len().saturating_add(self.record.overhead());
+        if out.len() < needed {
+            return Err(Error::BufferTooSmall { needed });
+        }
         // DTLS 1.2 has no key update (docs/DESIGN.md §5.8): "the connection
         // is closed before a sequence number or AEAD limit is reached",
         // with KEY_UPDATE_RESERVE sequence numbers left for the

@@ -502,7 +502,8 @@ impl Endpoint for ServerEndpoint {
             let got: Vec<Vec<u8>> = c.handle_datagram(now, d).map(<[u8]>::to_vec).collect();
             for g in &got {
                 if echo {
-                    let mut out = vec![0u8; 2048];
+                    // any record (application data is not limited by the MTU)
+                    let mut out = vec![0u8; dtls13_handshake::MAX_RECORD_LEN];
                     if let Ok(n) = c.send(now, g, &mut out) {
                         out.truncate(n);
                         self.replies.push_back((from, out));

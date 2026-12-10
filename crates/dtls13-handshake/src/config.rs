@@ -42,6 +42,12 @@ pub const DEFAULT_MTU: usize = 1200;
 /// fragment header and some payload.
 pub const MIN_MTU: usize = 128;
 
+/// The longest record [`ServerConnection::send`](crate::ServerConnection::send)
+/// writes, in DTLS 1.3 and DTLS 1.2: 2^14 bytes of data plus the record
+/// overhead, within the 2^14 + 256 of RFC 8446 §5.2. An `out` buffer this
+/// long holds any record; the MTU does not limit application data.
+pub const MAX_RECORD_LEN: usize = dtls13_record::MAX_PLAINTEXT_LEN + 256;
+
 /// How long the server keeps the client's handshake keys (epoch 2) after
 /// the handshake, to acknowledge a retransmitted final flight: twice the
 /// maximum segment lifetime of RFC 793 (2 x 2 minutes), as RFC 9147

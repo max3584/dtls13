@@ -2425,6 +2425,7 @@ impl ServerConnection {
     pub fn handle_timeout(&mut self, now: Instant);
     pub fn poll_event(&mut self) -> Option<Event>;
     /// Seal application data straight into `out` (one datagram). No internal queue.
+    /// Bounded by the protocol, not the MTU (see "Application data and the MTU" below).
     pub fn send(&mut self, now: Instant, data: &[u8], out: &mut [u8]) -> Result<usize, Error>;
     pub fn close(&mut self, now: Instant);              // queues close_notify
     pub fn is_handshaking(&self) -> bool;
@@ -2453,6 +2454,61 @@ Time comes in as `std::time::Instant`. Wall-clock time (certificate validity,
 cookie timestamps) comes from a `TimeProvider` trait object in the
 configuration, defaulting to `SystemTime::now()`; tests and the simulator
 replace it. Randomness comes from the crypto provider.
+
+**Application data and the MTU (as implemented, after M11).** The MTU
+(`with_mtu`, `set_mtu`) governs what `poll_transmit` writes: handshake
+flights are cut into fragments that fit it, and ACKs and alerts are small.
+It does not limit `send`. Application data cannot be fragmented across
+records (RFC 9147 §4.4: "DTLS does not support fragmentation of
+application data"), so one `send` is one record in one datagram, bounded
+by the protocol alone: the client's record_size_limit when it sent one
+(RFC 8449 §4; in DTLS 1.3 the limit includes the content type byte, in
+DTLS 1.2 it covers the plaintext alone), else 2^14 bytes of data (RFC 8446
+§5.1, RFC 5246 §6.2.1), in DTLS 1.3 and DTLS 1.2 alike. A record longer
+than the path MTU leaves as one datagram that IP fragments (or that a
+path with DF set drops): the caller chooses by the length it passes.
+Errors: `PayloadTooLarge { max }` past the protocol limit, and
+`BufferTooSmall { needed }` when `out` cannot hold the record (data plus
+the record overhead); nothing is consumed then. `MAX_RECORD_LEN` (2^14 +
+256) is an `out` long enough for any record.
+
+Until this change `send` also bounded the record by the MTU, so a caller
+forwarding UDP datagrams (rproxy-api) lost every datagram over about 1170
+bytes, or raised the MTU after the handshake and with it the
+connection's scratch buffer (sized to the MTU) to 16 KiB per connection.
+The record is sealed in place into the caller's `out`, as before, so the
+connection keeps no buffer for application data and its memory does not
+depend on the record length: an established connection holds about 2.9
+KiB (DTLS 1.3) or 2.6 KiB (DTLS 1.2) of `memory_usage()` before and after
+sending full 2^14-byte records, against about 18 KiB with the MTU raised
+to 2^14 + 256; `send` and `handle_datagram` allocate nothing for records
+of any length (tests/allocation.rs, tests/app_data.rs, and a simulator
+case with lossy links and a dropping path MTU in tests/simulation.rs). The
+AEAD limits of RFC 9147 §4.5.3 and Appendix B count records and assume
+records of up to 2^14 bytes, so they hold unchanged, and the
+`KEY_UPDATE_RESERVE` rule (§5.8) is applied before sealing as before.
+
+Other stacks do the same. OpenSSL 4.1.1 (`do_dtls1_write` in
+ssl/record/rec_layer_d1.c) refuses a write longer than its
+max_send_fragment (2^14 by default, or the peer's record_size_limit) and
+otherwise writes one record whatever the MTU, which it uses only to
+fragment handshake messages. webrtc-rs `dtls` 0.17 (`DTLSConn::write`)
+makes one record per write, with no length check, and uses its MTU only
+for handshake fragments; it reads datagrams into an 8192-byte buffer, so
+it loses records longer than that. dimpl 0.9 (`send_application_data`)
+also makes one record per call and uses its MTU only to pack records into
+datagrams. Interop (§9.5): OpenSSL's s_client sends and receives records
+far longer than the MTU in both versions (cases `large_records`,
+`dtls12_large_records`, with MTUs of 200 and 400), but OpenSSL 4.1.1's
+DTLS 1.3 receiver refuses a record with the full 2^14 bytes of data with
+record_overflow: `dtls_process_record` (ssl/record/methods/dtls_meth.c)
+compares the decrypted DTLSInnerPlaintext, content type included, with
+2^14 before removing the type, where RFC 8446 §5.4 allows 2^14 + 1 (its
+TLS record layer checks after). So towards OpenSSL in DTLS 1.3 the
+largest record that works carries 2^14 - 1 bytes; the server still
+allows 2^14 as the RFC does. dimpl and webrtc-rs exchange records of up
+to 2^14 bytes with the server both ways (webrtc-rs's receive buffer
+aside).
 
 ### 4.3 How rproxy drives it
 

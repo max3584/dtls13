@@ -8,6 +8,10 @@ the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Added
 
+- `server::MAX_RECORD_LEN`; the crate example and the echo example send
+  application data records of any length up to 2^14 bytes (the MTU no
+  longer limits them).
+
 - The echo example's `--pool-bytes`, `--pool-streaming on|off` and
   `--pool-lifetime` (the three settings of the pending ClientHello pool),
   and it sends the pool's ACKs (`Accept::PendingAck`).

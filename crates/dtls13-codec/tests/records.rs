@@ -391,7 +391,7 @@ fn alert_and_ack_records() {
     );
     assert_eq!(
         format!("{:?}", alert.description),
-        "AlertDescription(DECODE_ERROR)"
+        "AlertDescription(decode_error)"
     );
     assert_eq!(format!("{:?}", odd.description), "AlertDescription(0xff)");
     fails(

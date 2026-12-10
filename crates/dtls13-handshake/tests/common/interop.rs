@@ -425,6 +425,11 @@ pub struct Case {
     /// The pool sends ACKs for gaps in a streamed ClientHello1
     /// (`PoolTuning::ack_requests`), and at least one is expected.
     pub pool_acks: bool,
+    /// After the first echo, records much longer than the MTU both ways:
+    /// 2^14 bytes of text through s_client (which writes 2^14 - 1 bytes a
+    /// record) and a record as long as OpenSSL takes from the server
+    /// (docs/DESIGN.md §4.2).
+    pub large_records: bool,
 }
 
 const BASE: Case = Case {
@@ -448,6 +453,7 @@ const BASE: Case = Case {
     client_cert: false,
     fragmented_hello: false,
     pool_acks: false,
+    large_records: false,
 };
 
 /// Every case, run live by the interop workflow and replayed from its
@@ -943,6 +949,25 @@ pub const CASES: &[Case] = &[
         client_cert: true,
         ..BASE12
     },
+    // application data records much longer than the MTU, both ways (the
+    // server's MTU 200, s_client's 400: the flights are fragmented, the
+    // application data is not): up to 2^14 bytes, one record per datagram,
+    // fragmented by IP on the loopback (docs/DESIGN.md §4.2); OpenSSL
+    // writes its records the same way
+    Case {
+        name: "large_records",
+        mtu: Some(200),
+        client_args: &["-groups", "X25519", "-mtu", "400"],
+        large_records: true,
+        ..BASE
+    },
+    Case {
+        name: "dtls12_large_records",
+        mtu: Some(200),
+        client_args: &["-mtu", "400"],
+        large_records: true,
+        ..BASE12
+    },
 ];
 
 /// A DTLS 1.2 case: `s_client -dtls1_2`, the first DTLS 1.2 suite and
@@ -1233,7 +1258,8 @@ impl ServerSide {
     pub fn apply(&mut self, op: Op) -> Vec<Vec<u8>> {
         assert!(op.is_input() || matches!(op, Op::LostIn(..)), "{op:?}");
         self.log.push(op.clone());
-        let mut out = vec![0u8; 2048];
+        // any record (application data is not limited by the MTU)
+        let mut out = vec![0u8; dtls13_handshake::MAX_RECORD_LEN];
         let mut sent = Vec::new();
         let now = match op {
             Op::In(t, _) | Op::Timeout(t) | Op::Send(t, _) | Op::KeyUpdate(t, _) | Op::Close(t) => {

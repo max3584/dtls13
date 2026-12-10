@@ -476,3 +476,41 @@ fn server_dtls12_only() {
     };
     ok(WebrtcCase::new(server), AES128, NamedGroup::X25519);
 }
+
+// ------------------------------------------------------------ record sizes
+
+/// Records longer than the MTU both ways: webrtc-rs writes one record per
+/// `write` whatever its MTU (the MTU only cuts its handshake messages), up
+/// to 2^14 bytes, and our server sends its echoes the same way. The echoes
+/// that do not fit webrtc-rs's 8192-byte receive buffer are lost on its
+/// side (`WEBRTC_RECEIVE_BUFFER`), so only those are not waited for.
+#[test]
+fn large_records() {
+    use dtls13_interop::webrtc_peer::fits_webrtc;
+    let sizes = [399usize, 1200, 4000, 8000, 8155, 16383, 1 << 14];
+    let extra: Vec<Vec<u8>> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| (0..n).map(|j| (i * 13 + j) as u8).collect())
+        .collect();
+    let server = ServerOptions {
+        mtu: Some(400),
+        ..ServerOptions::default()
+    };
+    let o = ok(
+        with(server, |c| {
+            c.mtu = 400;
+            c.extra = extra.clone();
+        }),
+        AES128,
+        NamedGroup::X25519,
+    );
+    for e in &extra {
+        assert!(o.udp.server.received.contains(e), "{} bytes", e.len());
+        if fits_webrtc(e.len()) {
+            assert!(o.received.contains(e), "echo of {} bytes", e.len());
+        }
+    }
+    assert!(o.udp.server.max_datagram_in > 1 << 14);
+    assert!(fits_webrtc(8155) && !fits_webrtc(8156));
+}

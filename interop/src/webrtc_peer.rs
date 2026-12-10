@@ -39,6 +39,22 @@ pub struct WebrtcCase {
     pub flight_interval: Duration,
     /// How long the handshake may take.
     pub handshake_limit: Duration,
+    /// More application data the client writes after [`PING`] (one record
+    /// each, whatever the MTU); the case waits for the echoes of those
+    /// that fit webrtc-rs's receive buffer ([`WEBRTC_RECEIVE_BUFFER`]).
+    pub extra: Vec<Vec<u8>>,
+}
+
+/// webrtc-rs `dtls` 0.17 reads each datagram into a buffer of 8192 bytes
+/// (`INBOUND_BUFFER_SIZE` in its `conn` module): a longer datagram is cut
+/// short and its record fails authentication there. Its writes are not
+/// limited this way (one record of up to 2^14 bytes per `write`).
+pub const WEBRTC_RECEIVE_BUFFER: usize = 8192;
+
+/// Whether a record with `len` bytes of data from our server fits
+/// [`WEBRTC_RECEIVE_BUFFER`] (header 13, explicit nonce 8, tag 16).
+pub fn fits_webrtc(len: usize) -> bool {
+    len + 13 + 8 + 16 <= WEBRTC_RECEIVE_BUFFER
 }
 
 impl WebrtcCase {
@@ -54,6 +70,7 @@ impl WebrtcCase {
             mtu: 0,
             flight_interval: Duration::ZERO,
             handshake_limit: Duration::from_secs(30),
+            extra: Vec::new(),
         }
     }
 }
@@ -131,6 +148,7 @@ pub fn run(case: WebrtcCase) -> WebrtcOutcome {
         mtu,
         flight_interval,
         handshake_limit,
+        extra,
     } = case;
     let server = UdpServer::spawn(&options, loss);
     let addr = server.addr;
@@ -154,7 +172,7 @@ pub fn run(case: WebrtcCase) -> WebrtcOutcome {
         ..Config::default()
     };
     let (handshake, handshake_time, received, exporter) =
-        rt.block_on(client(addr, config, handshake_limit));
+        rt.block_on(client(addr, config, handshake_limit, &extra));
     rt.shutdown_timeout(Duration::from_secs(1));
     WebrtcOutcome {
         handshake,
@@ -169,6 +187,7 @@ async fn client(
     addr: SocketAddr,
     config: Config,
     limit: Duration,
+    extra: &[Vec<u8>],
 ) -> (Result<(), String>, Duration, Vec<Vec<u8>>, Option<Vec<u8>>) {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
@@ -195,9 +214,20 @@ async fn client(
     let handshake_time = start.elapsed();
     let mut received = Vec::new();
     conn.write(PING, None).await.expect("write");
-    let mut buf = vec![0u8; 2048];
+    for d in extra {
+        conn.write(d, None).await.expect("write");
+    }
+    let mut buf = vec![0u8; 1 << 14];
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !(received.iter().any(|d: &Vec<u8>| d == PING) && received.iter().any(|d| d == GREETING))
+    let echoed = |received: &[Vec<u8>]| {
+        extra
+            .iter()
+            .filter(|e| fits_webrtc(e.len()))
+            .all(|e| received.contains(e))
+    };
+    while !(received.iter().any(|d: &Vec<u8>| d == PING)
+        && received.iter().any(|d| d == GREETING)
+        && echoed(&received))
     {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {

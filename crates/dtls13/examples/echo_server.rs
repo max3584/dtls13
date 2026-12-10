@@ -49,7 +49,8 @@ use dtls13::cert::{CertifiedKey, ClientCertVerifier, WebPkiClientVerifier};
 use dtls13::cookie::{CookieConfig, CookieKeys, CookieSecret, UnixTime};
 use dtls13::crypto::{CryptoProvider, PrivateKeyDer};
 use dtls13::server::{
-    Accept, Acceptor, CookiePolicy, Event, PoolConfig, Route, ServerConfig, ServerConnection,
+    Accept, Acceptor, CookiePolicy, Event, MAX_RECORD_LEN, PoolConfig, Route, ServerConfig,
+    ServerConnection,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -209,7 +210,8 @@ fn main() -> Result<()> {
         acceptor: Acceptor::with_config(config, policy).with_pool_config(args.pool)?,
         conns: HashMap::new(),
         max_connections: args.max_connections,
-        out: vec![0; 2048],
+        // any record `send` writes (application data is not limited by the MTU)
+        out: vec![0; MAX_RECORD_LEN],
     };
     eprintln!("listening on {}", server.socket.local_addr()?);
     server.run()

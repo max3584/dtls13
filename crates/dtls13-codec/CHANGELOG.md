@@ -11,6 +11,16 @@ are listed under "Changed", not only "Added", because code matching on
 
 ## Unreleased
 
+### Changed
+
+- `name()` (and so `Debug`) of the code points gives the names of the
+  IANA TLS registries: `X25519MLKEM768`, `SecP256r1MLKEM768`,
+  `key_share`, `close_notify`, `ACK`, `extended_main_secret` (was the
+  Rust constant's name, such as `X25519_MLKEM768` or `KEY_SHARE`). The
+  `_RESERVED` suffix the registry gives the values TLS 1.3 no longer uses
+  is left out (`hello_verify_request`); `ProtocolVersion` and
+  `AlertLevel`, which have no registry, give `DTLS 1.2` and `fatal`.
+
 ### Added
 
 - `CipherSuite::TLS_FALLBACK_SCSV` (RFC 7507), for the DTLS 1.2 server's

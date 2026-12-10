@@ -47,7 +47,9 @@
 //! use dtls13::cert::pki_types::CertificateDer;
 //! use dtls13::cookie::{CookieConfig, CookieKeys, CookieSecret, UnixTime};
 //! use dtls13::crypto::PrivateKeyDer;
-//! use dtls13::server::{Accept, Acceptor, CookiePolicy, Event, Route, ServerConfig, ServerConnection};
+//! use dtls13::server::{
+//!     Accept, Acceptor, CookiePolicy, Event, MAX_RECORD_LEN, Route, ServerConfig, ServerConnection,
+//! };
 //!
 //! let provider = dtls13::crypto::aws_lc_rs::provider();
 //! // the server's chain (leaf first) and its PKCS #8 key, in DER
@@ -77,7 +79,9 @@
 //! // that went away): it must not stop the server
 //! let send = |data: &[u8], peer: SocketAddr| socket.send_to(data, peer).is_ok();
 //! let mut conns: HashMap<SocketAddr, Box<ServerConnection>> = HashMap::new();
-//! let (mut buf, mut out) = (vec![0u8; 65536], vec![0u8; 2048]);
+//! // `out` holds any record `send` writes: application data is limited by
+//! // the protocol (2^14 bytes), not by the MTU
+//! let (mut buf, mut out) = (vec![0u8; 65536], vec![0u8; MAX_RECORD_LEN]);
 //! loop {
 //!     // sleep until a datagram comes or the earliest timer is due
 //!     let next = conns.values().filter_map(|c| c.poll_timeout()).min();

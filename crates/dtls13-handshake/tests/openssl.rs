@@ -165,7 +165,41 @@ enum Phase {
     Echo1,
     KeyUpdate,
     Echo2,
+    /// Long records both ways (`Case::large_records`).
+    Large,
     Done,
+}
+
+/// The longest record OpenSSL 4.1.1 accepts: in DTLS 1.3 it compares the
+/// decrypted DTLSInnerPlaintext, content type byte included, with 2^14
+/// before it removes that byte (`dtls_process_record` in
+/// ssl/record/methods/dtls_meth.c; its TLS record layer checks after), so
+/// a record with the full 2^14 bytes of data that RFC 8446 §5.4 allows
+/// (2^14 + 1 with the type) ends the connection with record_overflow.
+/// DTLS 1.2 takes 2^14.
+fn openssl_max_data(case: &Case) -> usize {
+    match case.version {
+        dtls13_codec::DtlsVersion::Dtls12 => 1 << 14,
+        _ => (1 << 14) - 1,
+    }
+}
+
+/// The text s_client writes in `Phase::Large` (newline included; s_client
+/// writes what it reads from stdin, at most 2^14 - 1 bytes a record), and
+/// the record the server sends: as long as the client takes.
+fn large_payloads(case: &Case) -> (Vec<u8>, Vec<u8>) {
+    let text = |n: usize, seed: u8| -> Vec<u8> {
+        let mut v: Vec<u8> = (0..n - 1)
+            .map(|i| b'a' + ((i + usize::from(seed)) % 26) as u8)
+            .collect();
+        v.push(b'\n');
+        v
+    };
+    (text(1 << 14, 0), text(openssl_max_data(case), 5))
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 fn has_key_update(events: &[Event], dir: KeyUpdateDirection) -> bool {
@@ -256,6 +290,29 @@ fn run(name: &str) {
             s.sent(d, lost);
         }
     };
+    // after the echoes: the long records of `Case::large_records`, or done
+    let start_large = |case: &Case,
+                       s: &mut ServerSide,
+                       stdin: &mut std::process::ChildStdin,
+                       loss: &mut Loss,
+                       to,
+                       mark: &mut usize| {
+        if !case.large_records {
+            return Phase::Done;
+        }
+        let (line, record) = large_payloads(case);
+        *mark = s.received.len();
+        stdin.write_all(&line).unwrap();
+        stdin.flush().unwrap();
+        let out = s.apply(Op::Send(s.offset(Instant::now()), record));
+        assert!(
+            out.iter().any(|d| d.len() > openssl_max_data(case)),
+            "no full-size record"
+        );
+        send(s, out, loss, to);
+        Phase::Large
+    };
+    let mut large_mark = 0;
     let rsock = socket.try_clone().unwrap();
     while phase != Phase::Done {
         assert!(
@@ -301,6 +358,11 @@ fn run(name: &str) {
         while echoed < s.received.len() {
             let data = s.received[echoed].clone();
             echoed += 1;
+            // the long text is not echoed: the server's own long record
+            // goes the other way (and keeps the recording small)
+            if phase == Phase::Large {
+                continue;
+            }
             let out = s.apply(Op::Send(s.offset(Instant::now()), data));
             send(&mut s, out, &mut loss, to);
         }
@@ -313,7 +375,9 @@ fn run(name: &str) {
                 last_ping = Instant::now();
             }
             Phase::Echo1 if got(&s, "ping 1\n") => match case.key_updates {
-                KeyUpdates::None => phase = Phase::Done,
+                KeyUpdates::None => {
+                    phase = start_large(case, &mut s, &mut stdin, &mut loss, to, &mut large_mark)
+                }
                 KeyUpdates::Server => {
                     let out = s.apply(Op::KeyUpdate(s.offset(Instant::now()), true));
                     send(&mut s, out, &mut loss, to);
@@ -360,6 +424,21 @@ fn run(name: &str) {
                     && has_key_update(&s.events, KeyUpdateDirection::Sending)
                     && has_key_update(&s.events, KeyUpdateDirection::Receiving) =>
             {
+                phase = start_large(case, &mut s, &mut stdin, &mut loss, to, &mut large_mark)
+            }
+            // the long line arrived (in one record or a few, as s_client
+            // read it) and s_client printed the server's 2^14-byte record
+            Phase::Large
+                if s.received[large_mark..].concat() == large_payloads(case).0
+                    && contains(&stdout.lock().unwrap(), &large_payloads(case).1) =>
+            {
+                eprintln!(
+                    "{name}: records from s_client {:?} bytes long",
+                    s.received[large_mark..]
+                        .iter()
+                        .map(Vec::len)
+                        .collect::<Vec<_>>()
+                );
                 phase = Phase::Done
             }
             // application data is not retransmitted: with loss, write
@@ -524,4 +603,6 @@ cases!(
     dtls12_lost_flight5,
     dtls12_lost_flight6,
     dtls12_loss,
+    large_records,
+    dtls12_large_records,
 );

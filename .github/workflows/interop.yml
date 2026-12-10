@@ -12,9 +12,11 @@ name: Interop
 #   per case (each group, X25519MLKEM768 with fragmented ClientHellos on a
 #   1500-byte path and lost fragments, each server key type and suite, the
 #   HelloRetryRequest paths to and from the hybrid group, no cookie,
-#   client certificates, KeyUpdate both ways, small MTUs, lost datagrams;
+#   client certificates, KeyUpdate both ways, small MTUs, lost datagrams,
+#   application data records far longer than the MTU both ways;
 #   and the DTLS 1.2 cases: the HelloVerifyRequest, each group, key type
-#   and suite, client certificates, small MTUs, each flight lost),
+#   and suite, client certificates, small MTUs, each flight lost, long
+#   records),
 #   `openssl s_client -dtls1_3` and `-dtls1_2` against
 #   the server over UDP on the loopback. Each run is recorded and replayed
 #   at once; the recordings are uploaded as the artifact
@@ -31,7 +33,9 @@ name: Interop
 # 1.2 clients of dimpl 0.9 (in memory, on a virtual clock) and webrtc-rs
 # `dtls` 0.17 (over UDP on the loopback) against the server, each suite,
 # group and key type, the HelloVerifyRequest, client certificates, small
-# MTUs, lost flights and random loss, exporters and close_notify.
+# MTUs, lost flights and random loss, exporters and close_notify, and
+# application data records of up to 2^14 bytes over small MTUs (dimpl in
+# DTLS 1.3 too).
 on:
   push:
     branches: [main]
@@ -227,7 +231,7 @@ jobs:
             }
           done
           [ "$(grep -c 'handshake complete' "$log")" = 3 ]
-          [ "$(grep -c 'handshake complete: .*X25519_MLKEM768' "$log")" = 3 ]
+          [ "$(grep -c 'handshake complete: .*X25519MLKEM768' "$log")" = 3 ]
 
   rust-peers:
     runs-on: ubuntu-24.04
