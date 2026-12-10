@@ -773,3 +773,115 @@ fn key_updates_over_bad_networks() {
         failures.join("\n")
     );
 }
+
+/// Application data of every size up to 2^14 over a lossy, duplicating,
+/// reordering network, echoed by the server: what arrives is intact, in
+/// one record per datagram, and the connection's memory does not grow
+/// (docs/DESIGN.md §4.2). `path_mtu`: a link that drops datagrams over it
+/// (no IP fragmentation), which loses the large records but nothing else.
+fn run_app_data_seed(seed: u64, path_mtu: Option<usize>) -> Result<(), String> {
+    let mut r = Rng::new(seed ^ 0x4144);
+    let loss = [0.0, 0.1, 0.3][r.below(3) as usize];
+    let mut sim = Sim::new(seed, 2);
+    let mut link = LinkConfig::default()
+        .with_loss(loss)
+        .with_duplicate(0.1)
+        .with_delay(Duration::from_millis(10))
+        .with_jitter(Duration::from_millis([0, 40][r.below(2) as usize]));
+    if let Some(m) = path_mtu {
+        link = link.with_mtu(m);
+    }
+    sim.set_links(0, 1, link);
+    let mut server = server_for(&sim, 1200);
+    let mut client = client_for(1200);
+    let sizes = [0usize, 100, 1171, 1200, 4000, 8000, 16383, 1 << 14];
+    let payload = |n: usize, i: usize| -> Vec<u8> { (0..n).map(|j| (i * 7 + j) as u8).collect() };
+    let mut queued = false;
+    let mut memory = None;
+    while sim.elapsed() < Duration::from_secs(600) {
+        if let Some(e) = server.failure(1) {
+            return Err(format!("server failed {e:?}"));
+        }
+        if server.complete(1) && client.client.is_done() && !queued {
+            queued = true;
+            memory = server.conns.get(&1).map(|c| c.memory_usage());
+            for (i, &n) in sizes.iter().enumerate() {
+                client.to_send.push_back(payload(n, i));
+            }
+        }
+        let mut eps: [&mut dyn Endpoint; 2] = [&mut server, &mut client];
+        if !sim.step(&mut eps) {
+            if queued && client.to_send.is_empty() {
+                break;
+            }
+            let t = sim.elapsed() + Duration::from_millis(100);
+            sim.advance_to(t);
+        }
+    }
+    if !queued {
+        return Err(format!("loss {loss}: no handshake"));
+    }
+    let sent: Vec<Vec<u8>> = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| payload(n, i))
+        .collect();
+    let got = server.received.get(&1).cloned().unwrap_or_default();
+    for g in &got {
+        if !sent.contains(g) {
+            return Err(format!(
+                "loss {loss}: a payload of {} bytes changed",
+                g.len()
+            ));
+        }
+    }
+    for g in &client.client.received {
+        if !sent.contains(g) {
+            return Err(format!("loss {loss}: an echo of {} bytes changed", g.len()));
+        }
+    }
+    let fits = |d: &Vec<u8>| path_mtu.is_none_or(|m| d.len() + 64 <= m);
+    if loss == 0.0 {
+        // nothing lost: every payload that fits the path arrives, and its
+        // echo (but for 2^14 bytes: the client announced no
+        // record_size_limit, so the server sends at most 2^14 - 1)
+        for d in sent.iter().filter(|d| fits(d)) {
+            let echoed = d.len() < 1 << 14;
+            if !got.contains(d) || (echoed && !client.client.received.contains(d)) {
+                return Err(format!("{} bytes not delivered", d.len()));
+            }
+        }
+    }
+    if path_mtu.is_some() && got.iter().any(|d| !fits(d)) {
+        return Err("a record over the path MTU arrived".into());
+    }
+    let now = server.conns.get(&1).map(|c| c.memory_usage());
+    // (pending ACKs drained since then may make it smaller)
+    if now > memory {
+        return Err(format!("memory grew: {memory:?} -> {now:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn application_data_up_to_2_14_over_bad_networks() {
+    let n: u64 = std::env::var("SIM_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(100, |n: u64| n / 10);
+    let failures: Vec<String> = (0..n)
+        .flat_map(|seed| [(seed, None), (seed, Some(1500))])
+        .filter_map(|(seed, mtu)| {
+            run_app_data_seed(seed, mtu)
+                .err()
+                .map(|e| format!("seed {seed}, path MTU {mtu:?}: {e}"))
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "{} of {}:\n{}",
+        failures.len(),
+        2 * n,
+        failures.join("\n")
+    );
+}

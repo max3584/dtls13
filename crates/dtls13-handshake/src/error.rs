@@ -79,8 +79,9 @@ pub enum Error {
     Closed,
     /// The handshake is not complete yet.
     NotEstablished,
-    /// `send`: the data does not fit in one record of one datagram;
-    /// `max` bytes do.
+    /// `send`: the data does not fit in one record (the peer's
+    /// record_size_limit, or 2^14 bytes, 2^14 - 1 in DTLS 1.3); `max`
+    /// bytes do.
     PayloadTooLarge {
         /// The longest payload that fits.
         max: usize,

@@ -111,8 +111,8 @@ pub use acceptor::{
 pub use config::{
     DEFAULT_CIPHER_SUITES, DEFAULT_DTLS12_CIPHER_SUITES, DEFAULT_FINAL_FLIGHT_LINGER,
     DEFAULT_GROUPS, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_KEY_UPDATE_ANSWER_INTERVAL, DEFAULT_MTU,
-    DEFAULT_OLD_EPOCH_LINGER, DEFAULT_VERSIONS, Limits, MIN_MTU, ServerConfig, ServerConfigBuilder,
-    SystemTimeProvider, TimeProvider,
+    DEFAULT_OLD_EPOCH_LINGER, DEFAULT_VERSIONS, Limits, MAX_RECORD_LEN, MIN_MTU, ServerConfig,
+    ServerConfigBuilder, SystemTimeProvider, TimeProvider,
 };
 pub use connection::ServerConnection;
 pub use error::{Disposition, Error};

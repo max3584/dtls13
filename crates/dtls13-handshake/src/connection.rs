@@ -131,7 +131,9 @@ impl ServerConnection {
         each!(&self.inner, c => c.stats())
     }
 
-    /// The largest datagram [`poll_transmit`](Self::poll_transmit) writes.
+    /// The largest datagram [`poll_transmit`](Self::poll_transmit) writes
+    /// (handshake flights, ACKs, alerts). It does not limit
+    /// [`send`](Self::send), whose records are bounded by the protocol.
     pub fn mtu(&self) -> usize {
         each!(&self.inner, c => c.mtu())
     }
@@ -237,7 +239,21 @@ impl ServerConnection {
 
     /// Seals `data` as one application data record into `out` (one
     /// datagram) and returns its length. No internal queue: the record is
-    /// in `out` when this returns.
+    /// in `out` when this returns, and the connection keeps no buffer for
+    /// it.
+    ///
+    /// The record is limited by the protocol, not by the
+    /// [`mtu`](Self::mtu): up to the client's record_size_limit when it
+    /// sent one (RFC 8449 §4), else 2^14 bytes of data in DTLS 1.2 (RFC
+    /// 5246 §6.2.1) and 2^14 - 1 in DTLS 1.3: one less than RFC 8446 §5.4
+    /// allows, because OpenSSL refuses a DTLS 1.3 record with the full
+    /// 2^14 (docs/DESIGN.md §9.5); a client that announces a
+    /// record_size_limit of 2^14 + 1 gets 2^14. Application data is
+    /// never split across records (RFC 9147 §4.4), so a record longer than
+    /// the path MTU leaves as one datagram that IP fragments; keep `data`
+    /// small enough for the path when that matters. The MTU governs the
+    /// handshake flights, ACKs and alerts that
+    /// [`poll_transmit`](Self::poll_transmit) writes.
     ///
     /// # Errors
     ///
@@ -245,8 +261,11 @@ impl ServerConnection {
     /// [`Error::Closed`] after it ended (a DTLS 1.2 connection also closes
     /// itself, with a close_notify, when its sending keys reach their
     /// limit, which it has no KeyUpdate to renew; docs/DESIGN.md §5.8);
-    /// [`Error::PayloadTooLarge`] when `data` does not fit in one record of
-    /// one datagram (the MTU, `out`, the client's record_size_limit);
+    /// [`Error::PayloadTooLarge`] when `data` does not fit in one record
+    /// (the client's record_size_limit, or 2^14 bytes; 2^14 - 1 in DTLS
+    /// 1.3);
+    /// [`Error::BufferTooSmall`] when `out` cannot hold the record (`data`
+    /// plus the record overhead); nothing is consumed then;
     /// [`Error::KeysExhausted`] (DTLS 1.3) when the sending keys reached
     /// their limit and the KeyUpdate that renews them is not acknowledged
     /// yet; a fatal record error ends the connection.

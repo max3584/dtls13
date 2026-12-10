@@ -675,10 +675,59 @@ fn grease_values() {
 fn debug_names() {
     assert_eq!(
         format!("{:?}", NamedGroup::X25519_MLKEM768),
-        "NamedGroup(X25519_MLKEM768)"
+        "NamedGroup(X25519MLKEM768)"
     );
     assert_eq!(format!("{:?}", NamedGroup(0x0a0a)), "NamedGroup(0xa0a)");
-    assert_eq!(ExtensionType::KEY_SHARE.name(), Some("KEY_SHARE"));
+    assert_eq!(ExtensionType::KEY_SHARE.name(), Some("key_share"));
     assert_eq!(ProtocolVersion::DTLS1_3.0, 0xfefc);
     assert_eq!(ContentType::ACK.0, 26);
+}
+
+#[test]
+fn names_are_the_iana_names() {
+    // the TLS registries at https://www.iana.org/assignments/tls-parameters
+    // and tls-extensiontype-values (checked 2026-12), with the `_RESERVED`
+    // suffix of the values TLS 1.3 no longer uses left out
+    let groups = [
+        (NamedGroup::SECP256R1, "secp256r1"),
+        (NamedGroup::SECP384R1, "secp384r1"),
+        (NamedGroup::SECP521R1, "secp521r1"),
+        (NamedGroup::X25519, "x25519"),
+        (NamedGroup::X448, "x448"),
+        (NamedGroup::SECP256R1_MLKEM768, "SecP256r1MLKEM768"),
+        (NamedGroup::X25519_MLKEM768, "X25519MLKEM768"),
+        (NamedGroup::SECP384R1_MLKEM1024, "SecP384r1MLKEM1024"),
+    ];
+    for (g, name) in groups {
+        assert_eq!(g.name(), Some(name));
+    }
+    assert_eq!(ContentType::ACK.name(), Some("ACK"));
+    assert_eq!(ContentType::TLS12_CID.name(), Some("tls12_cid"));
+    assert_eq!(
+        HandshakeType::HELLO_VERIFY_REQUEST.name(),
+        Some("hello_verify_request")
+    );
+    assert_eq!(HandshakeType::MESSAGE_HASH.name(), Some("message_hash"));
+    assert_eq!(
+        AlertDescription::NO_APPLICATION_PROTOCOL.name(),
+        Some("no_application_protocol")
+    );
+    assert_eq!(
+        CipherSuite::TLS_AES_128_GCM_SHA256.name(),
+        Some("TLS_AES_128_GCM_SHA256")
+    );
+    assert_eq!(
+        SignatureScheme::ECDSA_SECP256R1_SHA256.name(),
+        Some("ecdsa_secp256r1_sha256")
+    );
+    assert_eq!(
+        ExtensionType::ALPN.name(),
+        Some("application_layer_protocol_negotiation")
+    );
+    assert_eq!(
+        ExtensionType::EXTENDED_MASTER_SECRET.name(),
+        Some("extended_main_secret")
+    );
+    assert_eq!(ProtocolVersion::DTLS1_2.name(), Some("DTLS 1.2"));
+    assert_eq!(AlertLevel::FATAL.name(), Some("fatal"));
 }

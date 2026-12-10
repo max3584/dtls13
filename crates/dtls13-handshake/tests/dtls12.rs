@@ -631,7 +631,7 @@ fn extended_master_secret_is_required() {
     assert_eq!(
         p.client.failure(),
         Some((
-            "received AlertDescription(HANDSHAKE_FAILURE)",
+            "received AlertDescription(handshake_failure)",
             Some(AlertDescription::HANDSHAKE_FAILURE),
             true
         ))

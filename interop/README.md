@@ -34,6 +34,12 @@ networks (chosen and seeded random loss).
   negotiate.
 - webrtc-rs has no AES-256-GCM among our suites and always sends
   supported_groups P-256, X25519, P-384.
+- Both write one application data record per call whatever their MTU
+  (which only shapes their handshake flights), as the server does, so
+  records of up to 2^14 bytes go both ways (`large_records*`). webrtc-rs
+  reads each datagram into an 8192-byte buffer (`INBOUND_BUFFER_SIZE`),
+  so it loses records longer than that; the test waits only for the
+  echoes that fit.
 - **webrtc-rs 0.17.3 misparses a record that holds a partial handshake
   fragment followed by another fragment**: `FragmentBuffer::push`
   (`src/fragment_buffer/mod.rs`) ends each fragment at the handshake

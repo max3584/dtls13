@@ -38,7 +38,13 @@ client's certificate flight fragmented); chosen lost datagrams (the
 server's whole flight, its datagram with the ServerHello alone, the
 client's final flight, the server's ACK of it with the NewSessionTicket,
 the server's KeyUpdate) and random loss. Every server here sends the
-empty NewSessionTicket (the default).
+empty NewSessionTicket (the default). Two more, `large_records` (DTLS
+1.3) and `dtls12_large_records`, were recorded on 2026-12-10: application
+data records far longer than the MTU both ways (2^14 bytes of text that
+s_client writes as records of 16383 and 1 bytes, and one record from the
+server with as much data as OpenSSL takes: 2^14 bytes in DTLS 1.2, 2^14 -
+1 in DTLS 1.3, see `openssl_max_data` in `tests/openssl.rs`), with the
+server's MTU 200 and s_client's 400.
 
 ## What a file holds
 
@@ -55,7 +61,7 @@ start, and everything that came out, in order.
 | `in t hex` | A datagram from the client, given to the server at `t` |
 | `lost-in t hex` | A datagram from the client that the test dropped |
 | `timeout t` | `handle_timeout` |
-| `send t hex` | `send` of this application data (the echo) |
+| `send t hex` | `send` of this application data (the echo, or the long record of the `large_records` cases) |
 | `key-update t 0/1` | `key_update`, with `request_peer` |
 | `close t` | `close` |
 | `out hex` | A datagram the server sent |

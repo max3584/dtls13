@@ -41,6 +41,10 @@ pub struct DimplCase {
     pub server_closes: bool,
     /// Give up after this much virtual time.
     pub limit: Duration,
+    /// More application data the client sends after [`PING`], each in one
+    /// record whatever its length (MTU or not); the case waits for each
+    /// to arrive and come back.
+    pub extra: Vec<Vec<u8>>,
 }
 
 impl DimplCase {
@@ -55,6 +59,7 @@ impl DimplCase {
             loss: Loss::none(),
             server_closes: false,
             limit: Duration::from_secs(120),
+            extra: Vec::new(),
         }
     }
 }
@@ -116,6 +121,7 @@ pub fn run(case: DimplCase) -> DimplOutcome {
         mut loss,
         server_closes,
         limit,
+        extra,
     } = case;
     let addr: SocketAddr = CLIENT.parse().expect("address");
     let start = Instant::now();
@@ -179,11 +185,20 @@ pub fn run(case: DimplCase) -> DimplOutcome {
                 fail(&mut out, e);
                 break;
             }
+            for d in &extra {
+                if let Err(e) = client.send_application_data(d) {
+                    fail(&mut out, e);
+                    break 'run;
+                }
+            }
             continue;
         }
         let done = out.received.iter().any(|d| d == PING)
             && out.received.iter().any(|d| d == GREETING)
-            && server.obs.received.iter().any(|d| d == PING);
+            && server.obs.received.iter().any(|d| d == PING)
+            && extra
+                .iter()
+                .all(|e| out.received.contains(e) && server.obs.received.contains(e));
         if done && !closing {
             closing = true;
             if server_closes {

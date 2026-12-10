@@ -36,6 +36,11 @@ use crate::hello::{self, Hello};
 use crate::own_hello::{HelloSeen, OwnHello};
 use crate::wire;
 
+/// The longest DTLSInnerPlaintext sent to a client that announced no
+/// record_size_limit: 2^14 (2^14 - 1 bytes of data), see
+/// `Connection13::accept`.
+const NO_LIMIT_INNER_PLAINTEXT: u16 = dtls13_record::MAX_PLAINTEXT_LEN as u16;
+
 /// Sequence numbers at the end of an epoch that `send` leaves for the
 /// KeyUpdate's retransmissions and ACKs (see `ServerConnection::send`).
 pub const KEY_UPDATE_RESERVE: u64 = 32;
@@ -359,8 +364,14 @@ fn encrypted_extensions_body(
     }
     if hello.record_size_limit.is_some() {
         // RFC 8449 §4: an endpoint that receives the extension sends
-        // its own
-        ee_items.push(Extension::RecordSizeLimit(config.record_size_limit));
+        // its own, at most 2^14 + 1 in TLS 1.3 ("MUST NOT send a value
+        // higher than the protocol-defined maximum record size"); the
+        // record layer applies the same bound to what it accepts
+        ee_items.push(Extension::RecordSizeLimit(
+            config
+                .record_size_limit
+                .min(dtls13_record::MAX_INNER_PLAINTEXT_LEN as u16),
+        ));
     }
     encode(&EncryptedExtensions {
         extensions: Extensions::new(&ee_items),
@@ -544,6 +555,16 @@ impl Connection13 {
                 .map_err(record_error)?;
             record
                 .set_local_record_size_limit(config.record_size_limit)
+                .map_err(record_error)?;
+        } else {
+            // A client that announced no record_size_limit gets records of
+            // at most 2^14 - 1 bytes of data (DTLSInnerPlaintext of 2^14),
+            // one less than RFC 8446 §5.4 allows: OpenSSL (4.1.1 and its
+            // master as of 2026-12) refuses the full 2^14 + 1 in DTLS 1.3
+            // with record_overflow (docs/DESIGN.md §4.2 and §9.5). A client
+            // that announces 2^14 + 1 says it takes them.
+            record
+                .set_peer_record_size_limit(NO_LIMIT_INNER_PLAINTEXT)
                 .map_err(record_error)?;
         }
         // The ServerHello record takes the ClientHello's record number, as
@@ -2044,8 +2065,9 @@ impl Connection13 {
     ///
     /// [`Error::NotEstablished`] before the handshake is complete;
     /// [`Error::Closed`] after it ended; [`Error::PayloadTooLarge`] when
-    /// `data` does not fit in one record of one datagram (the MTU, `out`,
-    /// the client's record_size_limit); [`Error::KeysExhausted`] when the
+    /// `data` does not fit in one record (the client's record_size_limit,
+    /// or 2^14 - 1 bytes; not the MTU); [`Error::BufferTooSmall`] when `out`
+    /// cannot hold the record; [`Error::KeysExhausted`] when the
     /// sending keys reached their limit; a fatal record error ends the
     /// connection.
     pub fn send(&mut self, now: Instant, data: &[u8], out: &mut [u8]) -> Result<usize, Error> {
@@ -2061,14 +2083,22 @@ impl Connection13 {
             .current_write_epoch()
             .ok_or(Error::Internal("no write epoch"))?;
         let opts = SealOptions::default();
-        let space = out.len().min(self.mtu);
-        let max = self.record.max_payload_within(space, &opts);
+        // The record is bounded by the protocol (the client's
+        // record_size_limit, else 2^14 - 1 bytes of data, see
+        // `NO_LIMIT_INNER_PLAINTEXT`; RFC 8449 §4, RFC 8446 §5.1), not by
+        // the MTU: application data cannot be fragmented
+        // across records (RFC 9147 §4.4), so a record longer than the path
+        // MTU is the caller's choice and is fragmented by IP
+        // (docs/DESIGN.md §4.2). It is sealed straight into `out`; the
+        // connection keeps no buffer for it.
+        let max = self.record.max_payload(&opts);
         if data.len() > max {
             return Err(Error::PayloadTooLarge { max });
         }
-        let out = out
-            .get_mut(..space)
-            .ok_or(Error::BufferTooSmall { needed: space })?;
+        let needed = data.len().saturating_add(self.record.overhead(&opts));
+        if out.len() < needed {
+            return Err(Error::BufferTooSmall { needed });
+        }
         // The last KEY_UPDATE_RESERVE sequence numbers of an epoch are kept
         // for the KeyUpdate's retransmissions and the ACKs owed while it is
         // unacknowledged (RFC 9147 §8: the new keys wait for its ACK), so
