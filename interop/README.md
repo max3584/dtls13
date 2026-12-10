@@ -1,0 +1,47 @@
+# Interop tests against Rust DTLS peers
+
+The dtls13 server (the facade, default features) against the DTLS 1.2
+clients of two Rust implementations (docs/DESIGN.md §9.5, "As done in
+M11"). OpenSSL's cases are in `crates/dtls13-handshake/tests/openssl.rs`.
+
+This is a workspace of its own, excluded from the main one: dimpl 0.9
+needs Rust 1.89, above the library's MSRV (1.88), and the peers'
+dependencies (tokio, ring, rustls) should not reach the main workspace's
+MSRV job or its cargo-deny check. The `rust-peers` job of
+`.github/workflows/interop.yml` runs it:
+
+```sh
+cd interop
+cargo test --locked
+```
+
+| Test | Peer | How |
+|---|---|---|
+| `tests/dimpl.rs` | dimpl 0.9 (MIT OR Apache-2.0), DTLS 1.2 and its dual-version mode | sans-I/O, in memory on a virtual clock (`src/dimpl_peer.rs`) |
+| `tests/webrtc.rs` | webrtc-rs `dtls` 0.17 (MIT OR Apache-2.0), the client rproxy-api's DTLS code uses | over UDP on the loopback, the server in its own thread (`src/udp.rs`, `src/webrtc_peer.rs`) |
+
+Each case runs the cookie exchange, the handshake, data both ways and
+close_notify, and checks what was negotiated on both sides (suite, group,
+version, the downgrade sentinel, the client's certificate, the DTLS-SRTP
+exporter where the peer has one). `src/lib.rs` is the server side and the
+networks (chosen and seeded random loss).
+
+## What the peers do differently
+
+- dimpl verifies ECDSA P-256 and P-384 signatures only: against the
+  Ed25519 key it is refused cleanly. It exports keying material only as
+  DTLS-SRTP keys after a negotiated use_srtp, which the server does not
+  negotiate.
+- webrtc-rs has no AES-256-GCM among our suites and always sends
+  supported_groups P-256, X25519, P-384.
+- **webrtc-rs 0.17.3 misparses a record that holds a partial handshake
+  fragment followed by another fragment**: `FragmentBuffer::push`
+  (`src/fragment_buffer/mod.rs`) ends each fragment at the handshake
+  header plus the *message* length, not the fragment_length, so the
+  partial fragment swallows the rest of the record. RFC 6347 §4.2.3
+  allows several fragments per record. The server's DTLS 1.2 flights
+  therefore end a record after each fragment that is not a whole message
+  (`FlightConfig::partial_fragment_ends_record`, docs/DESIGN.md §3.8);
+  without it, a fragmented flight 4 (a P-384 chain at the default MTU, or
+  any small MTU) never completes with webrtc-rs. Not reported upstream
+  yet.

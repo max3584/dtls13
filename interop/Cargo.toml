@@ -1,0 +1,33 @@
+# Interoperability of the dtls13 server with other Rust DTLS implementations
+# (docs/DESIGN.md §9.5): dimpl and webrtc-rs `dtls` as DTLS 1.2 clients.
+#
+# A workspace of its own, excluded from the main one (the root Cargo.toml):
+# dimpl's MSRV (1.89) is above ours (1.88), and the peers' dependencies
+# must not reach the main workspace's MSRV job or cargo-deny.
+[workspace]
+resolver = "3"
+
+[package]
+name = "dtls13-interop"
+version = "0.0.0"
+edition = "2024"
+# dimpl 0.9 needs 1.89; this workspace is not part of our MSRV promise
+rust-version = "1.89"
+license = "MIT"
+description = "Interoperability tests of the dtls13 server against dimpl and webrtc-rs dtls"
+publish = false
+
+[dependencies]
+# the facade with its default features (server, DTLS 1.2, aws-lc-rs, webpki)
+dtls13 = { path = "../crates/dtls13" }
+# sans-I/O DTLS 1.2/1.3 (MIT OR Apache-2.0)
+dimpl = "0.9"
+# webrtc-rs DTLS 1.2, the one rproxy-api uses (MIT OR Apache-2.0)
+dtls = "0.17"
+# its `Conn` and `KeyingMaterialExporter` traits
+webrtc-util = { version = "0.17", default-features = false, features = ["conn"] }
+# webrtc-rs `dtls` takes its private keys as ring key pairs
+ring = "0.17"
+# webrtc-rs `dtls` takes its trust anchors as a rustls RootCertStore
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync"] }
