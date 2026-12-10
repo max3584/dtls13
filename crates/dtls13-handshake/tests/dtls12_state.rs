@@ -249,8 +249,9 @@ fn a_certificate_without_certificate_verify_never_completes() {
 #[test]
 fn a_bad_finished_is_decrypt_error() {
     // RFC 5246 §7.4.9: "Recipients of Finished messages MUST verify that the
-    // contents are correct"; a protected Finished is the client's own, so
-    // the alert goes at once
+    // contents are correct"; a protected Finished is the client's own, and
+    // without unprotected messages after the ClientKeyExchange (which the
+    // keys cover) its transcript is proven, so the alert goes at once
     let mut c = Client12Config::new();
     c.misbehave.bad_finished = true;
     let mut p = Pair::new12(config("server-p256"), c);
@@ -635,6 +636,130 @@ fn forged_garbage_in_every_unprotected_slot() {
             }
         }
     }
+}
+
+/// Unprotected handshake fragments, each in a record of its own, with its
+/// message type.
+type Pieces = Vec<(HandshakeType, Vec<u8>)>;
+
+/// The client's flight 5 taken apart: each unprotected handshake fragment
+/// as its own record, and the other records (ChangeCipherSpec, the
+/// protected Finished) as they are.
+fn flight5_pieces(flight: &[Vec<u8>]) -> (Pieces, Vec<Vec<u8>>) {
+    let mut frags = Vec::new();
+    let mut rest = Vec::new();
+    let mut seq = 200;
+    for d in flight {
+        for (ct, r) in record_spans(d) {
+            let rec = &d[r];
+            let epoch = u16::from_be_bytes([rec[3], rec[4]]);
+            if ct == ContentType::HANDSHAKE && epoch == 0 {
+                for f in dtls13_codec::handshake_fragments(&rec[13..]) {
+                    let f = f.unwrap();
+                    let bytes = f.encode_to_vec().unwrap();
+                    frags.push((
+                        f.msg_type,
+                        client12::forged_plaintext(ContentType::HANDSHAKE, seq, &bytes),
+                    ));
+                    seq += 1;
+                }
+            } else {
+                rest.push(rec.to_vec());
+            }
+        }
+    }
+    (frags, rest)
+}
+
+#[test]
+fn a_forged_certificate_verify_before_the_genuine_one() {
+    // The keys cover the client's flight only through the
+    // ClientKeyExchange (RFC 7627 §3), so a forged message taken where the
+    // CertificateVerify belongs spoils only the transcript the genuine
+    // Finished is checked against. With the genuine CertificateVerify lost
+    // or behind the Finished (a flight 5 in several datagrams), the
+    // forgery is taken first: the Finished then decrypts but does not
+    // verify, and the flight starts again instead of failing (found in
+    // review: it ended the handshake with decrypt_error). Every kind of
+    // forgery, a bad signature first.
+    let forged = [
+        (
+            HandshakeType::CERTIFICATE_VERIFY,
+            vec![4, 3, 0, 2, 0xaa, 0xbb],
+        ),
+        (HandshakeType::CERTIFICATE_VERIFY, vec![4, 3, 0, 1, 0]),
+        (HandshakeType::CLIENT_KEY_EXCHANGE, vec![1, 4]),
+        (HandshakeType::CERTIFICATE, vec![0, 0, 3, 0, 0, 1]),
+        (HandshakeType::FINISHED, vec![0; 12]),
+        (HandshakeType(77), vec![1, 2, 3]),
+    ];
+    for (t, body) in &forged {
+        for cv_after_finished in [false, true] {
+            let mut p = Pair::new12(auth_config(true), with_cert(Some("client-p256")));
+            let flight = until_flight5(&mut p);
+            let (frags, rest) = flight5_pieces(&flight);
+            let mut cv = Vec::new();
+            for (msg_type, rec) in frags {
+                if msg_type == HandshakeType::CERTIFICATE_VERIFY {
+                    cv.push(rec);
+                } else {
+                    p.deliver(rec);
+                }
+            }
+            assert!(!cv.is_empty());
+            // the client's flight starts at message_seq 2: Certificate,
+            // ClientKeyExchange, then the CertificateVerify at 4
+            p.deliver(forged_fragment(*t, 4, 99, body));
+            for r in rest {
+                p.deliver(r);
+            }
+            assert!(p.failed().is_none(), "{t:?}: {:?}", p.events);
+            if cv_after_finished {
+                for r in cv {
+                    p.deliver(r);
+                }
+                assert!(p.failed().is_none(), "{t:?}: {:?}", p.events);
+            }
+            assert!(!p.complete());
+            // the client's retransmission completes the handshake
+            run_for(&mut p, Duration::from_secs(10), Duration::from_millis(250));
+            assert!(p.failed().is_none(), "{t:?}: {:?}", p.events);
+            assert!(
+                p.complete(),
+                "{t:?} (after {cv_after_finished}): {:?}",
+                p.events
+            );
+            to_client(&mut p);
+            assert!(p.client.is_done(), "{t:?}");
+            assert!(p.conn().stats().flight_restarts >= 1);
+        }
+    }
+}
+
+#[test]
+fn a_bad_finished_after_the_certificate_verify_times_out_with_decrypt_error() {
+    // A protected Finished that does not verify after a CertificateVerify
+    // may come from a forged CertificateVerify (above), so the flight
+    // starts again; a client whose Finished really is wrong never
+    // completes, and the handshake ends at its deadline with decrypt_error
+    let mut c = with_cert(Some("client-p256"));
+    c.misbehave.bad_finished = true;
+    let mut p = Pair::new12(auth_config(true), c);
+    p.run();
+    assert!(!p.complete());
+    assert!(p.failed().is_none(), "{:?}", p.events);
+    run_for(&mut p, Duration::from_secs(40), Duration::from_secs(1));
+    assert!(
+        matches!(
+            p.failed(),
+            Some(Error::PeerMisbehaved {
+                alert: AlertDescription::DECRYPT_ERROR,
+                ..
+            })
+        ),
+        "{:?}",
+        p.events
+    );
 }
 
 #[test]

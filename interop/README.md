@@ -43,5 +43,6 @@ networks (chosen and seeded random loss).
   therefore end a record after each fragment that is not a whole message
   (`FlightConfig::partial_fragment_ends_record`, docs/DESIGN.md §3.8);
   without it, a fragmented flight 4 (a P-384 chain at the default MTU, or
-  any small MTU) never completes with webrtc-rs. Not reported upstream
-  yet.
+  any small MTU) never completes with webrtc-rs. webrtc-rs/rtc's
+  `rtc-dtls` fixed it (1cc463d5a4, 2026-11-29); the `dtls` 0.17 line
+  (branch `v0.17.x`) still has it. Not reported upstream yet.

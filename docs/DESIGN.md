@@ -1996,8 +1996,12 @@ against the RFC texts (RFC 6347 §4.1, §4.2; RFC 5246 §6, §7.1, §7.2,
   sentinel in ServerHello.random (RFC 8446 §4.1.3); one that speaks DTLS
   1.2 only does not. TLS_FALLBACK_SCSV (RFC 7507 §3, new
   `CipherSuite::TLS_FALLBACK_SCSV` in the codec) from a DTLS 1.2 hello
-  while the server speaks DTLS 1.3 gets inappropriate_fallback after the
-  cookie.
+  while the server speaks DTLS 1.3 gets inappropriate_fallback: after the
+  cookie under `CookiePolicy::Always`; under `WhenNeeded` the hello is
+  negotiated before any cookie, so this alert (and the other refusals
+  below) can go to an unvalidated address, as for DTLS 1.3 under
+  `WhenNeeded` (at most 15 bytes, the operator's choice of a network
+  where amplification is not a concern).
 - **The HelloVerifyRequest** (RFC 6347 §4.2.1), always with
   `CookiePolicy::Always`: `server_version` DTLS 1.0 ("SHOULD use DTLS
   version 1.0 regardless of the version of TLS that is expected to be
@@ -2031,7 +2035,8 @@ against the RFC texts (RFC 6347 §4.1, §4.2; RFC 5246 §6, §7.1, §7.2,
   `CertifiedKey::suitability` once supported_groups was sent) and whose
   scheme the client offers (a P-384 key needs ecdsa_secp384r1_sha384,
   the aws-lc-rs signing limit of §3.11); ALPN as in DTLS 1.3. Refused,
-  with their alerts once the address is validated: no
+  with their alerts once the address is validated (under
+  `CookiePolicy::Always`; at once under `WhenNeeded`, see above): no
   extended_master_secret (handshake_failure, RFC 7627 §5.2, required by
   §2), a non-empty renegotiation_info (handshake_failure, RFC 5746 §3.6),
   compression methods without null (illegal_parameter, RFC 5246
@@ -2078,8 +2083,9 @@ against the RFC texts (RFC 6347 §4.1, §4.2; RFC 5246 §6, §7.1, §7.2,
     stops the timer of flight 4 (the implicit acknowledgement comes from a
     message `pop` delivered, never from a fragment alone, §3.12).
   - A message that cannot be used (it does not decode, has an unexpected
-    type before the ClientKeyExchange, or a ClientKeyExchange that is not
-    a point of the group: the share checks of `KxGroup::accept`) is
+    type before the ClientKeyExchange or where the CertificateVerify
+    belongs, or a ClientKeyExchange that is not a point of the group: the
+    share checks of `KxGroup::accept`) is
     **refused**: the flight starts again (a fresh reassembler from the
     flight's first message_seq, a fresh record layer, which takes keys
     once, with the epoch-0 sequence numbers carried on, the transcript of
@@ -2091,8 +2097,8 @@ against the RFC texts (RFC 6347 §4.1, §4.2; RFC 5246 §6, §7.1, §7.2,
   - A fault that leaves the key exchange possible (a refused chain or an
     empty Certificate when authentication is mandatory, a
     CertificateVerify that does not verify, a ClientKeyExchange without
-    the requested Certificate, a message out of order after the
-    ClientKeyExchange) is **held**. The keys are derived (extended master
+    the requested Certificate, a handshake message where only the
+    ChangeCipherSpec may come) is **held**. The keys are derived (extended master
     secret over the session hash through the ClientKeyExchange, RFC 7627
     §3, §4; the key block, RFC 5246 §6.3), and when the client's
     Finished decrypts and verifies, it proves that the client sent every
@@ -2103,6 +2109,17 @@ against the RFC texts (RFC 6347 §4.1, §4.2; RFC 5246 §6, §7.1, §7.2,
     epoch 0, because the server has not sent its ChangeCipherSpec. So the
     alerts of §3.11's TODO list come as before, one round trip later, and
     only for what the client really sent.
+  - **The keys cover the flight only through the ClientKeyExchange.** A
+    Finished that decrypts proves the messages up to it, not the
+    unprotected ones after it: a forged CertificateVerify (with a bad
+    signature, so held) taken before the genuine one, which was lost or
+    came behind the Finished in a flight of several datagrams, made the
+    genuine Finished fail to verify, and that ended the handshake with
+    decrypt_error (found in review). So a decrypted Finished that does
+    not verify while messages after the ClientKeyExchange were taken
+    starts the flight again, like a refusal (decrypt_error is the error
+    if the handshake times out); with only the messages the keys cover,
+    it ends the handshake at once (decrypt_error, RFC 5246 §7.4.9).
   - A retransmission of the flight whose bytes differ from a message
     already taken (a forgery was taken first, or the copy is the forgery)
     starts the flight again from that record, until a protected record of
@@ -2127,9 +2144,12 @@ against the RFC texts (RFC 6347 §4.1, §4.2; RFC 5246 §6, §7.1, §7.2,
   The proof is in the tests: every kind of forged message in every slot
   of the flight, a forged copy between the genuine records, a forged
   ClientKeyExchange before the genuine flight, property tests of forged
-  records at any point, 500 simulator seeds with forgeries (10,000 passed
-  locally) and the fuzz target `server12_handshake`, which asserts that a
-  failure only ever follows a protected record or the passing of time.
+  records at any point, a forged message in the CertificateVerify slot
+  with the genuine one lost or behind the Finished, 500 simulator seeds
+  with forgeries (10,000 passed locally) and the fuzz target
+  `server12_handshake`, which asserts that a failure only ever follows a
+  protected record the fuzzer made, the passing of time, or a client
+  that failed itself, whatever genuine records were withheld.
 - **Flight 6** (ChangeCipherSpec in epoch 0, Finished in epoch 1) is sent
   when the client's Finished verifies (RFC 5246 §7.4.9, constant time in
   dtls13-keys); the handshake is then complete for the server. It has no
@@ -3622,7 +3642,7 @@ captures:
 | `acceptor` | Datagrams into `Acceptor::accept` (checks no allocation outside the pool, reply size). M8: arbitrary bytes and masked genuine ClientHello1 and ClientHello2 of the test client; replies within three times the datagram and one unprotected record; no connection without a valid cookie (the allocation check is the counting-allocator test) |
 | `acceptor_pool` | M10: sequences of ClientHello fragments (pieces of the test client's genuine hybrid ClientHello1 and ClientHello2 cut anywhere, arbitrary fragments, arbitrary records after a ClientHello header) from four addresses with time passing, into a small pool: the byte bound and the per-address count after every step, the replies to an address within three times all it sent, one unprotected record each, a connection only for the genuine address, an empty pool after the lifetime |
 | `server_handshake` | A structured sequence of datagrams and timer events into a `ServerConnection`, starting from a valid validated ClientHello, with the client side's keys known so the fuzzer can produce encrypted records. M8: the test client's genuine, replayed and masked datagrams, protected records of any handshake payload and content type, arbitrary bytes, KeyUpdates on either side, time and application data; datagrams within the MTU, memory bounded, an alert sent at most once |
-| `server12_handshake` | M11: the same for a DTLS 1.2 connection, from a genuine validated ClientHello2 of the DTLS 1.2 test client: its genuine flights, forged unprotected records of every kind (handshake fragments of any type, message_seq, length and offset; ChangeCipherSpec; alerts), changed and replayed datagrams, protected records of any content type, application data and time. Also checked: a failure only ever follows a protected record or the passing of time (nothing unprotected ends the connection). 800,000 runs locally |
+| `server12_handshake` | M11: the same for a DTLS 1.2 connection, from a genuine validated ClientHello2 of the DTLS 1.2 test client: its genuine flights, forged unprotected records of every kind (handshake fragments of any type, message_seq, length and offset; ChangeCipherSpec; alerts), the genuine flights with chosen fragments withheld (lost, or replayed later), changed and replayed datagrams, protected records of any content type, application data and time; half the runs with a client certificate. Also checked: a failure only ever follows a protected record the fuzzer made, the passing of time or a client that failed itself (nothing unprotected ends the connection, review of PR #17). 1,000,000 runs locally (without ASan) |
 | `client_handshake` | Same for the client (later) |
 | `cert_parse` | Arbitrary bytes into dtls13-cert's DER reader and, as a one-certificate chain, into `CertifiedKey::new` with a fixed key: what is read lies inside the input, only the key's own certificate is accepted (M7) |
 | `cert_verify` | Arbitrary client chains and CertificateVerify signatures into `WebPkiClientVerifier` with the test PKI: only the valid fixtures are accepted, a signature only under a scheme that fits the key (M7) |
@@ -3835,7 +3855,7 @@ takes the message length for the fragment's), so a fragmented flight 4
 (an ECDSA P-384 chain with its intermediate at the default MTU, or any
 small MTU) never completed; our DTLS 1.2 flights now end a record after
 each partial fragment (§3.8, "As implemented", M11), and those five
-cases pass. Not reported upstream yet. Nothing of ours failed against
+cases pass. webrtc-rs/rtc's `rtc-dtls` fixed it on 2026-11-29 (1cc463d5a4); the `dtls` 0.17 line (branch `v0.17.x`) still has it. Not reported upstream yet. Nothing of ours failed against
 dimpl.
 
 ### 9.6 State-machine learning and protocol fuzzers (later)

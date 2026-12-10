@@ -421,6 +421,28 @@ impl TimeProvider for Clock {
 }
 
 #[test]
+fn the_server_hello_is_message_1_after_the_hello_verify_request() {
+    // RFC 6347 §4.2.2: the HelloVerifyRequest is message 0, so the
+    // ServerHello is message 1, even when ClientHello2 (wrongly) repeats
+    // message_seq 0 (review of PR #17: it was 0 then, and the client would
+    // wait for a message 1 that never came)
+    let mut a = acceptor(config("server-p256"));
+    let (_, _, mut ch2) = verify_round(&mut a, Client12Config::new());
+    // the record header, then msg_type and length: message_seq at 17..19
+    assert_eq!(&ch2[17..19], &[0, 1]);
+    ch2[17..19].copy_from_slice(&[0, 0]);
+    let (r, _) = accept(&mut a, &ch2);
+    let Accept::New { mut conn, .. } = r else {
+        panic!("{r:?}")
+    };
+    let mut out = vec![0u8; 2048];
+    let n = conn
+        .poll_transmit(std::time::Instant::now(), &mut out)
+        .unwrap();
+    assert_eq!(server_hello_of(&out[..n]).1, 1);
+}
+
+#[test]
 fn an_invalid_cookie_gets_a_new_hello_verify_request() {
     // RFC 6347 §4.2.1: "If a server receives a ClientHello with an invalid
     // cookie, it SHOULD treat it the same as a ClientHello with no cookie"

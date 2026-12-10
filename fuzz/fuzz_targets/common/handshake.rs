@@ -51,6 +51,49 @@ pub fn config(mtu: usize) -> Arc<ServerConfig> {
     )
 }
 
+const ROOT_P256: &[u8] = include_bytes!("../../../crates/dtls13-cert/tests/fixtures/root-p256.der");
+const CLIENT_CERT: &[u8] = include_bytes!("../../../crates/dtls13-cert/tests/fixtures/client-p256.der");
+const CLIENT_KEY: &[u8] = include_bytes!("../../../crates/dtls13-cert/tests/fixtures/client-p256.key.der");
+
+/// [`config`] with a mandatory client certificate verifier trusting
+/// `root-p256`.
+pub fn auth_config(mtu: usize) -> Arc<ServerConfig> {
+    let provider = dtls13_crypto::aws_lc_rs::provider();
+    let key = CertifiedKey::from_der(
+        vec![CertificateDer::from(SERVER_CERT.to_vec())],
+        PrivateKeyDer::Pkcs8(SERVER_KEY),
+        &*provider,
+    )
+    .unwrap();
+    let verifier = dtls13_cert::WebPkiClientVerifier::builder(
+        vec![CertificateDer::from(ROOT_P256.to_vec())],
+        provider,
+    )
+    .build()
+    .unwrap();
+    Arc::new(
+        ServerConfig::builder()
+            .with_single_cert(Arc::new(key))
+            .with_client_cert_verifier(Arc::new(verifier))
+            .with_time_provider(Arc::new(Fixed))
+            .with_mtu(mtu)
+            .build()
+            .unwrap(),
+    )
+}
+
+/// The client certificate `client-p256` (issued by `root-p256`).
+pub fn client_key() -> Arc<CertifiedKey> {
+    Arc::new(
+        CertifiedKey::from_der(
+            vec![CertificateDer::from(CLIENT_CERT.to_vec())],
+            PrivateKeyDer::Pkcs8(CLIENT_KEY),
+            &*dtls13_crypto::aws_lc_rs::provider(),
+        )
+        .unwrap(),
+    )
+}
+
 pub fn acceptor(config: Arc<ServerConfig>) -> Acceptor {
     let keys = CookieKeys::with_secret(
         dtls13_crypto::aws_lc_rs::provider(),

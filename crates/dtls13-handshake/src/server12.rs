@@ -538,8 +538,9 @@ impl Connection12 {
         let certificate_request = certificate_request_body(config)?;
 
         // RFC 6347 §4.2.2: after a HelloVerifyRequest (message_seq 0) the
-        // ServerHello is message 1, as ClientHello2 is
-        let mut send_seq = SendSequence::starting_at(u16::from(validated && message_seq > 0));
+        // ServerHello is message 1, whatever message_seq ClientHello2 has
+        // (a validated hello came after our HelloVerifyRequest)
+        let mut send_seq = SendSequence::starting_at(u16::from(validated));
         let mut flight =
             Flight::new(FlightConfig::dtls12()).map_err(|_| Error::Internal("flight"))?;
         let mut prefix = vec![Logged {
@@ -1195,6 +1196,13 @@ impl Connection12 {
                 // not be read
                 return Err(Error::unexpected("unexpected handshake message"));
             }
+            (State::WaitCertificateVerify, _) => {
+                // the keys do not cover it (RFC 7627 §3: the session hash
+                // ends at the ClientKeyExchange), so a forgery here would
+                // only spoil the transcript the genuine Finished is checked
+                // against: refused, and the flight starts again
+                return Err(Error::unexpected("CertificateVerify expected"));
+            }
             (_, _) => {
                 // after the ClientKeyExchange the Finished will tell
                 self.hold(Error::unexpected("unexpected handshake message"));
@@ -1367,14 +1375,36 @@ impl Connection12 {
             .as_mut()
             .ok_or(Error::Internal("no transcript"))?;
         // compared in constant time by dtls13-keys
-        master
-            .verify_finished(
-                &*self.config.provider,
-                Side::Client,
-                &transcript.current(),
-                fin.verify_data,
-            )
-            .map_err(key_error)?;
+        let verified = master.verify_finished(
+            &*self.config.provider,
+            Side::Client,
+            &transcript.current(),
+            fin.verify_data,
+        );
+        if let Err(e) = verified {
+            // The keys cover the flight only through the ClientKeyExchange
+            // (RFC 7627 §3), so a Finished that decrypts proves those
+            // messages but not the unprotected ones after it: a forged
+            // CertificateVerify taken before the genuine one (lost, or
+            // behind the Finished) makes the genuine Finished fail. Then
+            // the flight starts again, as for any refused unprotected
+            // message, and decrypt_error is the error if the handshake
+            // times out (docs/DESIGN.md §3.12, "As implemented (M11)").
+            let after_cke = self
+                .client_msgs
+                .last()
+                .is_some_and(|m| m.msg_type != HandshakeType::CLIENT_KEY_EXCHANGE);
+            if after_cke && matches!(e, KeyError::BadFinished) {
+                self.reject(now, key_error(e));
+                return Ok(());
+            }
+            return Err(key_error(e));
+        }
+        let master = self.master.as_ref().ok_or(Error::Internal("no master"))?;
+        let transcript = self
+            .transcript
+            .as_mut()
+            .ok_or(Error::Internal("no transcript"))?;
         if let Some(e) = self.pending_failure.take() {
             return Err(e);
         }

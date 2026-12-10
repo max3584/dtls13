@@ -12,10 +12,16 @@
 //! the limits (docs/DESIGN.md §5.4); after a failure the connection sends
 //! at most its one alert; and **nothing unprotected ends the connection**
 //! (docs/DESIGN.md §3.12, "As implemented (M11)"): a failure comes only
-//! from a protected record of the client or from time passing (the
-//! handshake deadline).
+//! from a protected record the fuzzer made, from time passing (the
+//! handshake deadline), or from the genuine client's flight once the
+//! client itself has failed. The genuine flight of a working client never
+//! ends the connection, whatever forgeries were taken before it, and
+//! whichever of its records were withheld (lost, or delivered later as a
+//! replay): this covers a forged CertificateVerify taken before the
+//! genuine one, which the keys do not cover (review of PR #17).
 //!
-//! Input: a sequence of `op (1) || len (1) || bytes (len)`.
+//! Input: one byte (bit 0: with a client certificate, which the server
+//! requires), then a sequence of `op (1) || len (1) || bytes (len)`.
 #![no_main]
 
 #[path = "common/handshake.rs"]
@@ -25,18 +31,23 @@ use std::time::{Duration, Instant};
 
 use dtls13_codec::{ContentType, Encode, HandshakeFragment, HandshakeType};
 use dtls13_handshake::{Accept, Event};
-use handshake::{acceptor, client12, config, peer};
+use handshake::{acceptor, auth_config, client12, client_key, config, peer};
 use libfuzzer_sys::fuzz_target;
 
 const MTU: usize = 600;
 
 fuzz_target!(|data: &[u8]| {
+    let Some((&mode, data)) = data.split_first() else {
+        return;
+    };
+    let auth = mode & 1 == 1;
     let mut now = Instant::now();
-    let mut a = acceptor(config(MTU));
-    let mut c = client12::TestClient12::new(
-        dtls13_crypto::aws_lc_rs::provider(),
-        client12::Client12Config::new(),
-    );
+    let mut a = acceptor(if auth { auth_config(MTU) } else { config(MTU) });
+    let mut cc = client12::Client12Config::new();
+    if auth {
+        cc.client_cert = Some(client_key());
+    }
+    let mut c = client12::TestClient12::new(dtls13_crypto::aws_lc_rs::provider(), cc);
     let mut out = vec![0u8; 4096];
     let mut d = vec![0u8; 4096];
     let n = c.poll_transmit(now, &mut d).unwrap();
@@ -51,6 +62,8 @@ fuzz_target!(|data: &[u8]| {
     let mut genuine: Vec<Vec<u8>> = Vec::new();
     let mut input = data;
     let mut failed_sends = 0;
+    // record numbers of the client's fragments sent in records of their own
+    let mut rewrapped: u64 = 1 << 20;
     while input.len() >= 2 {
         let op = input[0];
         let len = usize::from(input[1]).min(input.len() - 2);
@@ -69,14 +82,46 @@ fuzz_target!(|data: &[u8]| {
                     c.handle_datagram(now, &mut out[..m].to_vec());
                 }
             }
-            // the client's genuine datagrams (kept for replay); the
-            // client's own Finished is protected and genuine
+            // the client's genuine datagrams (kept for replay), piece by
+            // piece: each unprotected handshake fragment in a record of
+            // its own (as a client may send them), the other records as
+            // they are; bit i of `bytes` withholds the i-th piece (lost,
+            // or later a replay). They end the connection only after the
+            // client failed (its fatal alert)
             1 => {
-                may_fail = c.has_keys();
+                may_fail = c.is_failed();
                 while let Some(m) = c.poll_transmit(now, &mut d) {
                     genuine.push(d[..m].to_vec());
-                    let _ = conn.handle_datagram(now, &mut d[..m]).count();
+                    let mut pieces = Vec::new();
+                    let mut at = 0;
+                    while at + 13 <= m {
+                        let len = usize::from(u16::from_be_bytes([d[at + 11], d[at + 12]]));
+                        let end = (at + 13 + len).min(m);
+                        let rec = &d[at..end];
+                        if rec[0] == 22 && rec[3..5] == [0, 0] {
+                            for f in dtls13_codec::handshake_fragments(&rec[13..]).flatten() {
+                                rewrapped += 1;
+                                let f = f.encode_to_vec().unwrap();
+                                pieces.push(client12::forged_plaintext(
+                                    ContentType::HANDSHAKE,
+                                    rewrapped,
+                                    &f,
+                                ));
+                            }
+                        } else {
+                            pieces.push(rec.to_vec());
+                        }
+                        at = end;
+                    }
+                    for (i, mut piece) in pieces.into_iter().enumerate() {
+                        if bytes.get(i / 8).is_some_and(|b| b >> (i % 8) & 1 == 1) {
+                            genuine.push(piece);
+                        } else {
+                            let _ = conn.handle_datagram(now, &mut piece).count();
+                        }
+                    }
                 }
+                may_fail |= c.is_failed();
             }
             // a forged unprotected handshake fragment
             2 => {
