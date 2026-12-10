@@ -2463,8 +2463,18 @@ records (RFC 9147 §4.4: "DTLS does not support fragmentation of
 application data"), so one `send` is one record in one datagram, bounded
 by the protocol alone: the client's record_size_limit when it sent one
 (RFC 8449 §4; in DTLS 1.3 the limit includes the content type byte, in
-DTLS 1.2 it covers the plaintext alone), else 2^14 bytes of data (RFC 8446
-§5.1, RFC 5246 §6.2.1), in DTLS 1.3 and DTLS 1.2 alike. A record longer
+DTLS 1.2 it covers the plaintext alone), else 2^14 bytes of data in DTLS
+1.2 (RFC 5246 §6.2.1) and 2^14 - 1 in DTLS 1.3. The DTLS 1.3 cap is one
+byte under RFC 8446 §5.1 and §5.4 (2^14 bytes of data, a
+DTLSInnerPlaintext of 2^14 + 1) on purpose: OpenSSL's DTLS 1.3 receiver
+refuses the full size with record_overflow, which ends the connection
+(§9.5), and OpenSSL announces no record_size_limit. So a client that
+announces none gets DTLSInnerPlaintext of at most 2^14 (the record
+layer's send limit is set to 2^14 for it); a client that announces 2^14
++ 1 has said it takes full records and gets 2^14 bytes of data. What the
+server accepts is not changed (2^14 + 1, or its own record_size_limit).
+The cap was the owner's decision after the interop found the OpenSSL
+bug. A record longer
 than the path MTU leaves as one datagram that IP fragments (or that a
 path with DF set drops): the caller chooses by the length it passes.
 Errors: `PayloadTooLarge { max }` past the protocol limit, and
@@ -2504,9 +2514,10 @@ M11: application data records"): OpenSSL's s_client sends and receives
 records far longer than the MTU in both versions, but OpenSSL's DTLS 1.3
 receiver refuses a record with the full 2^14 bytes of data, so towards
 OpenSSL in DTLS 1.3 the largest record that works carries 2^14 - 1
-bytes; the server still allows 2^14 as the RFC does. dimpl and webrtc-rs
-exchange records of up to 2^14 bytes with the server both ways
-(webrtc-rs's receive buffer aside).
+bytes, which is what the server sends a client without record_size_limit
+(above). dimpl and webrtc-rs exchange records of up to 2^14 bytes with
+the server both ways (dimpl announces a record_size_limit of 2^14 + 1 in
+DTLS 1.3; webrtc-rs's receive buffer aside).
 
 ### 4.3 How rproxy drives it
 
@@ -3931,9 +3942,12 @@ that RFC 8446 §5.4 allows (and TLS 1.3 in OpenSSL's own TLS record layer,
 which checks after `post_process_record`, accepts) are refused.
 Reproduced here on 4.1.1 (the echo of a 2^14-byte record: "data length
 too long", dtls_meth.c:283), and in the review on the `openssl-4.1`
-branch (6be11fd) and master (3733e3e). The server keeps the RFC's limit;
-an application that talks to OpenSSL over DTLS 1.3 keeps its records at
-2^14 - 1 bytes. Not reported upstream yet.
+branch (6be11fd) and master (3733e3e). So the server sends DTLS 1.3
+clients that announce no record_size_limit (OpenSSL announces none) at
+most 2^14 - 1 bytes of data a record (§4.2), and the `large_records` case
+checks that 2^14 is refused locally (`PayloadTooLarge { max: 16383 }`)
+while 16383 goes through. Not reported upstream yet (an issue is
+drafted).
 ### 9.6 State-machine learning and protocol fuzzers (later)
 
 DTLS-Fuzzer and model learning (as in the published DTLS state machine

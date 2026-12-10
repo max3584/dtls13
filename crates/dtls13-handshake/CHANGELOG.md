@@ -9,8 +9,11 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
 ### Changed
 
 - `ServerConnection::send` is no longer limited by the MTU: a record
-  carries up to the client's record_size_limit, else 2^14 bytes of data,
-  in DTLS 1.3 and DTLS 1.2 (application data is never split across
+  carries up to the client's record_size_limit, else 2^14 bytes of data
+  in DTLS 1.2 and 2^14 - 1 in DTLS 1.3 (one byte under the RFC: OpenSSL
+  4.1's DTLS 1.3 refuses a full-size record with record_overflow,
+  docs/DESIGN.md §9.5; a client that announces a record_size_limit of
+  2^14 + 1 gets 2^14) (application data is never split across
   records, so a record longer than the path MTU is fragmented by IP). The
   MTU still shapes the handshake flights, ACKs and alerts. The record is
   sealed into the caller's buffer as before, so the connection's memory
@@ -28,8 +31,8 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   length itself. Peers have their own receive limits: webrtc-rs `dtls`
   0.17 reads datagrams into 8192 bytes and loses longer records, and
   OpenSSL 4.1's DTLS 1.3 refuses a record with the full 2^14 bytes
-  (record_overflow; docs/DESIGN.md §9.5), so keep records at 2^14 - 1
-  bytes towards it.
+  (record_overflow; docs/DESIGN.md §9.5), which the DTLS 1.3 cap above
+  avoids.
 - The `Display` of errors that name an alert gives the alert's IANA name
   through the codec's `AlertDescription::name` (for example "sent
   handshake_failure", was "sent HANDSHAKE_FAILURE").

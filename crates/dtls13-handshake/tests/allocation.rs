@@ -152,7 +152,8 @@ fn application_data_does_not_allocate<C: PeerClient>(p: &mut Pair<C>) {
     let _ = p.conn().send(now, &[1; 100], &mut out);
     let memory = p.conn().memory_usage();
     let mtu = p.conn().mtu();
-    for n in [0, 100, mtu, 8000, 1 << 14] {
+    // (2^14 - 1: the most a DTLS 1.3 client without record_size_limit gets)
+    for n in [0, 100, mtu, 8000, (1 << 14) - 1] {
         let data = vec![7u8; n];
         let (a, r) = allocations(|| p.conn().send(now, &data, &mut out));
         assert!(r.is_ok(), "{n}: {r:?}");

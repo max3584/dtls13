@@ -14,6 +14,11 @@ use dtls13_handshake::{DEFAULT_MTU, Error, MAX_RECORD_LEN, ServerConfig};
 
 const MAX_DATA: usize = 1 << 14;
 
+/// What a DTLS 1.3 server sends a client that announced no
+/// record_size_limit: one byte less (OpenSSL refuses a DTLS 1.3 record
+/// with the full 2^14; docs/DESIGN.md §9.5).
+const MAX_DATA_13: usize = MAX_DATA - 1;
+
 /// The IPv4 minimum (RFC 791): a full record is 28 times as long.
 const SMALL_MTU: usize = 576;
 
@@ -113,9 +118,11 @@ fn client_sends<C: PeerClient>(p: &mut Pair<C>, max: usize) {
 
 #[test]
 fn dtls13_records_up_to_2_14() {
+    // without a record_size_limit from the client: 2^14 - 1 bytes from
+    // the server, 2^14 from the client
     let mut p = connected(server_config(), ClientConfig::new());
     assert_eq!(p.conn().mtu(), DEFAULT_MTU);
-    server_sends(&mut p, MAX_DATA, OVERHEAD_13);
+    server_sends(&mut p, MAX_DATA_13, OVERHEAD_13);
     short_buffer(&mut p, OVERHEAD_13);
     client_sends(&mut p, MAX_DATA);
 }
@@ -135,11 +142,30 @@ fn dtls13_records_with_a_small_mtu() {
     let mut p = connected(config, c);
     let mut out = vec![0u8; MAX_RECORD_LEN];
     let now = p.now;
-    let d = data(MAX_DATA);
+    let d = data(MAX_DATA_13);
     let n = p.conn().send(now, &d, &mut out).unwrap();
-    assert_eq!(n, MAX_DATA + OVERHEAD_13);
+    assert_eq!(n, MAX_DATA_13 + OVERHEAD_13);
     p.client.handle_datagram(now, &mut out[..n]);
     assert_eq!(p.client.received.last().unwrap(), &d);
+}
+
+#[test]
+fn dtls13_full_records_for_a_client_that_announces_them() {
+    // a client that announces a record_size_limit of 2^14 + 1 gets the
+    // full 2^14 bytes; one without gets 2^14 - 1
+    let mut c = ClientConfig::new();
+    c.record_size_limit = Some(16385);
+    let mut p = connected(server_config(), c);
+    server_sends(&mut p, MAX_DATA, OVERHEAD_13);
+    let mut p = connected(server_config(), ClientConfig::new());
+    let mut out = vec![0u8; MAX_RECORD_LEN];
+    let now = p.now;
+    assert_eq!(
+        p.conn().send(now, &data(MAX_DATA), &mut out),
+        Err(Error::PayloadTooLarge { max: MAX_DATA_13 })
+    );
+    // what the server accepts is not changed: full records from the client
+    client_sends(&mut p, MAX_DATA);
 }
 
 #[test]
@@ -263,7 +289,7 @@ fn full_records_need_no_larger_mtu() {
     let now = p.now;
     let mut out = vec![0u8; MAX_RECORD_LEN];
     let steady = p.conn().memory_usage();
-    p.conn().send(now, &data(MAX_DATA), &mut out).unwrap();
+    p.conn().send(now, &data(MAX_DATA_13), &mut out).unwrap();
     assert_eq!(p.conn().memory_usage(), steady);
     p.conn().set_mtu(MAX_RECORD_LEN);
     let raised = p.conn().memory_usage();

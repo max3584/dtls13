@@ -842,9 +842,12 @@ fn run_app_data_seed(seed: u64, path_mtu: Option<usize>) -> Result<(), String> {
     }
     let fits = |d: &Vec<u8>| path_mtu.is_none_or(|m| d.len() + 64 <= m);
     if loss == 0.0 {
-        // nothing lost: every payload that fits the path arrives, and its echo
+        // nothing lost: every payload that fits the path arrives, and its
+        // echo (but for 2^14 bytes: the client announced no
+        // record_size_limit, so the server sends at most 2^14 - 1)
         for d in sent.iter().filter(|d| fits(d)) {
-            if !got.contains(d) || !client.client.received.contains(d) {
+            let echoed = d.len() < 1 << 14;
+            if !got.contains(d) || (echoed && !client.client.received.contains(d)) {
                 return Err(format!("{} bytes not delivered", d.len()));
             }
         }

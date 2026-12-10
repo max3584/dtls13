@@ -36,6 +36,11 @@ use crate::hello::{self, Hello};
 use crate::own_hello::{HelloSeen, OwnHello};
 use crate::wire;
 
+/// The longest DTLSInnerPlaintext sent to a client that announced no
+/// record_size_limit: 2^14 (2^14 - 1 bytes of data), see
+/// `Connection13::accept`.
+const NO_LIMIT_INNER_PLAINTEXT: u16 = dtls13_record::MAX_PLAINTEXT_LEN as u16;
+
 /// Sequence numbers at the end of an epoch that `send` leaves for the
 /// KeyUpdate's retransmissions and ACKs (see `ServerConnection::send`).
 pub const KEY_UPDATE_RESERVE: u64 = 32;
@@ -550,6 +555,16 @@ impl Connection13 {
                 .map_err(record_error)?;
             record
                 .set_local_record_size_limit(config.record_size_limit)
+                .map_err(record_error)?;
+        } else {
+            // A client that announced no record_size_limit gets records of
+            // at most 2^14 - 1 bytes of data (DTLSInnerPlaintext of 2^14),
+            // one less than RFC 8446 §5.4 allows: OpenSSL (4.1.1 and its
+            // master as of 2026-12) refuses the full 2^14 + 1 in DTLS 1.3
+            // with record_overflow (docs/DESIGN.md §4.2 and §9.5). A client
+            // that announces 2^14 + 1 says it takes them.
+            record
+                .set_peer_record_size_limit(NO_LIMIT_INNER_PLAINTEXT)
                 .map_err(record_error)?;
         }
         // The ServerHello record takes the ClientHello's record number, as
@@ -2051,7 +2066,7 @@ impl Connection13 {
     /// [`Error::NotEstablished`] before the handshake is complete;
     /// [`Error::Closed`] after it ended; [`Error::PayloadTooLarge`] when
     /// `data` does not fit in one record (the client's record_size_limit,
-    /// or 2^14 bytes; not the MTU); [`Error::BufferTooSmall`] when `out`
+    /// or 2^14 - 1 bytes; not the MTU); [`Error::BufferTooSmall`] when `out`
     /// cannot hold the record; [`Error::KeysExhausted`] when the
     /// sending keys reached their limit; a fatal record error ends the
     /// connection.
@@ -2069,8 +2084,9 @@ impl Connection13 {
             .ok_or(Error::Internal("no write epoch"))?;
         let opts = SealOptions::default();
         // The record is bounded by the protocol (the client's
-        // record_size_limit, else 2^14 bytes of plaintext; RFC 8449 §4, RFC
-        // 8446 §5.1), not by the MTU: application data cannot be fragmented
+        // record_size_limit, else 2^14 - 1 bytes of data, see
+        // `NO_LIMIT_INNER_PLAINTEXT`; RFC 8449 §4, RFC 8446 §5.1), not by
+        // the MTU: application data cannot be fragmented
         // across records (RFC 9147 §4.4), so a record longer than the path
         // MTU is the caller's choice and is fragmented by IP
         // (docs/DESIGN.md §4.2). It is sealed straight into `out`; the

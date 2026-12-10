@@ -176,7 +176,9 @@ enum Phase {
 /// ssl/record/methods/dtls_meth.c; its TLS record layer checks after), so
 /// a record with the full 2^14 bytes of data that RFC 8446 §5.4 allows
 /// (2^14 + 1 with the type) ends the connection with record_overflow.
-/// DTLS 1.2 takes 2^14.
+/// DTLS 1.2 takes 2^14. It is also the most the server sends OpenSSL,
+/// which announces no record_size_limit: the server keeps DTLS 1.3
+/// records to 2^14 - 1 bytes for such clients (checked in `run`).
 fn openssl_max_data(case: &Case) -> usize {
     match case.version {
         dtls13_codec::DtlsVersion::Dtls12 => 1 << 14,
@@ -299,6 +301,18 @@ fn run(name: &str) {
                        mark: &mut usize| {
         if !case.large_records {
             return Phase::Done;
+        }
+        // the server refuses one byte more than OpenSSL takes (DTLS 1.3:
+        // the cap for clients without record_size_limit), without
+        // consuming anything (the recording is not changed)
+        let max = openssl_max_data(case);
+        let mut probe = vec![0u8; dtls13_handshake::MAX_RECORD_LEN];
+        if max < 1 << 14 {
+            let conn = s.conn.as_mut().unwrap();
+            assert_eq!(
+                conn.send(Instant::now(), &vec![b'x'; max + 1], &mut probe),
+                Err(dtls13_handshake::Error::PayloadTooLarge { max })
+            );
         }
         let (line, record) = large_payloads(case);
         *mark = s.received.len();
