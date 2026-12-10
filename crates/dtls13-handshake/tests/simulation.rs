@@ -61,6 +61,15 @@ fn server_for(sim: &Sim, mtu: usize) -> ServerEndpoint {
 }
 
 fn server_with_key(sim: &Sim, mtu: usize, key: &str) -> ServerEndpoint {
+    server_with_pool(sim, mtu, key, None)
+}
+
+fn server_with_pool(
+    sim: &Sim,
+    mtu: usize,
+    key: &str,
+    pool: Option<dtls13_handshake::PoolConfig>,
+) -> ServerEndpoint {
     let config = Arc::new(
         ServerConfig::builder()
             .with_single_cert(server_key(key))
@@ -78,8 +87,11 @@ fn server_with_key(sim: &Sim, mtu: usize, key: &str) -> ServerEndpoint {
             .build()
             .unwrap(),
     );
-    let acceptor = Acceptor::with_config(config, CookiePolicy::Always(cookie_keys()))
+    let mut acceptor = Acceptor::with_config(config, CookiePolicy::Always(cookie_keys()))
         .with_time_provider(Arc::new(SimTime(sim.clock())));
+    if let Some(pool) = pool {
+        acceptor = acceptor.with_pool_config(pool).unwrap();
+    }
     let mut s = ServerEndpoint::new(acceptor);
     s.echo = true;
     s
@@ -214,6 +226,16 @@ fn run_seed_with(seed: u64, key: &str) -> Result<(Duration, u64), String> {
 /// length from one run to the next (DER), Ed25519 ones do not, so only an
 /// Ed25519 run has the same trace twice.
 fn run_seed_full(seed: u64, key: &str, hybrid: bool) -> Result<(Duration, u64), String> {
+    run_seed_pool(seed, key, hybrid, None)
+}
+
+/// As [`run_seed_full`] with the acceptor's pool set to `pool`.
+fn run_seed_pool(
+    seed: u64,
+    key: &str,
+    hybrid: bool,
+    pool: Option<dtls13_handshake::PoolConfig>,
+) -> Result<(Duration, u64), String> {
     let mut sc = Scenario::from_seed(seed);
     if hybrid && sc.loss >= 0.5 && sc.server_mtu < 1200 {
         // a hybrid hello in 3 to 6 fragments arrives whole with
@@ -239,7 +261,7 @@ fn run_seed_full(seed: u64, key: &str, hybrid: bool) -> Result<(Duration, u64), 
     if sc.forge {
         sim.set_interceptor(Box::new(forgeries));
     }
-    let mut server = server_with_key(&sim, sc.server_mtu, key);
+    let mut server = server_with_pool(&sim, sc.server_mtu, key, pool);
     let mut client = client_with(sc.server_mtu, hybrid);
     let limit = Duration::from_secs(600);
     let mut restarts = 0;
@@ -364,6 +386,56 @@ fn handshakes_complete_over_bad_networks() {
         failures.join("\n")
     );
     assert!(worst < Duration::from_secs(600));
+}
+
+/// The pools the hybrid seeds run with: the defaults (ClientHello1s
+/// streamed), with ACK requests, with nothing held out of order, and
+/// buffered whole (M10).
+fn pools() -> Vec<(&'static str, Option<dtls13_handshake::PoolConfig>)> {
+    let mut ack = dtls13_handshake::PoolConfig::default();
+    ack.tuning.ack_requests = true;
+    let mut strict = dtls13_handshake::PoolConfig::default();
+    strict.tuning.max_out_of_order_bytes = 0;
+    let mut buffered = dtls13_handshake::PoolConfig::default();
+    buffered.streaming = false;
+    vec![
+        ("defaults", None),
+        ("ack requests", Some(ack)),
+        ("in order only", Some(strict)),
+        ("buffered", Some(buffered)),
+    ]
+}
+
+#[test]
+fn fragmented_hybrid_hellos_with_every_pool() {
+    // the hybrid seeds against each way the pool can hold a hello
+    // (docs/DESIGN.md §7, "As implemented (streaming)")
+    let n: u64 = std::env::var("SIM_POOL_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100);
+    let mut failures = Vec::new();
+    for (name, pool) in pools() {
+        let mut failed = Vec::new();
+        for seed in 1000..1000 + n {
+            if let Err(e) = run_seed_pool(seed, "server-ed25519", true, pool.clone()) {
+                failed.push(format!("{name}, seed {seed}: {e}"));
+            }
+        }
+        // with nothing held out of order and no ACK, a hello in six
+        // fragments at 30 % loss now and then needs more transmissions
+        // than the client makes (seed 1112): a rare failure is the honest
+        // price of that setting, not of the defaults
+        let allowed = if name == "in order only" { n / 50 } else { 0 };
+        if failed.len() as u64 > allowed {
+            failures.extend(failed);
+        } else {
+            for f in failed {
+                eprintln!("tolerated: {f}");
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

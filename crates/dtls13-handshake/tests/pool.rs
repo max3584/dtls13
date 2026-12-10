@@ -49,6 +49,27 @@ fn server_config() -> Arc<dtls13_handshake::ServerConfig> {
     )
 }
 
+/// The pool of M10: every hello buffered whole, 1 MiB, no reserve, 10 s
+/// from the first fragment. The tests of the buffered pool use it (it is
+/// still what `CookiePolicy::WhenNeeded` and ClientHello2s get).
+fn buffered_pool() -> PoolConfig {
+    let mut c = PoolConfig::default();
+    c.max_bytes = 1024 * 1024;
+    c.streaming = false;
+    c.lifetime = Duration::from_secs(10);
+    c.tuning.max_lifetime = Some(Duration::from_secs(10));
+    c.tuning.reserved_bytes = Some(0);
+    c
+}
+
+fn buffered_acceptor(config: Arc<dtls13_handshake::ServerConfig>) -> Acceptor {
+    acceptor(config).with_pool_config(buffered_pool()).unwrap()
+}
+
+fn buffered_pair() -> Pair {
+    Pair::with_acceptor(buffered_acceptor(server_config()), hybrid_client())
+}
+
 /// The datagrams of the client's next flight.
 fn flight(c: &mut TestClient, now: Instant) -> Vec<Vec<u8>> {
     let mut v = Vec::new();
@@ -170,7 +191,9 @@ fn a_fragmented_hybrid_hello_completes() {
 
 #[test]
 fn fragments_in_any_order_with_duplicates() {
-    let mut p = Pair::new(server_config(), hybrid_client());
+    // the buffered pool takes any order (a streamed hello takes its bytes
+    // in order: `streamed_fragments_out_of_order_wait_for_the_retransmission`)
+    let mut p = buffered_pair();
     let mut ch1 = p.client_output();
     ch1.reverse();
     // the last fragment twice before the first
@@ -221,17 +244,20 @@ fn a_lost_fragment_is_recovered_by_the_clients_retransmission() {
 
 #[test]
 fn a_pending_hello_expires() {
+    // PoolConfig::lifetime, a keepalive: 5 s without new bytes
     let mut p = Pair::new(server_config(), hybrid_client());
     let ch1 = p.client_output();
     p.deliver(ch1[0].clone());
     assert_eq!(p.acceptor.pending_hellos(), 1);
+    assert_eq!(p.acceptor.pending_streamed_hellos(), 1);
     p.acceptor
-        .expire_pending(p.now + Duration::from_millis(9999));
+        .expire_pending(p.now + Duration::from_millis(4999));
     assert_eq!(p.acceptor.pending_hellos(), 1);
-    p.acceptor.expire_pending(p.now + Duration::from_secs(10));
+    p.acceptor.expire_pending(p.now + Duration::from_secs(5));
     assert_eq!(p.acceptor.pending_hellos(), 0);
-    // the rest alone starts a new hello and is not answered
-    p.now += Duration::from_secs(10);
+    // the rest alone starts nothing (out of order, longer than the 64
+    // bytes held) and is not answered
+    p.now += Duration::from_secs(5);
     p.deliver(ch1[1].clone());
     assert!(p.replies.is_empty());
 }
@@ -402,10 +428,10 @@ fn forged_fragments_do_not_disturb_the_genuine_hello() {
     assert_eq!(p.replies.len(), 1);
     p.run();
     assert!(p.complete());
-    // a forgery of the same length with other bytes replaces what it
-    // overlaps (last writer wins, dtls13-fragment); the genuine
+    // buffered: a forgery of the same length with other bytes replaces
+    // what it overlaps (last writer wins, dtls13-fragment); the genuine
     // retransmission replaces it again
-    let mut p = Pair::new(server_config(), hybrid_client());
+    let mut p = buffered_pair();
     let ch1 = p.client_output();
     let (_, mseq, _, body) = plain_handshake(&ch1[0]).unwrap();
     let total = {
@@ -425,6 +451,19 @@ fn forged_fragments_do_not_disturb_the_genuine_hello() {
     p.advance(Duration::from_secs(1));
     p.run();
     assert!(p.complete());
+    // streamed: each byte is taken once (first writer wins), so the
+    // forgery after the genuine first fragment changes nothing
+    let mut p = Pair::new(server_config(), hybrid_client());
+    let ch1 = p.client_output();
+    let (_, mseq, _, body) = plain_handshake(&ch1[0]).unwrap();
+    p.deliver(ch1[0].clone());
+    p.deliver(fragment(0, mseq, total, 0, &vec![0x42; body.len()]));
+    for d in &ch1[1..] {
+        p.deliver(d.clone());
+    }
+    assert_eq!(p.replies.len(), 1);
+    p.run();
+    assert!(p.complete());
 }
 
 fn spoofed(i: u32) -> dtls13_cookie::ClientAddress {
@@ -440,7 +479,7 @@ fn a_flood_of_fragments_stays_within_the_pool() {
     // hello must score higher (a larger share of its claimed length) than
     // the lowest pending one; so a genuine hello that arrives after a
     // flood of small claims still completes
-    let mut p = Pair::new(server_config(), hybrid_client());
+    let mut p = buffered_pair();
     let now = p.now;
     let max = p.acceptor.pool_config().max_bytes;
     let mut out = vec![0u8; 4096];
@@ -491,7 +530,8 @@ fn a_flood_between_the_fragments_of_a_hello() {
 fn stale_hellos_give_way() {
     // hellos that score high but never complete hold the pool for
     // STALE_AFTER at most: after that a new hello may take their room
-    let mut p = Pair::new(server_config(), hybrid_client());
+    // (buffered; streamed: `what_it_costs_now`)
+    let mut p = buffered_pair();
     let max = p.acceptor.pool_config().max_bytes;
     let mut out = vec![0u8; 4096];
     let body = vec![1u8; 1400];
@@ -519,7 +559,7 @@ fn stale_hellos_give_way() {
 
 #[test]
 fn one_address_holds_at_most_four_hellos() {
-    let mut a = acceptor(server_config());
+    let mut a = buffered_acceptor(server_config());
     let now = Instant::now();
     for seq in 0..10u16 {
         let (r, _) = accept(&mut a, now, &fragment(0, seq, 1500, 0, &[1; 100]));
@@ -556,17 +596,19 @@ fn the_pool_can_be_turned_off_and_bounded() {
     let (r, _) = accept(&mut a, Instant::now(), &ch1[0]);
     assert!(matches!(r, Accept::Drop(DropReason::Fragmented)), "{r:?}");
     let mut bad = PoolConfig::default();
-    bad.max_hello_len = 100_000;
+    bad.tuning.max_hello_len = 100_000;
     assert!(acceptor(server_config()).with_pool_config(bad).is_err());
 }
 
 #[test]
 fn the_reply_to_a_reassembled_hello_is_the_reply_to_the_hello() {
+    // buffered; the streamed equivalent is
+    // `a_streamed_hello_gets_the_reply_of_the_whole_hello`
     // the pool changes nothing but when the hello is answered: the same
     // HelloRetryRequest body, within three times the fragments' bytes
     let body = hello_body(hybrid_client());
     let now = Instant::now();
-    let mut a = acceptor(server_config());
+    let mut a = buffered_acceptor(server_config());
     let whole = client::plaintext_handshake(HandshakeType::CLIENT_HELLO, 0, 5, &body);
     let (_, reply) = accept(&mut a, now, &whole);
     let (_, _, _, expected) = plain_handshake(&reply).unwrap();
@@ -802,7 +844,7 @@ mod properties {
                 let f = frags[d.index(frags.len())].clone();
                 frags.insert(d.index(frags.len() + 1), f);
             }
-            let mut a = acceptor(server_config());
+            let mut a = buffered_acceptor(server_config());
             let now = Instant::now();
             let mut out = vec![0u8; 4096];
             let mut replies = 0;
@@ -849,8 +891,8 @@ mod properties {
         ) {
             let mut config = PoolConfig::default();
             config.max_bytes = 4 * (1000 + ENTRY_OVERHEAD);
-            config.max_bytes_per_address = 1500;
-            config.max_hello_len = 1000;
+            config.tuning.max_bytes_per_address = 1500;
+            config.tuning.max_hello_len = 1000;
             config.lifetime = Duration::from_millis(300);
             let mut a = acceptor(server_config()).with_pool_config(config.clone()).unwrap();
             let mut now = Instant::now();
@@ -869,8 +911,8 @@ mod properties {
                 }
                 prop_assert!(a.pending_bytes() <= config.max_bytes);
                 prop_assert!(a.pending_hellos() <= config.max_bytes / ENTRY_OVERHEAD);
-                prop_assert!(a.pending_hellos() <= 6 * config.max_hellos_per_address);
-            prop_assert!(config.max_hellos_per_address == 4);
+                prop_assert!(a.pending_hellos() <= 6 * config.tuning.max_hellos_per_address);
+            prop_assert!(config.tuning.max_hellos_per_address == 4);
             }
             a.expire_pending(now + config.lifetime);
             prop_assert_eq!(a.pending_hellos(), 0);
@@ -940,7 +982,7 @@ fn port(i: u32) -> dtls13_cookie::ClientAddress {
 fn short_claims_are_refused() {
     // DEFAULT_POOL_MIN_HELLO_LEN: a ClientHello shorter than 256 bytes is
     // never fragmented by a real client
-    let mut a = acceptor(server_config());
+    let mut a = buffered_acceptor(server_config());
     let now = Instant::now();
     let (r, _) = accept(&mut a, now, &fragment(0, 0, 255, 0, &[1; 200]));
     assert!(matches!(r, Accept::Drop(DropReason::Fragmented)));
@@ -958,7 +1000,7 @@ fn nearly_complete_short_claims_do_not_outrank_a_genuine_hello() {
     // path's MTU: the genuine hello is taken and completes, at once and
     // just before the flood would go stale
     for wait in [Duration::ZERO, Duration::from_millis(1999)] {
-        let mut p = Pair::new(server_config(), hybrid_client());
+        let mut p = buffered_pair();
         let start = p.now;
         let max = p.acceptor.pool_config().max_bytes;
         let mut out = vec![0u8; 4096];
@@ -1020,8 +1062,10 @@ fn what_it_costs_to_hold_the_pool() {
     // charged than the genuine client does. 2000-byte claims with 1999
     // bytes sent rank above it; about 260 of them (520 KB on the wire)
     // fill 1 MiB, and a genuine hello is refused until they go stale
-    // (STALE_AFTER, 2 s): holding the pool costs about 260 KB/s (2 Mbit/s)
-    let mut p = Pair::new(server_config(), hybrid_client());
+    // (STALE_AFTER, 2 s): holding the pool costs about 260 KB/s (2 Mbit/s).
+    // That is the buffered pool of M10; `what_it_costs_now` measures the
+    // defaults
+    let mut p = buffered_pair();
     let start = p.now;
     let mut out = vec![0u8; 4096];
     let bytes = vec![1u8; 1999];
@@ -1043,6 +1087,546 @@ fn what_it_costs_to_hold_the_pool() {
         p.deliver(x);
     }
     assert_eq!(p.replies.len(), 1);
+    p.run();
+    assert!(p.complete());
+}
+
+// ------------------------------------------------------------------ streaming
+
+/// A ClientHello1 body of exactly `len` bytes that the codec decodes (an
+/// X25519 share, padded): what a forger who wants to stay in the streamed
+/// pool must send.
+fn valid_body(len: usize) -> Vec<u8> {
+    let mut c = ClientConfig::new();
+    c.extra_extensions = vec![(21, Vec::new())];
+    let base = hello_body(c.clone()).len();
+    assert!(len >= base, "{len} < {base}");
+    c.extra_extensions = vec![(21, vec![0; len - base])];
+    let b = hello_body(c);
+    assert_eq!(b.len(), len);
+    b
+}
+
+#[test]
+fn streamed_fragments_out_of_order_wait_for_the_retransmission() {
+    // a streamed hello takes its bytes in order: the tail before the head
+    // (300 bytes, more than the 64 held) is dropped, the head is kept, and
+    // the client's retransmission completes the hello
+    let mut p = Pair::new(server_config(), hybrid_client());
+    let mut ch1 = p.client_output();
+    assert_eq!(ch1.len(), 2);
+    ch1.reverse();
+    for d in ch1 {
+        p.deliver(d);
+    }
+    assert!(p.replies.is_empty());
+    assert_eq!(p.acceptor.pending_streamed_hellos(), 1);
+    p.advance(Duration::from_secs(1));
+    p.run();
+    assert!(p.complete());
+    assert_eq!(p.conn().negotiated().group, NamedGroup::X25519_MLKEM768);
+}
+
+#[test]
+fn a_short_tail_first_is_held() {
+    // within PoolTuning::max_out_of_order_bytes (64): the tail is held
+    // and the head completes the hello at once
+    let body = hello_body(hybrid_client());
+    let cut = body.len() - 40;
+    let frags = fragments(3, 0, &body, &[cut]);
+    let mut a = acceptor(server_config());
+    let now = Instant::now();
+    let (r, _) = accept(&mut a, now, &frags[1]);
+    assert!(matches!(r, Accept::Pending), "{r:?}");
+    let (r, reply) = accept(&mut a, now, &frags[0]);
+    assert!(matches!(r, Accept::Reply(_)), "{r:?}");
+    // the record number of the hello's last record
+    assert_eq!(plain_handshake(&reply).unwrap().0, 4);
+    // with no allowance the tail is dropped
+    let mut c = PoolConfig::default();
+    c.tuning.max_out_of_order_bytes = 0;
+    let mut a = acceptor(server_config()).with_pool_config(c).unwrap();
+    let (r, _) = accept(&mut a, now, &frags[1]);
+    assert!(matches!(r, Accept::Drop(DropReason::Fragmented)), "{r:?}");
+}
+
+#[test]
+fn a_streamed_hello_gets_the_reply_of_the_whole_hello() {
+    // the HelloRetryRequest (and so the cookie: Hash(ClientHello1) and the
+    // binding) of a streamed hello is the one the whole hello gets, for
+    // any cuts, duplicates included, with one configuration (the hash of
+    // its suite only) and with a chooser (every hash)
+    for client in [hybrid_client(), {
+        let mut c = hybrid_client();
+        c.server_name = Some("server.test".into());
+        c.alpn = vec![b"h3".to_vec(), b"echo".to_vec()];
+        c.suites = vec![
+            dtls13_codec::CipherSuite::TLS_AES_256_GCM_SHA384,
+            dtls13_codec::CipherSuite::TLS_AES_128_GCM_SHA256,
+        ];
+        c
+    }] {
+        let body = hello_body(client);
+        let now = Instant::now();
+        let whole = client::plaintext_handshake(HandshakeType::CLIENT_HELLO, 0, 5, &body);
+        let (_, reply) = accept(&mut buffered_acceptor(server_config()), now, &whole);
+        let (_, _, _, expected) = plain_handshake(&reply).unwrap();
+        let fixed = || acceptor(server_config());
+        let chooser = || {
+            Acceptor::new(
+                Arc::new(server_config()),
+                CookiePolicy::Always(cookie_keys()),
+            )
+            .with_time_provider(Arc::new(FixedTime(NOW_UNIX)))
+        };
+        for make in [&fixed as &dyn Fn() -> Acceptor, &chooser] {
+            for cuts in [
+                vec![1],
+                vec![2, 3, 4],
+                vec![34, 35, 36],
+                vec![700],
+                vec![100, 900, 1300],
+            ] {
+                let mut a = make();
+                let frags = fragments(5, 0, &body, &cuts);
+                let total: usize = frags.iter().map(Vec::len).sum();
+                let mut got = None;
+                for (i, f) in frags.iter().enumerate() {
+                    // and each one again
+                    for _ in 0..2 {
+                        if let (Accept::Reply(_), r) = accept(&mut a, now, f) {
+                            assert!(got.is_none());
+                            assert_eq!(i, frags.len() - 1);
+                            got = Some(r);
+                        }
+                    }
+                }
+                let r = got.unwrap_or_else(|| panic!("{cuts:?}: no reply"));
+                let (seq, _, _, hrr) = plain_handshake(&r).unwrap();
+                assert_eq!(hrr, expected, "{cuts:?}");
+                assert_eq!(seq, 5 + frags.len() as u64 - 1);
+                assert!(r.len() <= 3 * total);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_streamed_hello_is_small() {
+    // what one pending streamed hello is charged, whatever its length:
+    // with one configuration and a client offering SHA-256 suites only,
+    // the hashes of SHA-384 are dropped once its suites are read
+    let mut a = acceptor(server_config());
+    let now = Instant::now();
+    let body = valid_body(4000);
+    let (r, _) = accept(&mut a, now, &fragment(0, 0, 4000, 0, &body[..1000]));
+    assert!(matches!(r, Accept::Pending));
+    let one = a.pending_bytes();
+    eprintln!("a streamed hello is charged {one} bytes");
+    assert!(one <= 2560, "{one}");
+    // the same hello buffered: 4000 + ENTRY_OVERHEAD
+    let mut b = buffered_acceptor(server_config());
+    let _ = accept(&mut b, now, &fragment(0, 0, 4000, 0, &body[..1000]));
+    assert_eq!(b.pending_bytes(), 4000 + ENTRY_OVERHEAD);
+}
+
+#[test]
+fn junk_cannot_stay_in_the_streamed_pool() {
+    // a streamed hello is checked as it comes: bytes the codec would
+    // refuse drop it at once (and are not answered)
+    let mut a = acceptor(server_config());
+    let now = Instant::now();
+    let (r, _) = accept(&mut a, now, &fragment(0, 0, 1500, 0, &[0x5a; 1000]));
+    assert!(matches!(r, Accept::Drop(DropReason::Malformed)), "{r:?}");
+    assert_eq!(a.pending_hellos(), 0);
+    // a valid start, then junk
+    let body = valid_body(1500);
+    let (r, _) = accept(&mut a, now, &fragment(0, 0, 1500, 0, &body[..100]));
+    assert!(matches!(r, Accept::Pending));
+    let (r, _) = accept(&mut a, now, &fragment(1, 0, 1500, 100, &[0xff; 900]));
+    assert!(matches!(r, Accept::Drop(DropReason::Malformed)), "{r:?}");
+    assert_eq!(a.pending_hellos(), 0);
+}
+
+#[test]
+fn under_when_needed_hellos_are_buffered() {
+    // CookiePolicy::WhenNeeded may use ClientHello1's key share: its
+    // fragments are buffered whole
+    let a = Acceptor::with_config(server_config(), CookiePolicy::WhenNeeded(cookie_keys()))
+        .with_time_provider(Arc::new(FixedTime(NOW_UNIX)));
+    let mut p = Pair::with_acceptor(a, hybrid_client());
+    let ch1 = p.client_output();
+    p.deliver(ch1[0].clone());
+    assert_eq!(p.acceptor.pending_hellos(), 1);
+    assert_eq!(p.acceptor.pending_streamed_hellos(), 0);
+    for d in &ch1[1..] {
+        p.deliver(d.clone());
+    }
+    p.run();
+    assert!(p.complete());
+}
+
+#[test]
+fn a_client_hello2_goes_to_the_reserve() {
+    // after the HelloRetryRequest the address is remembered: ClientHello2's
+    // fragments are buffered whole, charged to the reserve
+    let mut p = Pair::new(server_config(), hybrid_client());
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    assert!(p.acceptor.recently_retried(p.now, &client_address()));
+    p.server_to_client();
+    let ch2 = p.client_output();
+    assert!(ch2.len() >= 2);
+    p.deliver(ch2[0].clone());
+    assert_eq!(p.acceptor.pending_streamed_hellos(), 0);
+    assert!(p.acceptor.pending_reserved_bytes() > 0);
+    for d in &ch2[1..] {
+        p.deliver(d.clone());
+    }
+    p.run();
+    assert!(p.complete());
+    assert_eq!(p.acceptor.pending_bytes(), 0);
+}
+
+#[test]
+fn a_forgotten_client_hello2_is_recovered() {
+    // ClientHello2 after the address was forgotten (here: the cache's
+    // lifetime passed) is streamed as a ClientHello1, its key share is
+    // gone; its valid cookie makes the pool remember the address, and the
+    // client's retransmission completes the handshake
+    let mut c = PoolConfig::default();
+    c.tuning.hrr_cache_lifetime = Duration::from_secs(2);
+    let a = acceptor(server_config()).with_pool_config(c).unwrap();
+    let mut p = Pair::with_acceptor(a, hybrid_client());
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    p.server_to_client();
+    // ClientHello2 delayed past the cache's lifetime
+    let ch2 = p.client_output();
+    p.now += Duration::from_secs(3);
+    assert!(!p.acceptor.recently_retried(p.now, &client_address()));
+    for d in ch2 {
+        p.deliver(d);
+    }
+    assert!(
+        p.drops.contains(&DropReason::StreamedClientHello2),
+        "{:?}",
+        p.drops
+    );
+    assert!(p.conn.is_none());
+    assert!(p.acceptor.recently_retried(p.now, &client_address()));
+    p.advance(Duration::from_secs(1));
+    p.run();
+    assert!(p.complete());
+    // a forged cookie in a streamed ClientHello2 gets the alert of RFC
+    // 9147 §5.1, as in a whole one
+    let mut c = PoolConfig::default();
+    c.tuning.hrr_cache_lifetime = Duration::from_millis(100);
+    let a = acceptor(server_config()).with_pool_config(c).unwrap();
+    let mut p = Pair::with_acceptor(a, hybrid_client());
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    let mut hrr = p.server_output().remove(0);
+    let n = hrr.len();
+    // flip a bit of the cookie's tag
+    hrr[n - 1] ^= 1;
+    p.client.handle_datagram(p.now, &mut hrr);
+    p.now += Duration::from_millis(200);
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    assert_eq!(p.replies.len(), 1);
+    assert_eq!(
+        plain_alert(&p.replies[0]),
+        Some(AlertDescription::ILLEGAL_PARAMETER)
+    );
+}
+
+#[test]
+fn ack_requests_ask_for_the_missing_fragment() {
+    // PoolTuning::ack_requests: a hello in four fragments (MTU 400), the
+    // second lost. The third arrives past the gap: the pool answers with
+    // an ACK of the first, the client resends the rest at once (RFC 9147
+    // §7.3), without waiting for its timer
+    let mut c = PoolConfig::default();
+    c.tuning.ack_requests = true;
+    let a = acceptor(server_config()).with_pool_config(c).unwrap();
+    let mut client = hybrid_client();
+    client.mtu = 400;
+    let mut p = Pair::with_acceptor(a, client);
+    let ch1 = p.client_output();
+    assert!(ch1.len() >= 4, "{}", ch1.len());
+    let first_len = ch1[0].len();
+    p.deliver(ch1[0].clone());
+    p.deliver(ch1[2].clone());
+    assert_eq!(p.acks.len(), 1);
+    let ack = p.acks[0].clone();
+    // within what the hello's datagrams brought
+    assert!(ack.len() <= first_len);
+    let recs = plain_records(&ack);
+    assert_eq!(recs[0].0, ContentType::ACK);
+    let parsed = <dtls13_codec::Ack as Decode>::decode_exact(&recs[0].3).unwrap();
+    let acked: Vec<u64> = parsed
+        .record_numbers
+        .iter()
+        .map(|r| r.sequence_number)
+        .collect();
+    assert_eq!(acked, [0]);
+    // more past the gap at the same point: no second ACK
+    p.deliver(ch1[3].clone());
+    assert_eq!(p.acks.len(), 1);
+    // the client gets the ACK and resends what is not acknowledged
+    p.server_to_client();
+    let resent = p.client_output();
+    assert!(!resent.is_empty());
+    assert!(resent.len() < ch1.len());
+    for d in resent {
+        p.deliver(d);
+    }
+    assert_eq!(p.replies.len(), 1, "the hello is whole without a timer");
+    p.run();
+    assert!(p.complete());
+}
+
+#[test]
+fn ack_requests_stay_within_the_budget() {
+    // a forger who sends a small valid start and then fragments past it
+    // gets one ACK per position at most, and never more ACK bytes than its
+    // in-order datagrams brought
+    let mut c = PoolConfig::default();
+    c.tuning.ack_requests = true;
+    let mut a = acceptor(server_config()).with_pool_config(c).unwrap();
+    let now = Instant::now();
+    let body = valid_body(2000);
+    let mut sent = 0;
+    let mut acked = 0;
+    let mut out = vec![0u8; 4096];
+    let mut seq = 0;
+    for start in [0usize, 60, 120] {
+        let d = fragment(seq, 0, 2000, start, &body[start..start + 60]);
+        seq += 1;
+        sent += d.len();
+        let _ = a.accept(now, &client_address(), &d, &mut out);
+        for k in 0..20 {
+            let off = 1000 + k * 10;
+            let d = fragment(seq, 0, 2000, off, &body[off..off + 5]);
+            seq += 1;
+            if let Accept::PendingAck(n) = a.accept(now, &client_address(), &d, &mut out) {
+                acked += n;
+            }
+        }
+    }
+    assert!(acked > 0);
+    assert!(acked <= sent, "{acked} > {sent}");
+}
+
+#[test]
+fn a_flood_of_streamed_claims_between_the_fragments_of_a_hello() {
+    // the probes of M10 against the defaults: one-byte claims of 8 KiB,
+    // nearly complete short claims, valid starts of every length (a
+    // ladder), from spoofed addresses or the ports of one host, between
+    // the two fragments of a genuine hello
+    let mut out = vec![0u8; 4096];
+    let one_byte = fragment(0, 0, 8192, 0, &[0xfe]);
+    let short = valid_body(256);
+    let ladder: Vec<Vec<u8>> = (0..400)
+        .map(|i| {
+            let len = 300 + 3 * i;
+            fragment(0, 0, len, 0, &valid_body(len)[..len - 1])
+        })
+        .collect();
+    let floods: Vec<(&str, Vec<Vec<u8>>)> = vec![
+        ("one byte of 8 KiB", vec![one_byte; 20_000]),
+        (
+            "255 of 256",
+            vec![fragment(0, 0, 256, 0, &short[..255]); 5000],
+        ),
+        ("ladder", ladder),
+    ];
+    for (name, flood) in floods {
+        let mut p = Pair::new(server_config(), hybrid_client());
+        let ch1 = p.client_output();
+        let now = p.now;
+        p.deliver(ch1[0].clone());
+        for (i, d) in flood.iter().enumerate() {
+            let _ = p.acceptor.accept(now, &port(i as u32), d, &mut out);
+            assert!(p.acceptor.pending_bytes() <= p.acceptor.pool_config().max_bytes);
+        }
+        for x in &ch1[1..] {
+            p.deliver(x.clone());
+        }
+        assert_eq!(
+            p.replies.len(),
+            1,
+            "{name}: the genuine hello was pushed out"
+        );
+        p.run();
+        assert!(p.complete(), "{name}");
+    }
+}
+
+#[test]
+fn a_spoofed_flood_does_not_take_the_reserve() {
+    // floods of streamed hellos (valid starts, outranking anything) and of
+    // buffered junk from addresses never sent a HelloRetryRequest fill the
+    // general part of the pool; a ClientHello2 still gets the reserve
+    let mut p = Pair::new(server_config(), hybrid_client());
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    p.server_to_client();
+    let now = p.now;
+    let mut out = vec![0u8; 4096];
+    let body = valid_body(3000);
+    for i in 0..5000u32 {
+        let d = fragment(0, 0, 3000, 0, &body[..2900]);
+        let _ = p.acceptor.accept(now, &spoofed(i), &d, &mut out);
+    }
+    assert_eq!(p.acceptor.pending_reserved_bytes(), 0);
+    assert!(
+        p.acceptor.pending_hellos() > 400,
+        "{}",
+        p.acceptor.pending_hellos()
+    );
+    let ch2 = p.client_output();
+    for d in ch2 {
+        p.deliver(d);
+    }
+    p.run();
+    assert!(p.complete());
+}
+
+/// Fills the general part of the pool with streamed hellos whose first
+/// fragment outranks `genuine` (the genuine first fragment's body bytes)
+/// and returns (hellos, bytes sent).
+fn fill_streamed(p: &mut Pair, genuine: usize) -> (usize, usize) {
+    let mut out = vec![0u8; 4096];
+    let len = genuine + 200;
+    let body = valid_body(len);
+    let d = fragment(0, 0, len, 0, &body[..genuine + 8]);
+    let mut sent = 0;
+    for i in 0..100_000u32 {
+        let before = p.acceptor.pending_hellos();
+        sent += d.len();
+        let _ = p.acceptor.accept(p.now, &spoofed(i), &d, &mut out);
+        if p.acceptor.pending_hellos() == before {
+            sent -= d.len();
+            break;
+        }
+    }
+    (p.acceptor.pending_hellos(), sent)
+}
+
+#[test]
+fn what_it_costs_now() {
+    // the honest limits of the defaults (docs/DESIGN.md §7, "As
+    // implemented (streaming)"), for the test client's hybrid hello at
+    // MTU 1200 (first fragment about 1150 bytes) and OpenSSL's at MTU
+    // 1500 (1447 bytes of the hello in the first datagram)
+    let stale = dtls13_handshake::STALE_AFTER.as_secs_f64();
+    for (name, genuine) in [("mtu 1200", 1150usize), ("openssl mtu 1500", 1447)] {
+        let mut p = Pair::new(server_config(), hybrid_client());
+        let (hellos, sent) = fill_streamed(&mut p, genuine);
+        eprintln!(
+            "ClientHello1, {name}: {hellos} streamed hellos hold the general part \
+             ({} bytes charged), {sent} bytes sent: {:.1} Mbit/s to hold it",
+            p.acceptor.pending_bytes(),
+            sent as f64 * 8.0 / stale / 1e6
+        );
+        assert!(hellos > 400, "{hellos}");
+    }
+    // a genuine ClientHello1 is refused while they last, and taken once
+    // they are stale
+    let mut p = Pair::new(server_config(), hybrid_client());
+    let start = p.now;
+    let ch1 = p.client_output();
+    let genuine = plain_records(&ch1[0])[0].3.len() - 12;
+    let _ = fill_streamed(&mut p, genuine);
+    p.deliver(ch1[0].clone());
+    assert!(p.drops.contains(&DropReason::Fragmented));
+    p.now = start + dtls13_handshake::STALE_AFTER;
+    for x in ch1 {
+        p.deliver(x);
+    }
+    assert_eq!(p.replies.len(), 1);
+    // ClientHello2: each forged one in the reserve needs an address that
+    // was sent a HelloRetryRequest (one small ClientHello1, renewed every
+    // 30 s) and a buffered fragment that outranks the genuine
+    // ClientHello2's first one (the test client's: about 1150 of 1540
+    // bytes, 0.32 per byte charged; a claim of 1400 bytes sent whole but
+    // one byte scores 0.41). A genuine ClientHello2 the reserve refuses
+    // tries the general part, so blocking it also needs that part held
+    // above its score: streamed hellos of 0.32 x 2061 bytes (700 sent)
+    let mut p = Pair::new(server_config(), hybrid_client());
+    let start = p.now;
+    let mut out = vec![0u8; 4096];
+    let small = {
+        let mut c = ClientConfig::new();
+        c.mtu = 16000;
+        client_hello1(c).1
+    };
+    let claim = 1400;
+    let junk = vec![0x33u8; claim];
+    let frag = fragment(0, 1, claim, 0, &junk[..claim - 1]);
+    let (mut ch1_bytes, mut frag_bytes, mut i) = (0, 0, 0u32);
+    let reserve = p.acceptor.pool_config().effective_reserved_bytes();
+    while p.acceptor.pending_reserved_bytes() + claim + ENTRY_OVERHEAD <= reserve {
+        let r = p.acceptor.accept(p.now, &spoofed(i), &small, &mut out);
+        assert!(matches!(r, Accept::Reply(_)));
+        ch1_bytes += small.len();
+        let r = p.acceptor.accept(p.now, &spoofed(i), &frag, &mut out);
+        assert!(matches!(r, Accept::Pending), "{r:?}");
+        frag_bytes += frag.len();
+        i += 1;
+    }
+    let reserve_rate = (frag_bytes as f64 / stale + ch1_bytes as f64 / 30.0) * 8.0 / 1e6;
+    eprintln!(
+        "ClientHello2, the reserve: {i} forged hellos ({} bytes charged), {frag_bytes} bytes \
+         of fragments every {stale} s and {ch1_bytes} bytes of ClientHello1s every 30 s: \
+         {reserve_rate:.2} Mbit/s",
+        p.acceptor.pending_reserved_bytes(),
+    );
+    // the genuine client's ClientHello1 is answered before the general
+    // part is filled
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    p.server_to_client();
+    let ch2 = p.client_output();
+    let (hellos_before, _) = (p.acceptor.pending_hellos(), 0);
+    let (_, general_bytes) = {
+        let mut g = 0;
+        let body = valid_body(1500);
+        let d = fragment(0, 0, 1500, 0, &body[..700]);
+        let mut k = 0u32;
+        loop {
+            let before = p.acceptor.pending_hellos();
+            let _ = p
+                .acceptor
+                .accept(p.now, &spoofed(1_000_000 + k), &d, &mut out);
+            if p.acceptor.pending_hellos() == before {
+                break;
+            }
+            g += d.len();
+            k += 1;
+        }
+        (k, g)
+    };
+    let general_rate = general_bytes as f64 / stale * 8.0 / 1e6;
+    eprintln!(
+        "ClientHello2, the general part above it: {} streamed hellos, {general_bytes} bytes \
+         every {stale} s: {general_rate:.2} Mbit/s; both: {:.2} Mbit/s",
+        p.acceptor.pending_hellos() - hellos_before,
+        reserve_rate + general_rate
+    );
+    p.deliver(ch2[0].clone());
+    assert!(p.drops.contains(&DropReason::Fragmented));
+    // once they are stale, the client's retransmission gets through
+    p.now = start + dtls13_handshake::STALE_AFTER;
+    p.advance(Duration::from_secs(1));
     p.run();
     assert!(p.complete());
 }

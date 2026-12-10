@@ -8,6 +8,23 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Changed
 
+- The pending ClientHello pool streams a fragmented ClientHello1 that
+  will get a HelloRetryRequest anyway (`CookiePolicy::Always`, or
+  `accept_requiring_cookie`): its fragments are taken in order into the
+  hashes the cookie needs and a parser that keeps only what the
+  HelloRetryRequest and `ChooseConfig` read, about 2 KB per pending
+  hello whatever its length (the HelloRetryRequest and its cookie are the
+  bytes the whole hello gets). Fragments past a gap are dropped (up to 64
+  bytes held) and the client's retransmission fills it. ClientHello2s and
+  `CookiePolicy::WhenNeeded` hellos are still buffered whole, the
+  ClientHello2s of addresses sent a HelloRetryRequest recently in a
+  reserved quarter of the pool (docs/DESIGN.md §7, "As implemented
+  (streaming)").
+- `PoolConfig` has three settings, `max_bytes` (now 2 MiB), `streaming`
+  (on) and `lifetime` (now a keepalive: 5 s without new bytes); the
+  others moved to `PoolConfig::tuning` (`PoolTuning`), whose defaults
+  follow from the budget and the lifetime.
+
 - `Acceptor::route` sends a retransmitted later fragment of a
   connection's own ClientHello to the connection during the handshake,
   which compares its bytes; after a mismatch (a hello joined wrongly from
@@ -18,6 +35,16 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   not take, or a ClientHello longer than `MAX_CLIENT_HELLO_LEN`.
 
 ### Added
+
+- `PoolTuning` (the reserve for ClientHello2s, the address cache, the
+  absolute lifetime, the stale threshold, the bytes held out of order,
+  ACK requests, the per-address limits), `PoolConfig::effective_*`,
+  `Accept::PendingAck` (an ACK of a streamed ClientHello's records after a
+  gap, with `PoolTuning::ack_requests`; off by default, OpenSSL 4.1.1
+  refuses it), `DropReason::StreamedClientHello2`,
+  `Acceptor::with_crypto_provider`, `pending_streamed_hellos`,
+  `pending_reserved_bytes`, `recently_retried`, and the constants
+  `DEFAULT_POOL_OUT_OF_ORDER_BYTES` and `DEFAULT_HRR_CACHE_LIFETIME`.
 
 - The pending ClientHello pool of the `Acceptor` (docs/DESIGN.md §7.2):
   a ClientHello in several fragments (an X25519MLKEM768 hello on a path

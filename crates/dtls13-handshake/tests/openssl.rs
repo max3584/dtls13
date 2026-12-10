@@ -469,6 +469,8 @@ cases!(
     hybrid_mtu1500,
     hybrid_mtu1500_server_1200,
     hybrid_lost_fragments,
+    hybrid_lost_tail,
+    hybrid_middle_fragment_lost,
     hybrid_loss,
     hybrid_only,
     hrr_to_hybrid,

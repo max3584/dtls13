@@ -9,19 +9,22 @@ use std::time::Instant;
 use dtls13_cert::ClientHelloInfo;
 use dtls13_codec::{AlertDescription, HandshakeType};
 use dtls13_cookie::{ClientAddress, CookieKeys, HrrState, MAX_DTLS13_COOKIE_LEN, UnixTime};
+use dtls13_crypto::CryptoProvider;
 use dtls13_keys::ClientHello1Hash;
 
 use crate::config::{ServerConfig, SystemTimeProvider, TimeProvider};
 use crate::error::Error;
 use crate::hello::{self, AfterRetry, BINDING_LEN, Hello};
-use crate::pool::{MAX_FRAGMENTS_PER_DATAGRAM, Pool, PoolConfig, Pooled};
+use crate::pool::{MAX_FRAGMENTS_PER_DATAGRAM, Pool, PoolConfig, Pooled, StreamDone};
 use crate::server::{Retry, ServerConnection, Setup, first_flight_bound};
+use crate::stream::{MAX_SKELETON_LEN, StreamSetup, StreamedHello};
 use crate::wire;
 
 /// The largest ClientHello body the acceptor reads from one datagram. A
 /// ClientHello in several fragments (for example one with a hybrid key
 /// share on a path with a 1500-byte MTU) goes through the pending
-/// ClientHello pool, whose limit is [`PoolConfig::max_hello_len`]
+/// ClientHello pool, whose limit is
+/// [`PoolTuning::max_hello_len`](crate::PoolTuning::max_hello_len)
 /// (docs/DESIGN.md §7.2).
 pub const MAX_CLIENT_HELLO_LEN: usize = 16 * 1024;
 
@@ -70,10 +73,17 @@ pub enum DropReason {
     /// The ClientHello does not decode.
     Malformed,
     /// A fragment of a ClientHello that the pending ClientHello pool did
-    /// not take (longer than [`PoolConfig::max_hello_len`], inconsistent,
-    /// or the pool is off), or a ClientHello longer than
-    /// [`MAX_CLIENT_HELLO_LEN`].
+    /// not take (longer than [`PoolTuning::max_hello_len`](crate::PoolTuning::max_hello_len), inconsistent,
+    /// out of order, no room, or the pool is off), or a ClientHello longer
+    /// than [`MAX_CLIENT_HELLO_LEN`].
     Fragmented,
+    /// A ClientHello with a valid cookie (a ClientHello2) that came in
+    /// fragments from an address the pool did not remember sending a
+    /// HelloRetryRequest to, so it was streamed as a ClientHello1 and its
+    /// key share was not kept ([`PoolConfig::streaming`]). The address is
+    /// remembered now: the client's retransmission (RFC 9147 §5.8.2) is
+    /// reassembled whole and answered.
+    StreamedClientHello2,
     /// The ClientHello does not offer DTLS 1.3 (DTLS 1.2 comes with
     /// milestone M11).
     NotDtls13,
@@ -164,6 +174,12 @@ pub enum Accept {
     /// A fragment of a ClientHello, kept in the pending ClientHello pool
     /// until the rest arrives (docs/DESIGN.md §7.2). Nothing to send.
     Pending,
+    /// As [`Accept::Pending`], and send `out[..n]` to the client: an ACK
+    /// (RFC 9147 §7) of the ClientHello records taken so far, after a
+    /// fragment past a gap, so that the client resends the missing ones at
+    /// once (RFC 9147 §7.3). Only with [`PoolTuning::ack_requests`](crate::PoolTuning::ack_requests); the
+    /// ACKs to a hello stay within the bytes its datagrams brought.
+    PendingAck(usize),
     /// Dropped silently.
     Drop(DropReason),
 }
@@ -172,14 +188,16 @@ pub enum Accept {
 /// [`accept`](Self::accept) takes `&mut self` for its scratch buffer, to
 /// refresh its cookie keys and for the pending ClientHello pool.
 ///
-/// The pool is the only thing it keeps per client: fragments of a
+/// The pool is the only thing it keeps per client: what it needs of a
 /// ClientHello that came in several records, until the hello is whole
-/// (bounded per address and in all, the fewest bytes received per byte
-/// charged or the stale out first, 10 s at most; see
-/// [`PoolConfig`] and docs/DESIGN.md §7.2). A ClientHello in one record
-/// never touches it. With several receive loops (SO_REUSEPORT), the
-/// kernel sends one client's datagrams to one socket, so each loop's
-/// acceptor sees all of a hello's fragments.
+/// (streamed for a ClientHello1 that gets a HelloRetryRequest anyway,
+/// buffered otherwise; bounded per address and in all, the fewest bytes
+/// received per byte charged or the stale out first; see [`PoolConfig`]
+/// and docs/DESIGN.md §7). A ClientHello in one record never touches it
+/// (its HelloRetryRequest only marks the address in the pool's fixed
+/// table of recent HelloRetryRequests). With several receive loops
+/// (SO_REUSEPORT), the kernel sends one client's datagrams to one socket,
+/// so each loop's acceptor sees all of a hello's fragments.
 pub struct Acceptor {
     chooser: Arc<dyn ChooseConfig>,
     cookies: CookieKeys,
@@ -187,6 +205,10 @@ pub struct Acceptor {
     time: Arc<dyn TimeProvider>,
     scratch: Vec<u8>,
     pool: Pool,
+    /// The hashes for streamed ClientHellos (`None`: buffered whole).
+    stream: Option<StreamSetup>,
+    /// Where a streamed hello's fields are written for parsing.
+    skeleton: Vec<u8>,
 }
 
 impl fmt::Debug for Acceptor {
@@ -196,6 +218,7 @@ impl fmt::Debug for Acceptor {
             .field("always_cookie", &self.always)
             .field("pending_hellos", &self.pool.len())
             .field("pending_bytes", &self.pool.bytes())
+            .field("streaming", &self.stream.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -204,11 +227,18 @@ impl Acceptor {
     /// An acceptor that picks configurations with `chooser`. Wall-clock
     /// time for the cookies comes from `SystemTime::now()`
     /// ([`with_time_provider`](Self::with_time_provider) to change it).
+    /// Streamed ClientHellos ([`PoolConfig::streaming`]) are hashed with
+    /// the aws-lc-rs provider (with the `aws-lc-rs` feature; see
+    /// [`with_crypto_provider`](Self::with_crypto_provider)).
     pub fn new(chooser: Arc<dyn ChooseConfig>, policy: CookiePolicy) -> Self {
         let (cookies, always) = match policy {
             CookiePolicy::Always(k) => (k, true),
             CookiePolicy::WhenNeeded(k) => (k, false),
         };
+        #[cfg(feature = "aws-lc-rs")]
+        let stream = StreamSetup::new(&*dtls13_crypto::aws_lc_rs::provider(), None);
+        #[cfg(not(feature = "aws-lc-rs"))]
+        let stream = None;
         Self {
             chooser,
             cookies,
@@ -216,12 +246,26 @@ impl Acceptor {
             time: Arc::new(SystemTimeProvider),
             scratch: vec![0; MAX_CLIENT_HELLO_LEN + 64],
             pool: Pool::new(PoolConfig::default()),
+            stream,
+            skeleton: vec![0; MAX_SKELETON_LEN],
         }
     }
 
-    /// Sets the bounds of the pending ClientHello pool (default
-    /// [`PoolConfig::default`]: 1 MiB, 4 hellos and 16 KiB per address,
-    /// hellos up to 8 KiB, 10 s). Hellos pending now are dropped.
+    /// Hashes streamed ClientHellos ([`PoolConfig::streaming`]) with
+    /// `provider`'s SHA-256 and SHA-384 (any provider gives the same
+    /// hashes). By default the aws-lc-rs provider (with the `aws-lc-rs`
+    /// feature), or the configuration's provider with
+    /// [`with_config`](Self::with_config). Without SHA-256, or without a
+    /// provider, fragmented ClientHellos are buffered whole.
+    pub fn with_crypto_provider(mut self, provider: Arc<dyn CryptoProvider>) -> Self {
+        let fixed = self.stream.as_mut().and_then(|s| s.take_fixed());
+        self.stream = StreamSetup::new(&*provider, fixed);
+        self
+    }
+
+    /// Sets the pending ClientHello pool (default [`PoolConfig::default`]:
+    /// a 2 MiB budget, a quarter of it for ClientHello2s, ClientHello1s
+    /// streamed, 5 s without new bytes). Hellos pending now are dropped.
     ///
     /// # Errors
     ///
@@ -242,6 +286,24 @@ impl Acceptor {
         self.pool.len()
     }
 
+    /// The pending ClientHellos that are streamed (the others are
+    /// buffered whole).
+    pub fn pending_streamed_hellos(&self) -> usize {
+        self.pool.streamed()
+    }
+
+    /// The bytes the pool's reserve
+    /// ([`PoolTuning::reserved_bytes`](crate::PoolTuning::reserved_bytes)) is charged for now.
+    pub fn pending_reserved_bytes(&self) -> usize {
+        self.pool.reserved_bytes()
+    }
+
+    /// Whether the pool remembers sending a HelloRetryRequest to `peer`
+    /// (its next fragmented hello is buffered, in the reserve).
+    pub fn recently_retried(&mut self, now: Instant, peer: &ClientAddress) -> bool {
+        self.pool.recently_retried(peer, now)
+    }
+
     /// The bytes the pool is charged for now (each pending hello's claimed
     /// length plus [`ENTRY_OVERHEAD`](crate::ENTRY_OVERHEAD)), at most
     /// [`PoolConfig::max_bytes`].
@@ -249,16 +311,28 @@ impl Acceptor {
         self.pool.bytes()
     }
 
-    /// Drops the pending ClientHellos older than [`PoolConfig::lifetime`].
+    /// Drops the pending ClientHellos past their time: no new bytes for
+    /// [`PoolConfig::lifetime`], or older than
+    /// [`PoolTuning::max_lifetime`](crate::PoolTuning::max_lifetime).
     /// [`accept`](Self::accept) does this on every call; call it from a
     /// timer to give the memory back when no ClientHellos come.
     pub fn expire_pending(&mut self, now: Instant) {
         self.pool.expire(now);
     }
 
-    /// An acceptor with one configuration for every client.
+    /// An acceptor with one configuration for every client. Streamed
+    /// ClientHellos are hashed with the configuration's provider, and
+    /// only with the hash of the suite it will choose.
     pub fn with_config(config: Arc<ServerConfig>, policy: CookiePolicy) -> Self {
-        Self::new(Arc::new(config), policy)
+        let fixed = config
+            .suites
+            .iter()
+            .map(|s| (s.suite(), s.hash().algorithm()))
+            .collect();
+        let stream = StreamSetup::new(&*config.provider, Some(fixed));
+        let mut a = Self::new(Arc::new(config), policy);
+        a.stream = stream;
+        a
     }
 
     /// Takes wall-clock time from `time` (cookie timestamps).
@@ -407,9 +481,20 @@ impl Acceptor {
             }
             (frag.fragment, frag.message_seq, record_seq, datagram.len())
         } else {
-            match self.pool_datagram(now, peer, datagram) {
+            // a new hello that will get a HelloRetryRequest anyway is
+            // streamed
+            let stream = self.stream.as_ref();
+            match pool_datagram(&mut self.pool, stream, require_cookie, now, peer, datagram) {
                 Pooled::Pending => return Accept::Pending,
+                Pooled::Ack(a) => {
+                    return match wire::plaintext_ack(&a.records[..a.n], a.seq, out) {
+                        Ok(n) => Accept::PendingAck(n),
+                        Err(_) => Accept::Pending,
+                    };
+                }
                 Pooled::Refused => return Accept::Drop(DropReason::Fragmented),
+                Pooled::Malformed => return Accept::Drop(DropReason::Malformed),
+                Pooled::Streamed(done) => return self.answer_streamed(now, peer, unix, &done, out),
                 Pooled::Complete(c) => {
                     pooled = c;
                     (
@@ -512,80 +597,141 @@ impl Acceptor {
                 };
             }
         }
-        self.hello_retry(&config, &hello, peer, unix, record_seq, received, out)
+        let reply = Reply {
+            record_seq,
+            received,
+            sent: 0,
+        };
+        self.hello_retry(&config, &hello, None, peer, unix, now, reply, out)
     }
 
-    /// Gives the ClientHello fragments of `datagram` (unprotected handshake
-    /// records of epoch 0) to the pool. The datagram's length goes to the
-    /// hello's reply budget once.
-    fn pool_datagram(&mut self, now: Instant, peer: &ClientAddress, datagram: &[u8]) -> Pooled {
-        let mut charge = datagram.len();
-        let mut result = Pooled::Refused;
-        let mut taken = 0;
-        for rec in dtls13_codec::records(datagram) {
-            let Ok(dtls13_codec::RawRecord::Plaintext(rec)) = rec else {
-                break;
-            };
-            if rec.content_type != dtls13_codec::ContentType::HANDSHAKE || rec.epoch != 0 {
-                break;
-            }
-            for frag in dtls13_codec::handshake_fragments(rec.fragment) {
-                let Ok(frag) = frag else { break };
-                if frag.msg_type != HandshakeType::CLIENT_HELLO {
-                    continue;
-                }
-                if taken == MAX_FRAGMENTS_PER_DATAGRAM {
-                    return result;
-                }
-                taken += 1;
-                match self
-                    .pool
-                    .push(now, peer, rec.sequence_number, &frag, charge)
-                {
-                    Pooled::Complete(c) => return Pooled::Complete(c),
-                    Pooled::Pending => {
-                        charge = 0;
-                        result = Pooled::Pending;
-                    }
-                    Pooled::Refused => {}
-                }
-            }
+    /// Answers a whole streamed ClientHello: from the fields it kept and
+    /// its hashes, the HelloRetryRequest the whole hello would get (the
+    /// same bytes: the skeleton gives the same choices, the hashes are of
+    /// the hello's own bytes).
+    fn answer_streamed(
+        &mut self,
+        now: Instant,
+        peer: &ClientAddress,
+        unix: UnixTime,
+        done: &StreamDone,
+        out: &mut [u8],
+    ) -> Accept {
+        if !done.hello.dtls13 {
+            return Accept::Drop(DropReason::NotDtls13);
         }
-        result
+        // the skeleton buffer is lent out while the hello borrows it
+        let mut buf = core::mem::take(&mut self.skeleton);
+        let r = self.answer_skeleton(now, peer, unix, done, &mut buf, out);
+        self.skeleton = buf;
+        r
+    }
+
+    fn answer_skeleton(
+        &mut self,
+        now: Instant,
+        peer: &ClientAddress,
+        unix: UnixTime,
+        done: &StreamDone,
+        buf: &mut [u8],
+        out: &mut [u8],
+    ) -> Accept {
+        let Some(n) = done.hello.skeleton(buf) else {
+            return Accept::Drop(DropReason::Internal);
+        };
+        let Ok(hello) = Hello::parse(&buf[..n], dtls13_codec::Limits::DEFAULT) else {
+            return Accept::Drop(DropReason::Internal);
+        };
+        let Some(config) = self.chooser.choose(&hello.info()) else {
+            return Accept::Drop(DropReason::NoConfig);
+        };
+        if let Some(cookie) = &done.hello.cookie {
+            // a ClientHello2 the pool took for a ClientHello1: its key
+            // share is gone, but a valid cookie proves the address, so its
+            // retransmission is buffered whole
+            return match self.cookies.verify_dtls13(unix, peer, cookie) {
+                Ok(_) => {
+                    self.pool.remember(peer, now);
+                    Accept::Drop(DropReason::StreamedClientHello2)
+                }
+                // RFC 9147 §5.1, as for a whole hello
+                Err(e) if e.is_invalid() => {
+                    match wire::plaintext_alert(
+                        AlertDescription::ILLEGAL_PARAMETER,
+                        done.record_seq,
+                        out,
+                    ) {
+                        Ok(n) => Accept::Reply(n),
+                        Err(_) => Accept::Drop(DropReason::BufferTooSmall),
+                    }
+                }
+                Err(_) => Accept::Drop(DropReason::Internal),
+            };
+        }
+        let reply = Reply {
+            record_seq: done.record_seq,
+            received: done.received,
+            sent: done.sent,
+        };
+        self.hello_retry(
+            &config,
+            &hello,
+            Some(&done.hello),
+            peer,
+            unix,
+            now,
+            reply,
+            out,
+        )
     }
 
     /// Answers a ClientHello without a cookie with a HelloRetryRequest.
+    /// `streamed` has the hashes of a streamed hello (whose `hello` is the
+    /// skeleton); otherwise they are computed from `hello`'s body.
     #[allow(clippy::too_many_arguments)]
     fn hello_retry(
         &mut self,
         config: &ServerConfig,
         hello: &Hello<'_>,
+        streamed: Option<&StreamedHello>,
         peer: &ClientAddress,
         unix: UnixTime,
-        record_seq: u64,
-        datagram_len: usize,
+        now: Instant,
+        reply: Reply,
         out: &mut [u8],
     ) -> Accept {
         let Some(choice) = hello::choose_hrr(config, hello) else {
             return Accept::Drop(DropReason::NoCommonParameters);
         };
-        let body = hello.ch_body;
-        // Hash(ClientHello1) = Hash(msg_type || uint24 length || body)
-        // (RFC 8446 §4.4.1), in one call so that nothing is allocated
-        let Some(header_and_body) = self.scratch.get_mut(..body.len() + 4) else {
-            return Accept::Drop(DropReason::Fragmented);
-        };
-        let [_, a, b, c] = (body.len() as u32).to_be_bytes();
-        header_and_body[..4].copy_from_slice(&[HandshakeType::CLIENT_HELLO.0, a, b, c]);
-        header_and_body[4..].copy_from_slice(body);
-        let ch1_hash = choice.suite.hash().hash(header_and_body);
-        let Some(binding) = hello::retry_binding(choice.suite, hello, &mut self.scratch) else {
-            return Accept::Drop(DropReason::Internal);
+        let computed;
+        let (ch1_hash, binding) = match streamed {
+            Some(s) => match s.digest(choice.suite.hash().algorithm()) {
+                Some(d) => (d.client_hello1.as_bytes(), d.binding),
+                None => return Accept::Drop(DropReason::Internal),
+            },
+            None => {
+                let body = hello.ch_body;
+                // Hash(ClientHello1) = Hash(msg_type || uint24 length ||
+                // body) (RFC 8446 §4.4.1), in one call so that nothing is
+                // allocated
+                let Some(header_and_body) = self.scratch.get_mut(..body.len() + 4) else {
+                    return Accept::Drop(DropReason::Fragmented);
+                };
+                let [_, a, b, c] = (body.len() as u32).to_be_bytes();
+                header_and_body[..4].copy_from_slice(&[HandshakeType::CLIENT_HELLO.0, a, b, c]);
+                header_and_body[4..].copy_from_slice(body);
+                computed = choice.suite.hash().hash(header_and_body);
+                let Some(binding) = hello::retry_binding(choice.suite, hello, &mut self.scratch)
+                else {
+                    return Accept::Drop(DropReason::Internal);
+                };
+                (computed.as_bytes(), binding)
+            }
         };
         let state = HrrState {
             cipher_suite: choice.suite.suite(),
             selected_group: choice.selected_group,
-            client_hello1_hash: ch1_hash.as_bytes(),
+            client_hello1_hash: ch1_hash,
             extra: &binding,
         };
         let mut cookie = [0u8; MAX_DTLS13_COOKIE_LEN];
@@ -604,6 +750,7 @@ impl Acceptor {
         ) else {
             return Accept::Drop(DropReason::Internal);
         };
+        let record_seq = reply.record_seq;
         // RFC 9147 §5.2: "The first message each side transmits in each
         // association always has message_seq = 0". The record reuses the
         // ClientHello's sequence number, as RFC 6347 §4.2.1 asks of a
@@ -622,10 +769,13 @@ impl Acceptor {
         // RFC 9147 §5.1: "A server SHOULD limit the amount of data it sends
         // toward a client address to three times the amount of data sent
         // by the client before it verifies that the client is able to
-        // receive data at that address."
-        if n > datagram_len.saturating_mul(3) {
+        // receive data at that address." An ACK sent for the hello counts.
+        if n > reply.received.saturating_mul(3).saturating_sub(reply.sent) {
             return Accept::Drop(DropReason::Amplification);
         }
+        // its next fragmented hello is most likely the ClientHello2: the
+        // pool buffers it whole, in its reserve
+        self.pool.remember(peer, now);
         Accept::Reply(n)
     }
 
@@ -671,6 +821,79 @@ impl Acceptor {
         };
         ServerConnection::accept(config, setup.into_setup(hello, neg, Some(retry), true))
     }
+}
+
+/// Where a HelloRetryRequest goes and what it may cost.
+#[derive(Clone, Copy)]
+struct Reply {
+    /// Its record sequence number.
+    record_seq: u64,
+    /// The bytes of the datagrams that carried the hello.
+    received: usize,
+    /// The bytes already sent for the hello (ACKs).
+    sent: usize,
+}
+
+/// Gives the ClientHello fragments of `datagram` (unprotected handshake
+/// records of epoch 0) to the pool. The datagram's length goes to the
+/// hello's reply budget once.
+fn pool_datagram(
+    pool: &mut Pool,
+    stream: Option<&StreamSetup>,
+    may_stream: bool,
+    now: Instant,
+    peer: &ClientAddress,
+    datagram: &[u8],
+) -> Pooled {
+    let mut charge = datagram.len();
+    let mut result = Pooled::Refused;
+    let mut taken = 0;
+    for rec in dtls13_codec::records(datagram) {
+        let Ok(dtls13_codec::RawRecord::Plaintext(rec)) = rec else {
+            break;
+        };
+        if rec.content_type != dtls13_codec::ContentType::HANDSHAKE || rec.epoch != 0 {
+            break;
+        }
+        for frag in dtls13_codec::handshake_fragments(rec.fragment) {
+            let Ok(frag) = frag else { break };
+            if frag.msg_type != HandshakeType::CLIENT_HELLO {
+                continue;
+            }
+            if taken == MAX_FRAGMENTS_PER_DATAGRAM {
+                return result;
+            }
+            taken += 1;
+            match pool.push(
+                now,
+                peer,
+                rec.sequence_number,
+                &frag,
+                charge,
+                stream,
+                may_stream,
+            ) {
+                r @ (Pooled::Complete(_) | Pooled::Streamed(_)) => return r,
+                Pooled::Pending => {
+                    charge = 0;
+                    if !matches!(result, Pooled::Ack(_)) {
+                        result = Pooled::Pending;
+                    }
+                }
+                Pooled::Ack(a) => {
+                    charge = 0;
+                    result = Pooled::Ack(a);
+                }
+                Pooled::Malformed => {
+                    if matches!(result, Pooled::Refused) {
+                        result = Pooled::Malformed;
+                    }
+                }
+                Pooled::Refused => {}
+            }
+        }
+    }
+    result
 }
 
 /// What the acceptor knows of the ClientHello datagram.

@@ -116,8 +116,12 @@
 //!                         }
 //!                     }
 //!                     // a fragment of a ClientHello, held in the acceptor's
-//!                     // bounded pool until the hello is whole
+//!                     // bounded pool until the hello is whole (with an ACK
+//!                     // to send if PoolTuning::ack_requests is on)
 //!                     Accept::Pending => {}
+//!                     Accept::PendingAck(m) => {
+//!                         send(&out[..m], peer);
+//!                     }
 //!                     _ => {} // dropped; nothing was kept
 //!                 }
 //!             }

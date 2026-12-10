@@ -79,6 +79,34 @@ pub(crate) fn plaintext_alert(
     plaintext_record(ContentType::ALERT, record_seq, &body, out)
 }
 
+/// Writes an ACK (RFC 9147 §7) of the epoch-0 records `records` as an
+/// unprotected record numbered `record_seq`.
+pub(crate) fn plaintext_ack(
+    records: &[u64],
+    record_seq: u64,
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    // record_numbers<0..2^16-1>: RecordNumber { uint64 epoch; uint64
+    // sequence_number }
+    let mut body = [0u8; 2 + 16 * crate::pool::MAX_ACKED];
+    let records = records
+        .get(..records.len().min(crate::pool::MAX_ACKED))
+        .unwrap_or(&[]);
+    let n = 2 + 16 * records.len();
+    let mut w = Writer::new(&mut body);
+    w.u16((16 * records.len()) as u16)?;
+    for &seq in records {
+        w.u64(0)?;
+        w.u64(seq)?;
+    }
+    plaintext_record(
+        ContentType::ACK,
+        record_seq,
+        body.get(..n).unwrap_or(&[]),
+        out,
+    )
+}
+
 /// A DTLS 1.3 alert: every alert but close_notify and user_canceled is
 /// fatal (RFC 8446 §6), and the level is ignored by the receiver.
 pub(crate) fn fatal_alert(description: AlertDescription) -> Alert {

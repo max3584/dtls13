@@ -371,6 +371,9 @@ pub struct Case {
     /// A ClientHello is expected to come in fragments (the acceptor's
     /// pool, docs/DESIGN.md §7.2).
     pub fragmented_hello: bool,
+    /// The pool sends ACKs for gaps in a streamed ClientHello1
+    /// (`PoolTuning::ack_requests`), and at least one is expected.
+    pub pool_acks: bool,
 }
 
 const BASE: Case = Case {
@@ -390,6 +393,7 @@ const BASE: Case = Case {
     hello_retry: true,
     client_cert: false,
     fragmented_hello: false,
+    pool_acks: false,
 };
 
 /// Every case, run live by the interop workflow and replayed from its
@@ -432,6 +436,34 @@ pub const CASES: &[Case] = &[
         mtu: Some(1472),
         client_args: &["-mtu", "1500"],
         drops: &[(true, 0), (true, 5)],
+        group: NamedGroup::X25519_MLKEM768,
+        fragmented_hello: true,
+        ..BASE
+    },
+    // ... the second fragment of ClientHello1 lost: the pool streams the
+    // first (docs/DESIGN.md §7, "As implemented (streaming)"), and the
+    // client's retransmission brings the rest
+    Case {
+        name: "hybrid_lost_tail",
+        mtu: Some(1472),
+        client_args: &["-mtu", "1500"],
+        drops: &[(true, 1)],
+        group: NamedGroup::X25519_MLKEM768,
+        fragmented_hello: true,
+        ..BASE
+    },
+    // ... on a 600-byte path, ClientHello1 in three fragments, the second
+    // lost: the third is past the gap and dropped, and the client's
+    // retransmission completes the hello. (With PoolTuning::ack_requests
+    // the pool would ACK the first fragment here; OpenSSL 4.1.1 answers
+    // that ACK with an unexpected_message alert, "dtls1_read_bytes:
+    // unexpected record", so ACK requests are off by default. To see it:
+    // DTLS13_POOL_ACKS=1.)
+    Case {
+        name: "hybrid_middle_fragment_lost",
+        mtu: Some(572),
+        client_args: &["-mtu", "600"],
+        drops: &[(true, 1)],
         group: NamedGroup::X25519_MLKEM768,
         fragmented_hello: true,
         ..BASE
@@ -903,6 +935,8 @@ pub struct ServerSide {
     pub hello_retries: usize,
     /// ClientHello fragments the acceptor kept in its pool.
     pub pending: usize,
+    /// ACKs the pool sent for gaps in a ClientHello.
+    pub pool_acks: usize,
     /// The last `key_update` was refused (the ticket is not acknowledged
     /// yet): the live test tries again.
     pub key_update_refused: bool,
@@ -946,8 +980,14 @@ impl ServerSide {
         } else {
             CookiePolicy::Always(cookie_keys())
         };
-        let acceptor =
+        let mut acceptor =
             Acceptor::with_config(config, policy).with_time_provider(Arc::new(FixedTime(NOW_UNIX)));
+        // DTLS13_POOL_ACKS=1 for experiments
+        if case.pool_acks || std::env::var("DTLS13_POOL_ACKS").is_ok_and(|v| v == "1") {
+            let mut pool = dtls13_handshake::PoolConfig::default();
+            pool.tuning.ack_requests = true;
+            acceptor = acceptor.with_pool_config(pool).unwrap();
+        }
         Self {
             acceptor,
             conn: None,
@@ -958,6 +998,7 @@ impl ServerSide {
             encapsulations,
             hello_retries: 0,
             pending: 0,
+            pool_acks: 0,
             key_update_refused: false,
             start,
             mtu: case.mtu,
@@ -1021,6 +1062,11 @@ impl ServerSide {
                             }
                         }
                         Accept::Pending => self.pending += 1,
+                        Accept::PendingAck(n) => {
+                            self.pending += 1;
+                            self.pool_acks += 1;
+                            sent.push(out[..n].to_vec());
+                        }
                         Accept::Drop(r) => self.log.push(Op::Event(format!("drop {r:?}"))),
                         other => panic!("{other:?}"),
                     }
@@ -1121,6 +1167,12 @@ impl ServerSide {
         if case.fragmented_hello {
             assert!(self.pending > 0, "{}: no fragmented ClientHello", case.name);
         }
+        assert!(
+            self.pool_acks == 0 || case.pool_acks,
+            "{}: {} ACKs from the pool",
+            case.name,
+            self.pool_acks
+        );
         assert!(
             !self.received.is_empty(),
             "{}: no application data",
