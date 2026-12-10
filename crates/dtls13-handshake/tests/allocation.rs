@@ -12,6 +12,7 @@ use std::cell::Cell;
 use std::time::Instant;
 
 use common::*;
+use dtls13_cookie::ClientAddress;
 use dtls13_handshake::{Accept, DropReason};
 
 struct Counting;
@@ -182,4 +183,56 @@ fn application_data_of_any_size_does_not_allocate() {
 fn dtls12_application_data_of_any_size_does_not_allocate() {
     let mut p = connected12(server_config(), Client12Config::new());
     application_data_does_not_allocate(&mut p);
+}
+
+#[test]
+fn validate_allocates_as_accept_does() {
+    // Acceptor::validate takes accept's paths: two acceptors fed the same
+    // datagrams, one through accept and one through validate, allocate
+    // the same on every answer but the new connection (nothing for the
+    // HelloRetryRequest and the drops); the valid ClientHello2 allocates
+    // a ValidatedHello instead (the box, the ClientHello, the
+    // HelloRetryRequest), and building it the connection
+    let mut a = acceptor(server_config());
+    let mut b = acceptor(server_config());
+    let peer = client_address();
+    let (mut x, mut y) = (vec![0u8; 4096], vec![0u8; 4096]);
+    let now = Instant::now();
+    let (_, ch1) = client_hello1(ClientConfig::new());
+    let _ = a.accept(now, &peer, &ch1, &mut x);
+    let _ = b.validate(now, &peer, &ch1, &mut y);
+    let mut both = |from: &ClientAddress, d: &[u8], what: &str| {
+        let (n, r) = allocations(|| a.accept(now, from, d, &mut x));
+        let (m, s) = allocations(|| b.validate(now, from, d, &mut y));
+        assert_eq!(n, m, "{what}: {r:?} / {s:?}");
+        (n, r, s)
+    };
+    let (n, r, _) = both(&peer, &ch1, "HelloRetryRequest");
+    assert!(matches!(r, Accept::Reply(_)));
+    assert_eq!(n, 0, "HelloRetryRequest");
+    for junk in [&b""[..], &[0x16, 0xfe, 0xfd][..]] {
+        let (n, r, _) = both(&peer, junk, "drop");
+        assert!(matches!(r, Accept::Drop(DropReason::NotClientHello)));
+        assert_eq!(n, 0, "drop");
+    }
+    let mut c = TestClient::new(provider(), ClientConfig::new());
+    let mut d = vec![0u8; 4096];
+    let len = c.poll_transmit(now, &mut d).unwrap();
+    let mut out = vec![0u8; 4096];
+    let Accept::Reply(m) = acceptor(server_config()).accept(now, &peer, &d[..len], &mut out) else {
+        panic!()
+    };
+    c.handle_datagram(now, &mut out[..m].to_vec());
+    let len = c.poll_transmit(now, &mut d).unwrap();
+    let ch2 = d[..len].to_vec();
+    let (_, r, _) = both(&addr(5), &ch2, "illegal_parameter for a bad cookie");
+    assert!(matches!(r, Accept::Reply(_)));
+    let (n, r) = allocations(|| b.validate(now, &peer, &ch2, &mut y));
+    let Accept::Validated(v) = r else {
+        panic!("{r:?}")
+    };
+    assert!(n > 0 && n <= 4, "{n}");
+    let (n, r) = allocations(|| v.build(now, &mut y));
+    assert!(matches!(r, Accept::New { .. }));
+    assert!(n > 0);
 }

@@ -472,6 +472,7 @@ pub(crate) struct Negotiated<'a> {
 }
 
 /// The cookie's state, for ClientHello2.
+#[derive(Clone, Copy)]
 pub(crate) struct AfterRetry {
     pub suite: dtls13_codec::CipherSuite,
     pub selected_group: Option<NamedGroup>,

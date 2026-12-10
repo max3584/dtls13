@@ -8,6 +8,10 @@ the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Added
 
+- "Admission before the expensive part" in the crate documentation:
+  `Acceptor::validate`, admission, `ValidatedHello::build`. The echo
+  example admits (its connection cap) before it builds a connection.
+
 - `server::MAX_RECORD_LEN`; the crate example and the echo example send
   application data records of any length up to 2^14 bytes (the MTU no
   longer limits them).

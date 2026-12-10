@@ -201,6 +201,15 @@ pub enum Accept {
     PendingAck(usize),
     /// Dropped silently.
     Drop(DropReason),
+    /// Only from [`Acceptor::validate`] and
+    /// [`Acceptor::validate_requiring_cookie`], where `accept` would
+    /// return [`Accept::New`]: a ClientHello whose cookie (or, under
+    /// [`CookiePolicy::WhenNeeded`], whose key share and size) let it make
+    /// a connection, with its parameters negotiated. Nothing is sent yet;
+    /// [`ValidatedHello::build`] makes the connection. The same rule
+    /// holds for an address that already has a connection
+    /// ([`AcceptedHello::may_replace_existing`]).
+    Validated(Box<ValidatedHello>),
 }
 
 /// The stateless acceptor (docs/DESIGN.md §4.1). One per receive loop:
@@ -464,7 +473,7 @@ impl Acceptor {
         out: &mut [u8],
     ) -> Accept {
         let require = self.always;
-        self.accept_inner(now, peer, datagram, out, require)
+        self.accept_inner(now, peer, datagram, out, require, Finish::Build)
     }
 
     /// As [`accept`](Self::accept), but a ClientHello without a cookie
@@ -480,7 +489,52 @@ impl Acceptor {
         datagram: &[u8],
         out: &mut [u8],
     ) -> Accept {
-        self.accept_inner(now, peer, datagram, out, true)
+        self.accept_inner(now, peer, datagram, out, true, Finish::Build)
+    }
+
+    /// As [`accept`](Self::accept), but a ClientHello that would make a
+    /// connection is returned as [`Accept::Validated`] instead: the
+    /// cookie is checked and the parameters are negotiated (an alert, if
+    /// they cannot be, is a [`Accept::Reply`] as from `accept`), but the
+    /// key exchange, the signature and the connection's state are left to
+    /// [`ValidatedHello::build`]. Between the two the embedder can apply
+    /// its own admission checks (a cap on sessions, limits per source),
+    /// so that a refused client costs no public-key operation, and can
+    /// build the connection elsewhere (for example in the session's own
+    /// task). Every other answer (HelloRetryRequest, HelloVerifyRequest,
+    /// alerts, the pool's `Pending` and `PendingAck`, drops) is the same
+    /// as from `accept`, byte for byte; `accept` is this followed at once
+    /// by `build`.
+    ///
+    /// No connection exists until `build` returns one, so
+    /// [`route`](Self::route) sends a retransmission of the ClientHello
+    /// here again meanwhile: keep the [`ValidatedHello`]s you have not
+    /// built yet by address if a second one should not be made
+    /// ([`ValidatedHello::client_random`] tells a retransmission).
+    pub fn validate(
+        &mut self,
+        now: Instant,
+        peer: &ClientAddress,
+        datagram: &[u8],
+        out: &mut [u8],
+    ) -> Accept {
+        let require = self.always;
+        self.accept_inner(now, peer, datagram, out, require, Finish::Defer)
+    }
+
+    /// As [`validate`](Self::validate) for
+    /// [`accept_requiring_cookie`](Self::accept_requiring_cookie): a
+    /// ClientHello without a cookie always gets a HelloRetryRequest, so a
+    /// [`ValidatedHello`] it returns is always validated
+    /// ([`AcceptedHello::may_replace_existing`]).
+    pub fn validate_requiring_cookie(
+        &mut self,
+        now: Instant,
+        peer: &ClientAddress,
+        datagram: &[u8],
+        out: &mut [u8],
+    ) -> Accept {
+        self.accept_inner(now, peer, datagram, out, true, Finish::Defer)
     }
 
     fn accept_inner(
@@ -490,6 +544,7 @@ impl Acceptor {
         datagram: &[u8],
         out: &mut [u8],
         require_cookie: bool,
+        finish: Finish,
     ) -> Accept {
         let unix = UnixTime::from_secs(self.time.now().as_secs());
         // cheap within a period; only an optimisation (dtls13-cookie)
@@ -564,7 +619,16 @@ impl Acceptor {
         };
         #[cfg(feature = "dtls12")]
         if version == DtlsVersion::Dtls12 {
-            return self.accept12(&config, &hello, peer, unix, setup, require_cookie, out);
+            return self.accept12(
+                &config,
+                &hello,
+                peer,
+                unix,
+                setup,
+                require_cookie,
+                finish,
+                out,
+            );
         }
         let _ = version;
         if let Some(cookie) = hello.cookie {
@@ -580,8 +644,26 @@ impl Acceptor {
             };
             // From here on the address is validated: every refusal gets
             // its alert.
-            return match self.after_cookie(&config, &hello, cookie, state, setup) {
-                Ok(conn) => new_connection(conn.into(), &hello, true),
+            let mut hrr = [0u8; 512];
+            return match self.after_cookie(&config, &hello, cookie, state, &mut hrr) {
+                Ok((neg, after, ch1_hash, hrr_len)) => {
+                    let retry = RetryParts {
+                        after,
+                        client_hello1_hash: ch1_hash,
+                        hello_retry_request: &hrr[..hrr_len],
+                    };
+                    finish13(
+                        finish,
+                        &config,
+                        &hello,
+                        setup,
+                        neg,
+                        Some(retry),
+                        true,
+                        peer,
+                        out,
+                    )
+                }
                 Err(e) => match e.alert() {
                     Some(a) => alert(a, out),
                     None => Accept::Drop(DropReason::Internal),
@@ -625,16 +707,7 @@ impl Acceptor {
             let fits = first_flight_bound(&config, &hello, &neg)
                 .is_ok_and(|bound| bound.saturating_mul(2) <= received.saturating_mul(3));
             if fits {
-                return match Connection13::accept(
-                    &config,
-                    setup.into_setup(&hello, neg, None, false),
-                ) {
-                    Ok(conn) => new_connection(conn.into(), &hello, false),
-                    Err(e) => match e.alert() {
-                        Some(a) => alert(a, out),
-                        None => Accept::Drop(DropReason::Internal),
-                    },
-                };
+                return finish13(finish, &config, &hello, setup, neg, None, false, peer, out);
             }
         }
         let reply = Reply {
@@ -877,16 +950,19 @@ impl Acceptor {
         Accept::Reply(n)
     }
 
-    /// Continues from a valid cookie: rebuilds the HelloRetryRequest and
-    /// the transcript, checks ClientHello2 against the cookie, negotiates.
-    fn after_cookie(
+    /// Continues from a valid cookie: rebuilds the HelloRetryRequest (into
+    /// `hrr`, its length returned) and what the transcript starts from,
+    /// checks ClientHello2 against the cookie, negotiates. No public-key
+    /// operation: those are the connection's.
+    #[allow(clippy::type_complexity)]
+    fn after_cookie<'a>(
         &mut self,
         config: &Arc<ServerConfig>,
-        hello: &Hello<'_>,
+        hello: &Hello<'a>,
         cookie: &[u8],
         state: HrrState<'_>,
-        setup: SetupParts<'_>,
-    ) -> Result<Connection13, Error> {
+        hrr: &mut [u8; 512],
+    ) -> Result<(hello::Negotiated<'a>, AfterRetry, ClientHello1Hash, usize), Error> {
         let suite = config.suite(state.cipher_suite).ok_or(Error::illegal(
             "the cookie's cipher suite is not configured",
         ))?;
@@ -904,23 +980,15 @@ impl Acceptor {
         }
         let ch1_hash = ClientHello1Hash::new(suite, state.client_hello1_hash)
             .map_err(|_| Error::illegal("the cookie's ClientHello1 hash"))?;
-        let mut hrr = [0u8; 512];
         let hrr_len =
-            wire::hello_retry_request(state.cipher_suite, state.selected_group, cookie, &mut hrr)
+            wire::hello_retry_request(state.cipher_suite, state.selected_group, cookie, hrr)
                 .map_err(|_| Error::Internal("HelloRetryRequest rebuild"))?;
-        let neg = hello::negotiate(
-            config,
-            hello,
-            Some(AfterRetry {
-                suite: state.cipher_suite,
-                selected_group: state.selected_group,
-            }),
-        )?;
-        let retry = Retry {
-            client_hello1_hash: ch1_hash,
-            hello_retry_request: &hrr[..hrr_len],
+        let after = AfterRetry {
+            suite: state.cipher_suite,
+            selected_group: state.selected_group,
         };
-        Connection13::accept(config, setup.into_setup(hello, neg, Some(retry), true))
+        let neg = hello::negotiate(config, hello, Some(after))?;
+        Ok((neg, after, ch1_hash, hrr_len))
     }
 
     /// A ClientHello answered as DTLS 1.2 (RFC 6347 §4.2.1): a
@@ -939,11 +1007,10 @@ impl Acceptor {
         unix: UnixTime,
         setup: SetupParts<'_>,
         require_cookie: bool,
+        finish: Finish,
         out: &mut [u8],
     ) -> Accept {
-        use crate::server12::{
-            Connection12, Setup12, choose_suite12, first_flight_bound12, negotiate12,
-        };
+        use crate::server12::{choose_suite12, first_flight_bound12, negotiate12};
         let alert = |e: Error, out: &mut [u8]| match e.alert() {
             Some(a) => match wire::plaintext_alert12(a, setup.record_seq, out) {
                 Ok(n) => Accept::Reply(n),
@@ -951,20 +1018,8 @@ impl Acceptor {
             },
             None => Accept::Drop(DropReason::Internal),
         };
-        let connect = |validated: bool, params| {
-            Connection12::accept(
-                config,
-                Setup12 {
-                    now: setup.now,
-                    hello,
-                    client_hello: setup.body,
-                    message_seq: setup.message_seq,
-                    record_seq: setup.record_seq,
-                    params,
-                    validated,
-                    datagram_len: setup.datagram_len,
-                },
-            )
+        let connect = |validated: bool, params, out: &mut [u8]| {
+            finish12(finish, config, hello, setup, params, validated, peer, out)
         };
         let Some(fields) = ClientHelloParams::from_client_hello(&hello.ch) else {
             return Accept::Drop(DropReason::Malformed);
@@ -975,8 +1030,8 @@ impl Acceptor {
                 // From here on the address is validated: every refusal gets
                 // its alert.
                 Ok(()) => {
-                    return match negotiate12(config, hello).and_then(|p| connect(true, p)) {
-                        Ok(conn) => new_connection(conn.into(), hello, true),
+                    return match negotiate12(config, hello) {
+                        Ok(p) => connect(true, p, out),
                         Err(e) => alert(e, out),
                     };
                 }
@@ -1001,10 +1056,7 @@ impl Acceptor {
             let fits = first_flight_bound12(config, hello, &params)
                 .is_ok_and(|bound| bound.saturating_mul(2) <= setup.datagram_len.saturating_mul(3));
             if fits {
-                return match connect(false, params) {
-                    Ok(conn) => new_connection(conn.into(), hello, false),
-                    Err(e) => alert(e, out),
-                };
+                return connect(false, params, out);
             }
         }
         self.hello_verify(
@@ -1173,6 +1225,324 @@ impl<'a> SetupParts<'a> {
             negotiated: neg,
             validated,
             datagram_len: self.datagram_len,
+        }
+    }
+}
+
+/// Whether a ClientHello that makes a connection gets it now
+/// ([`Acceptor::accept`]) or as a [`ValidatedHello`] ([`Acceptor::validate`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Finish {
+    Build,
+    Defer,
+}
+
+/// The HelloRetryRequest a ClientHello2 answers, as the cookie gave it.
+struct RetryParts<'a> {
+    after: AfterRetry,
+    client_hello1_hash: ClientHello1Hash,
+    hello_retry_request: &'a [u8],
+}
+
+/// A DTLS 1.3 ClientHello that makes a connection: now, or later.
+#[allow(clippy::too_many_arguments)]
+fn finish13(
+    finish: Finish,
+    config: &Arc<ServerConfig>,
+    hello: &Hello<'_>,
+    setup: SetupParts<'_>,
+    neg: hello::Negotiated<'_>,
+    retry: Option<RetryParts<'_>>,
+    validated: bool,
+    peer: &ClientAddress,
+    out: &mut [u8],
+) -> Accept {
+    if finish == Finish::Defer {
+        let accepted = AcceptedHello {
+            server_name: hello.server_name.map(str::to_owned),
+            alpn: neg.alpn.clone(),
+            address_validated: validated,
+        };
+        let retry = retry.map(|r| OwnedRetry {
+            after: r.after,
+            client_hello1_hash: r.client_hello1_hash,
+            hello_retry_request: r.hello_retry_request.to_vec(),
+        });
+        return Accept::Validated(Box::new(ValidatedHello::new(
+            config,
+            setup,
+            *peer,
+            accepted,
+            Kind::V13 { retry },
+        )));
+    }
+    let retry = retry.map(|r| Retry {
+        client_hello1_hash: r.client_hello1_hash,
+        hello_retry_request: r.hello_retry_request,
+    });
+    match Connection13::accept(config, setup.into_setup(hello, neg, retry, validated)) {
+        Ok(conn) => new_connection(conn.into(), hello, validated),
+        Err(e) => alert13(&e, setup.record_seq, out),
+    }
+}
+
+/// A DTLS 1.2 ClientHello that makes a connection: now, or later.
+#[cfg(feature = "dtls12")]
+#[allow(clippy::too_many_arguments)]
+fn finish12(
+    finish: Finish,
+    config: &Arc<ServerConfig>,
+    hello: &Hello<'_>,
+    setup: SetupParts<'_>,
+    params: crate::server12::Params12,
+    validated: bool,
+    peer: &ClientAddress,
+    out: &mut [u8],
+) -> Accept {
+    use crate::server12::{Connection12, Setup12};
+    if finish == Finish::Defer {
+        let accepted = AcceptedHello {
+            server_name: hello.server_name.map(str::to_owned),
+            alpn: params.alpn.clone(),
+            address_validated: validated,
+        };
+        return Accept::Validated(Box::new(ValidatedHello::new(
+            config,
+            setup,
+            *peer,
+            accepted,
+            Kind::V12 { params },
+        )));
+    }
+    let setup12 = Setup12 {
+        now: setup.now,
+        hello,
+        client_hello: setup.body,
+        message_seq: setup.message_seq,
+        record_seq: setup.record_seq,
+        params,
+        validated,
+        datagram_len: setup.datagram_len,
+    };
+    match Connection12::accept(config, setup12) {
+        Ok(conn) => new_connection(conn.into(), hello, validated),
+        Err(e) => alert12(&e, setup.record_seq, out),
+    }
+}
+
+/// The alert for a refusal after the address is validated (DTLS 1.3).
+fn alert13(e: &Error, record_seq: u64, out: &mut [u8]) -> Accept {
+    match e.alert() {
+        Some(a) => match wire::plaintext_alert(a, record_seq, out) {
+            Ok(n) => Accept::Reply(n),
+            Err(_) => Accept::Drop(DropReason::BufferTooSmall),
+        },
+        None => Accept::Drop(DropReason::Internal),
+    }
+}
+
+/// The same in DTLS 1.2.
+#[cfg(feature = "dtls12")]
+fn alert12(e: &Error, record_seq: u64, out: &mut [u8]) -> Accept {
+    match e.alert() {
+        Some(a) => match wire::plaintext_alert12(a, record_seq, out) {
+            Ok(n) => Accept::Reply(n),
+            Err(_) => Accept::Drop(DropReason::BufferTooSmall),
+        },
+        None => Accept::Drop(DropReason::Internal),
+    }
+}
+
+/// [`OwnedRetry`]'s HelloRetryRequest, owned.
+struct OwnedRetry {
+    after: AfterRetry,
+    client_hello1_hash: ClientHello1Hash,
+    hello_retry_request: Vec<u8>,
+}
+
+/// What each version needs besides the ClientHello.
+enum Kind {
+    V13 {
+        retry: Option<OwnedRetry>,
+    },
+    #[cfg(feature = "dtls12")]
+    V12 {
+        params: crate::server12::Params12,
+    },
+}
+
+/// A ClientHello the acceptor validated ([`Acceptor::validate`]) whose
+/// connection is not built yet: the cookie is checked (or, under
+/// [`CookiePolicy::WhenNeeded`], not needed), the configuration chosen
+/// and the parameters negotiated, so the connection cannot be refused for
+/// them any more. It owns what [`build`](Self::build) needs (the
+/// ClientHello, about 1.5 KB for a hybrid share, and the chosen
+/// configuration), and can be sent to another thread or task.
+///
+/// Building does the expensive part: the key exchange (with ML-KEM, an
+/// encapsulation), the CertificateVerify or ServerKeyExchange signature,
+/// the key schedule and the connection's buffers. Apply admission checks
+/// before it, and drop the value to refuse the client: nothing was sent
+/// and nothing else is kept.
+pub struct ValidatedHello {
+    config: Arc<ServerConfig>,
+    body: Vec<u8>,
+    message_seq: u16,
+    record_seq: u64,
+    datagram_len: usize,
+    peer: ClientAddress,
+    hello: AcceptedHello,
+    random: [u8; 32],
+    kind: Kind,
+}
+
+impl fmt::Debug for ValidatedHello {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidatedHello")
+            .field("version", &self.version())
+            .field("peer", &self.peer)
+            .field("hello", &self.hello)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ValidatedHello {
+    fn new(
+        config: &Arc<ServerConfig>,
+        setup: SetupParts<'_>,
+        peer: ClientAddress,
+        hello: AcceptedHello,
+        kind: Kind,
+    ) -> Self {
+        let mut random = [0u8; 32];
+        // the ClientHello body: legacy_version (2), then random (32)
+        if let Some(r) = setup.body.get(2..34) {
+            random.copy_from_slice(r);
+        }
+        Self {
+            config: config.clone(),
+            body: setup.body.to_vec(),
+            message_seq: setup.message_seq,
+            record_seq: setup.record_seq,
+            datagram_len: setup.datagram_len,
+            peer,
+            hello,
+            random,
+            kind,
+        }
+    }
+
+    /// What routing needs: the server name, the negotiated ALPN, whether
+    /// the cookie validated the address
+    /// ([`AcceptedHello::may_replace_existing`]).
+    pub fn hello(&self) -> &AcceptedHello {
+        &self.hello
+    }
+
+    /// The negotiated protocol version.
+    pub fn version(&self) -> DtlsVersion {
+        match self.kind {
+            Kind::V13 { .. } => DtlsVersion::Dtls13,
+            #[cfg(feature = "dtls12")]
+            Kind::V12 { .. } => DtlsVersion::Dtls12,
+        }
+    }
+
+    /// The client's address, as given to the acceptor.
+    pub fn peer(&self) -> &ClientAddress {
+        &self.peer
+    }
+
+    /// The `random` of the ClientHello (see
+    /// [`Acceptor::client_hello_random`]): a ClientHello with the same
+    /// random is a retransmission of this one.
+    pub fn client_random(&self) -> [u8; 32] {
+        self.random
+    }
+
+    /// The configuration chosen for the client.
+    pub fn config(&self) -> &Arc<ServerConfig> {
+        &self.config
+    }
+
+    /// Bytes this value holds, approximately (the configuration, shared,
+    /// not counted).
+    pub fn memory_usage(&self) -> usize {
+        let retry = match &self.kind {
+            Kind::V13 { retry: Some(r) } => r.hello_retry_request.capacity(),
+            _ => 0,
+        };
+        core::mem::size_of::<Self>()
+            .saturating_add(self.body.capacity())
+            .saturating_add(retry)
+            .saturating_add(self.hello.server_name.as_ref().map_or(0, String::len))
+            .saturating_add(self.hello.alpn.as_ref().map_or(0, Vec::len))
+    }
+
+    /// Builds the connection: [`Accept::New`], with the first flight
+    /// ready ([`ServerConnection::poll_transmit`]) and its timers started
+    /// at `now`; or [`Accept::Reply`] with an alert in `out` (for example
+    /// an invalid key share, found by the key exchange) to send to the
+    /// client; or [`Accept::Drop`] for a local failure. The same as
+    /// [`Acceptor::accept`] would have returned for the ClientHello.
+    pub fn build(self, now: Instant, out: &mut [u8]) -> Accept {
+        let Self {
+            config,
+            body,
+            message_seq,
+            record_seq,
+            datagram_len,
+            peer,
+            hello: accepted,
+            kind,
+            ..
+        } = self;
+        let Ok(hello) = Hello::parse(&body, dtls13_codec::Limits::DEFAULT) else {
+            return Accept::Drop(DropReason::Internal);
+        };
+        let setup = SetupParts {
+            now,
+            body: &body,
+            message_seq,
+            record_seq,
+            datagram_len,
+        };
+        let validated = accepted.address_validated;
+        match kind {
+            Kind::V13 { retry } => {
+                let after = retry.as_ref().map(|r| r.after);
+                let neg = match hello::negotiate(&config, &hello, after) {
+                    Ok(neg) => neg,
+                    Err(e) => return alert13(&e, record_seq, out),
+                };
+                let retry = retry.as_ref().map(|r| RetryParts {
+                    after: r.after,
+                    client_hello1_hash: r.client_hello1_hash.clone(),
+                    hello_retry_request: &r.hello_retry_request,
+                });
+                finish13(
+                    Finish::Build,
+                    &config,
+                    &hello,
+                    setup,
+                    neg,
+                    retry,
+                    validated,
+                    &peer,
+                    out,
+                )
+            }
+            #[cfg(feature = "dtls12")]
+            Kind::V12 { params } => finish12(
+                Finish::Build,
+                &config,
+                &hello,
+                setup,
+                params,
+                validated,
+                &peer,
+                out,
+            ),
         }
     }
 }

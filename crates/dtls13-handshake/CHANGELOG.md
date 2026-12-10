@@ -78,6 +78,15 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Added
 
+- `Acceptor::validate` and `Acceptor::validate_requiring_cookie`, which
+  answer as `accept` and `accept_requiring_cookie` do but return
+  `Accept::Validated(ValidatedHello)` where those would build a
+  connection: the cookie checked and the parameters negotiated, no key
+  exchange or signature yet. `ValidatedHello::build` makes the
+  connection later (in another task, after the embedder's admission
+  checks). `accept` is unchanged: the same output, allocations and
+  recorded vectors (docs/DESIGN.md §4.2, "Admission before the expensive
+  part").
 - `MAX_RECORD_LEN` (2^14 + 256): an `out` buffer that holds any record
   `send` writes.
 - `PoolTuning` (the reserve for ClientHello2s, the address cache, the

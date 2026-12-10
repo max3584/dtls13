@@ -16,7 +16,7 @@
 
 mod common;
 
-use common::interop::{CASES, Op, Recording, case, replay};
+use common::interop::{CASES, Op, Recording, case, replay, replay_with};
 
 fn recordings() -> Vec<(String, Recording)> {
     let dir = format!("{}/tests/vectors/openssl", env!("CARGO_MANIFEST_DIR"));
@@ -81,6 +81,23 @@ fn recorded_openssl_handshakes_replay_byte_for_byte() {
             c.loss_seed.is_some() || !c.drops.is_empty(),
             "{file}: {lost} lost"
         );
+    }
+}
+
+#[test]
+fn recorded_handshakes_replay_through_validate_and_build() {
+    // Acceptor::validate followed by ValidatedHello::build gives the same
+    // datagrams, byte for byte, as Acceptor::accept: every recording (each
+    // group, the HelloRetryRequest and HelloVerifyRequest paths, no cookie,
+    // fragmented hellos through the pool, client certificates, loss)
+    // replays through them
+    for (_, rec) in recordings() {
+        if !cfg!(feature = "dtls12") && rec.case.starts_with("dtls12_") {
+            continue;
+        }
+        let s = replay_with(&rec, true);
+        s.check(case(&rec.case));
+        assert!(s.built >= 1, "{}: nothing validated", rec.case);
     }
 }
 
