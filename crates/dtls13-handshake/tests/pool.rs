@@ -907,3 +907,142 @@ fn a_restart_during_the_handshake_replaces_the_connection() {
     assert!(p.client.is_done(), "{:?}", p.client.state);
     assert_ne!(p.conn().client_random(), old);
 }
+
+/// One record with several ClientHello fragments: (message_seq, length,
+/// offset, bytes).
+fn fragments_in_one_record(seq: u64, list: &[(u16, usize, usize, &[u8])]) -> Vec<u8> {
+    let mut hs = Vec::new();
+    for &(message_seq, length, offset, bytes) in list {
+        let f = HandshakeFragment {
+            msg_type: HandshakeType::CLIENT_HELLO,
+            length: length as u32,
+            message_seq,
+            fragment_offset: offset as u32,
+            fragment: bytes,
+        };
+        hs.extend(dtls13_codec::Encode::encode_to_vec(&f).unwrap());
+    }
+    let mut out = vec![0u8; hs.len() + 13];
+    let n = client::plaintext(ContentType::HANDSHAKE, seq, &hs, &mut out);
+    out.truncate(n);
+    out
+}
+
+/// One host, many ports: no spoofing needed.
+fn port(i: u32) -> dtls13_cookie::ClientAddress {
+    dtls13_cookie::ClientAddress::from(std::net::SocketAddr::from((
+        [203, 0, 113, 7],
+        1024 + i as u16,
+    )))
+}
+
+#[test]
+fn short_claims_are_refused() {
+    // DEFAULT_POOL_MIN_HELLO_LEN: a ClientHello shorter than 256 bytes is
+    // never fragmented by a real client
+    let mut a = acceptor(server_config());
+    let now = Instant::now();
+    let (r, _) = accept(&mut a, now, &fragment(0, 0, 255, 0, &[1; 200]));
+    assert!(matches!(r, Accept::Drop(DropReason::Fragmented)));
+    let (r, _) = accept(&mut a, now, &fragment(0, 0, 256, 0, &[1; 200]));
+    assert!(matches!(r, Accept::Pending));
+}
+
+#[test]
+fn nearly_complete_short_claims_do_not_outrank_a_genuine_hello() {
+    // the second review's probe: hellos that claim little and send nearly
+    // all of it (here 255 of the shortest 256 bytes, four per datagram,
+    // message_seq 0 to 3, from 128 ports of one host) fill the pool. The
+    // rank counts what each hello is charged (its length plus
+    // ENTRY_OVERHEAD), so they rank far below a genuine fragment of a
+    // path's MTU: the genuine hello is taken and completes, at once and
+    // just before the flood would go stale
+    for wait in [Duration::ZERO, Duration::from_millis(1999)] {
+        let mut p = Pair::new(server_config(), hybrid_client());
+        let start = p.now;
+        let max = p.acceptor.pool_config().max_bytes;
+        let mut out = vec![0u8; 4096];
+        let bytes = [1u8; 255];
+        let d = fragments_in_one_record(
+            0,
+            &(0..4).map(|s| (s, 256, 0, &bytes[..])).collect::<Vec<_>>(),
+        );
+        assert!(d.len() < 1100);
+        for i in 0..128 {
+            let _ = p.acceptor.accept(start, &port(i), &d, &mut out);
+        }
+        assert!(
+            p.acceptor.pending_hellos() >= 450,
+            "{}",
+            p.acceptor.pending_hellos()
+        );
+        assert!(p.acceptor.pending_bytes() + 1500 + ENTRY_OVERHEAD > max);
+        p.now = start + wait;
+        let ch1 = p.client_output();
+        for x in ch1 {
+            p.deliver(x);
+        }
+        assert_eq!(p.replies.len(), 1, "{wait:?}");
+        p.run();
+        assert!(p.complete(), "{wait:?}");
+    }
+}
+
+#[test]
+fn a_ladder_of_claims_does_not_push_out_a_genuine_hello() {
+    // the second review's ladder: claims of 256, 257, 258 ... bytes, each
+    // nearly complete, each outranking the one before, sent between the
+    // fragments of a genuine hello. Below about 1.4 KB a claim ranks below
+    // the genuine first fragment, so the genuine hello stays
+    let mut p = Pair::new(server_config(), hybrid_client());
+    let now = p.now;
+    let mut out = vec![0u8; 4096];
+    let ch1 = p.client_output();
+    p.deliver(ch1[0].clone());
+    let bytes = vec![1u8; 1300];
+    for i in 0..1000u32 {
+        let len = 256 + i as usize;
+        let d = fragment(0, 0, len.min(1301), 0, &bytes[..len.min(1301) - 1]);
+        let _ = p.acceptor.accept(now, &port(i), &d, &mut out);
+    }
+    for x in &ch1[1..] {
+        p.deliver(x.clone());
+    }
+    assert_eq!(p.replies.len(), 1);
+    p.run();
+    assert!(p.complete());
+}
+
+#[test]
+fn what_it_costs_to_hold_the_pool() {
+    // the honest limit (docs/DESIGN.md §7, "As implemented (M10)"): hellos
+    // that rank above a genuine first fragment must send more per byte
+    // charged than the genuine client does. 2000-byte claims with 1999
+    // bytes sent rank above it; about 260 of them (520 KB on the wire)
+    // fill 1 MiB, and a genuine hello is refused until they go stale
+    // (STALE_AFTER, 2 s): holding the pool costs about 260 KB/s (2 Mbit/s)
+    let mut p = Pair::new(server_config(), hybrid_client());
+    let start = p.now;
+    let mut out = vec![0u8; 4096];
+    let bytes = vec![1u8; 1999];
+    let mut sent = 0;
+    let mut i = 0;
+    while p.acceptor.pending_bytes() + 2000 + ENTRY_OVERHEAD <= p.acceptor.pool_config().max_bytes {
+        let d = fragment(0, 0, 2000, 0, &bytes);
+        sent += d.len();
+        let _ = p.acceptor.accept(start, &port(i), &d, &mut out);
+        i += 1;
+    }
+    assert!(sent > 500_000, "{sent}");
+    let ch1 = p.client_output();
+    p.deliver(ch1[0].clone());
+    assert!(p.drops.contains(&DropReason::Fragmented));
+    // once they are stale the genuine hello is taken again
+    p.now = start + dtls13_handshake::STALE_AFTER;
+    for x in ch1 {
+        p.deliver(x);
+    }
+    assert_eq!(p.replies.len(), 1);
+    p.run();
+    assert!(p.complete());
+}

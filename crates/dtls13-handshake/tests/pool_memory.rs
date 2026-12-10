@@ -66,7 +66,11 @@ fn record(seq: u64, list: &[(usize, usize, &[u8])]) -> Vec<u8> {
 /// `datagrams`, and returns (hellos, bytes charged, live heap growth,
 /// live heap growth after the hellos expired).
 fn fill(datagrams: impl Fn() -> Vec<Vec<u8>>) -> (usize, usize, isize, isize) {
-    let mut a = acceptor(server_config());
+    // hellos of any length: the shortest ones cost the most bookkeeping
+    // per byte charged (DEFAULT_POOL_MIN_HELLO_LEN refuses them by default)
+    let mut pool = dtls13_handshake::PoolConfig::default();
+    pool.min_hello_len = 1;
+    let mut a = acceptor(server_config()).with_pool_config(pool).unwrap();
     let now = Instant::now();
     let mut out = vec![0u8; 4096];
     let ds = datagrams();

@@ -2350,7 +2350,7 @@ and `memory_usage()` reports the sum. Defaults (to tune with measurements):
 | ClientHello size | 8 KiB | A hybrid ClientHello is around 1.4 KB; two hybrid shares about 2.7 KB |
 | Other handshake messages from the client | 16 KiB (Certificate), 1 KiB (others) | Client certificate chains are the only large message |
 | Reassembly buffer per connection | 24 KiB, of which 8 KiB for messages past the next one | One flight; messages more than 8 ahead of `next_seq` are dropped (M6: 8, not 4, see §3.8 "As implemented") |
-| Pending ClientHello pool (acceptor, before validation) | 2 fragments and 8 KiB per address, 1 MiB in total, 2 s lifetime, oldest evicted first. As implemented (M10, §7, "As implemented"): 4 hellos and 16 KiB per address, hellos up to 8 KiB, 1 MiB in total with 2 KiB charged per hello on top of its length (the measured heap stays within the charge), 10 s from the first fragment; a new hello takes room only from one with a smaller share of its claim received, or from one older than 2 s | Fragmented hybrid ClientHellos (§7) must be reassembled before the cookie can be computed or checked |
+| Pending ClientHello pool (acceptor, before validation) | 2 fragments and 8 KiB per address, 1 MiB in total, 2 s lifetime, oldest evicted first. As implemented (M10, §7, "As implemented"): 4 hellos and 16 KiB per address, hellos up to 8 KiB, 1 MiB in total with 2 KiB charged per hello on top of its length (the measured heap stays within the charge), 10 s from the first fragment; hellos of 256 bytes and up; a new hello takes room only from one that received fewer bytes per byte charged, or from one older than 2 s | Fragmented hybrid ClientHellos (§7) must be reassembled before the cookie can be computed or checked |
 | Outgoing flight | Shared `Arc` for the Certificate message; per-connection bytes only for ServerHello, EncryptedExtensions, CertificateVerify, Finished (about 1.5 KB with a hybrid share) | |
 | ACK tracker | 64 record numbers | ACKs are best effort (RFC 9147 §7) |
 | Epochs kept for reading | 3 (previous, in use, next; M5, §3.7) | RFC 9147 §8 requires keeping pre-update keys until the new ones are used; the next epoch's keys are installed when the peer's KeyUpdate arrives |
@@ -2672,34 +2672,65 @@ checked against the RFC texts (RFC 10024 §4, §7; RFC 9147 §5.1, §5.5,
     hellos, the live heap stays within the bytes charged, and once they
     expire the maps give their memory back). It was 1 KiB at first; the
     review of the M10 pull request measured about twice the charge.
-    Defaults: hellos up to 8 KiB (`DEFAULT_MAX_CLIENT_HELLO_LEN`, Q2), 4
-    hellos and 16 KiB of claimed length per address, 1 MiB in all (at
-    most 512 hellos; about 290 of OpenSSL's 1.5 KB hellos), 10 s from the
-    first fragment, however many follow.
-  - **Eviction: by share received, not by age** (review of the M10 pull
-    request). A hello's *score* is the share of its claimed length
-    received so far (the bytes the reassembler holds). A new hello, scored
-    by its first fragment, may evict, first within its address and then
-    in the whole pool: any hello older than `STALE_AFTER` (2 s; a genuine
-    hello is usually whole within a round trip, or waits for a
-    retransmission), the oldest first; otherwise the hello with the
-    lowest score, the newest among equal scores, and only if it scores
-    below the new one. A tie keeps the hello already there, and a new
-    hello that deserves no room is refused and evicts nothing. The first
-    version evicted the oldest hello of the pool: a 26-byte datagram
-    with a one-byte fragment claiming 8 KiB was charged 9 KiB (about
-    350 times what it cost to send), and 114 of them between the two
-    fragments of a genuine hello pushed it out (on the wire about 3 KB;
-    a 100 Mbit/s flood emptied the pool every 0.6 ms). Now such claims
-    score near zero and a genuine fragment of a path's MTU (a large
-    share of its hello) outranks any number of them (the test
-    `a_flood_between_the_fragments_of_a_hello`, up to 20,000 claims).
-    To keep a genuine hello out, a flood must send hellos that score
-    higher, that is most of what they claim, which costs about what is
-    charged, and must renew them every 2 s (`STALE_AFTER`): about 0.5
-    MB/s to hold the whole pool. Within an address the first version
-    also evicted the older of two equal hellos, usually the genuine one,
-    and never the new one.
+    Defaults: hellos of 256 bytes to 8 KiB (`DEFAULT_POOL_MIN_HELLO_LEN`,
+    `DEFAULT_MAX_CLIENT_HELLO_LEN`, Q2), 4 hellos and 16 KiB of claimed
+    length per address, 1 MiB in all (at most 455 hellos, all of the
+    shortest; about 290 of OpenSSL's 1.5 KB hellos), 10 s from the first
+    fragment, however many follow.
+  - **The shortest hello taken: 256 bytes** (second review of the M10
+    pull request). Only a ClientHello longer than the client's datagrams
+    is fragmented. A DTLS 1.3 ClientHello with one X25519 share is about
+    180 to 240 bytes (OpenSSL 4.1.1, the test client); a client would
+    have to send datagrams below 256 bytes to fragment it, far below
+    every path's minimum (576 bytes for IPv4, 1280 for IPv6). The hellos
+    that need the pool (X25519MLKEM768, 1.4 KB and up) are far longer,
+    while short claims are the cheapest way to take room: they are
+    refused (`PoolConfig::min_hello_len`).
+  - **Eviction: by bytes received per byte charged** (reviews of the
+    M10 pull request). A hello's *score* is the bytes received so far
+    (what the reassembler holds) divided by what the pool charges for it,
+    its claimed length plus `ENTRY_OVERHEAD`: what the sender paid against
+    what the pool pays. A new hello, scored by its first fragment, may
+    evict, first within its address and then in the whole pool: any hello
+    older than `STALE_AFTER` (2 s; a genuine hello is usually whole within
+    a round trip, or waits for a retransmission), the oldest first;
+    otherwise the hello with the lowest score, the newest among equal
+    scores, and only if it scores below the new one. A tie keeps the hello
+    already there, and a new hello that deserves no room is refused and
+    evicts nothing.
+    - The first version evicted the oldest hello of the pool: a 26-byte
+      datagram with a one-byte fragment claiming 8 KiB was charged 9 KiB
+      (about 350 times what it cost to send), and 114 of them between
+      the two fragments of a genuine hello pushed it out.
+    - The second scored the share of the *claimed length* received,
+      ignoring the overhead: a claim of 100 bytes with 99 sent scored
+      0.99 for about 111 bytes on the wire and 2148 bytes charged, so
+      one host (no spoofing; 122 ports, four hellos per datagram with
+      message_seq 0 to 3) filled the pool with 488 such hellos and every
+      genuine first fragment (a score of about 0.8) was refused; renewed
+      every 2 s that cost about 30 KB/s, and a ladder of claims (100,
+      101, 102 ...) evicted genuine hellos before staleness at about
+      350 kbit/s.
+    - Now, with the overhead in the score and claims below 256 bytes
+      refused, a hello scores at most `length / (length + 2048)`. A
+      genuine first fragment of a 1472-byte datagram, for OpenSSL's
+      1480-byte hello, scores about 0.41; the test client's 1150 bytes of
+      a 1450-byte hello about 0.33. To outrank it a forged hello must
+      claim about 1.4 KB and send nearly all of it, so its wire cost is
+      at least about 0.4 of what it is charged. Holding the whole pool
+      then means about 260 hellos of 2 KB renewed every 2 s: about 260
+      KB/s, 2 Mbit/s (the test `what_it_costs_to_hold_the_pool`), and
+      the cost grows with `max_bytes` (16 MiB: about 32 Mbit/s).
+      Nothing cheaper displaces a genuine hello: floods of short claims,
+      of nearly complete short claims (the review's 488-hello fill, also
+      1.999 s after it) and the ladder of claims all leave the genuine
+      hello in place (`a_flood_between_the_fragments_of_a_hello`, up to
+      20,000 one-byte claims of 8 KiB;
+      `nearly_complete_short_claims_do_not_outrank_a_genuine_hello`;
+      `a_ladder_of_claims_does_not_push_out_a_genuine_hello`).
+      Unfragmented hellos never use the pool.
+    - Within an address the first version also evicted the older of two
+      equal hellos, usually the genuine one, and never the new one.
   - **Why 10 s, not 2 s** (§5.4 said 2 s). A client resends its
     ClientHello after 1, 3 and 7 s (RFC 9147 §5.8.2), and the fragments of
     every resend join the pending hello; with 2 s, a hello whose fragments
@@ -2766,9 +2797,19 @@ checked against the RFC texts (RFC 10024 §4, §7; RFC 9147 §5.1, §5.5,
     hello is confirmed: only fragments with its bytes go to the
     connection, and nothing disowns it (a forged fragment, then a
     replayed ClientHello2, cannot reset a handshake the client is
-    completing). Fragments of another length go to the acceptor. Cost:
-    one forged fragment of the exact length before the client has the
-    keys makes the next retransmission build a new connection. After
+    completing). Fragments of another length go to the acceptor.
+    Residual (second review): before the client has the keys, one forged
+    fragment of the exact length disowns the hello for good, so the
+    client's next retransmission, though byte for byte the connection's
+    own, goes to the acceptor and builds a validated connection that
+    replaces it. A client retransmits ClientHello2 only while it has no
+    ServerHello, so it takes the new connection's flight; the cost is one
+    more connection (key exchange and signature) per forgery, and a
+    stall only if a delayed datagram of the old flight reaches the
+    client before the new one. The forger must know the address, the
+    port, the hello's length and the moment. Re-claiming the hello on a
+    byte-identical fragment would undo the recovery above (those
+    fragments are exactly the ones the pool needs), so it is not done. After
     the handshake a first fragment is recognised by its random, as
     before.
   - **SO_REUSEPORT.** The pool is per acceptor, and an acceptor per

@@ -174,8 +174,8 @@ pub enum Accept {
 ///
 /// The pool is the only thing it keeps per client: fragments of a
 /// ClientHello that came in several records, until the hello is whole
-/// (bounded per address and in all, the smallest share received or the
-/// stale out first, 10 s at most; see
+/// (bounded per address and in all, the fewest bytes received per byte
+/// charged or the stale out first, 10 s at most; see
 /// [`PoolConfig`] and docs/DESIGN.md §7.2). A ClientHello in one record
 /// never touches it. With several receive loops (SO_REUSEPORT), the
 /// kernel sends one client's datagrams to one socket, so each loop's

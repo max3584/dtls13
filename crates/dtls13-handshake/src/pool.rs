@@ -14,11 +14,13 @@
 //!   [`PoolConfig::max_bytes_per_address`] claimed bytes per address.
 //!   To find room, a new hello may evict, first within its address, then
 //!   in the whole pool, any hello older than [`STALE_AFTER`] (the oldest
-//!   first), else the hello with the smallest share of its claim
-//!   received, and only if that share is smaller than the new hello's
-//!   first fragment's: a flood of tiny fragments claiming long hellos
-//!   cannot push out a genuine hello, whose fragments are a large share
-//!   of it. A tie keeps the hello already there.
+//!   first), else the hello that received the fewest bytes per byte it
+//!   is charged, and only if it received fewer than the new hello's
+//!   first fragment. A tie keeps the hello already there. Claims below
+//!   [`PoolConfig::min_hello_len`] are refused. To push a genuine hello
+//!   out, a forger must send about as many bytes per byte charged as the
+//!   genuine client (about 0.4 of the charge): holding the default pool
+//!   costs about 2 Mbit/s (docs/DESIGN.md §7, "As implemented (M10)").
 //!   A hello lives [`PoolConfig::lifetime`] (10 s) from its first fragment,
 //!   however many fragments follow, so a trickle cannot keep it alive.
 //! - **No reply.** Nothing is sent for a fragment; a whole hello is then
@@ -63,6 +65,16 @@ pub const DEFAULT_POOL_HELLOS_PER_ADDRESS: usize = 4;
 /// Default [`PoolConfig::max_hello_len`]: 8 KiB (docs/DESIGN.md §5.4 and
 /// Q2).
 pub const DEFAULT_POOL_HELLO_LEN: usize = 8 * 1024;
+/// Default [`PoolConfig::min_hello_len`]: 256 bytes. Only a ClientHello
+/// longer than the client's datagrams is fragmented, and a DTLS 1.3
+/// ClientHello is rarely shorter than about 200 bytes (one X25519 share,
+/// the suites, groups, signature algorithms and versions: 182 to 240 bytes
+/// from OpenSSL 4.1.1 and the test client). Datagrams of 256 bytes are far
+/// below every path's minimum (576 bytes for IPv4, 1280 for IPv6), so a
+/// shorter hello in fragments is not a client's, while short claims are
+/// the cheapest way to take room in the pool. The hellos that need the
+/// pool (X25519MLKEM768: 1.4 KB and up) are far longer.
+pub const DEFAULT_POOL_MIN_HELLO_LEN: usize = 256;
 /// Default [`PoolConfig::lifetime`]: 10 s. A client resends its
 /// ClientHello after 1, 3 and 7 s (RFC 9147 §5.8.2: 1 s, doubling), and
 /// the fragments of every resend join the pending hello, so a hello whose
@@ -108,6 +120,9 @@ pub struct PoolConfig {
     /// How long a hello stays from its first fragment (at most 60 s).
     /// Default [`DEFAULT_POOL_LIFETIME`].
     pub lifetime: Duration,
+    /// The shortest fragmented ClientHello taken. Default
+    /// [`DEFAULT_POOL_MIN_HELLO_LEN`].
+    pub min_hello_len: usize,
 }
 
 impl Default for PoolConfig {
@@ -118,6 +133,7 @@ impl Default for PoolConfig {
             max_hellos_per_address: DEFAULT_POOL_HELLOS_PER_ADDRESS,
             max_hello_len: DEFAULT_POOL_HELLO_LEN,
             lifetime: DEFAULT_POOL_LIFETIME,
+            min_hello_len: DEFAULT_POOL_MIN_HELLO_LEN,
         }
     }
 }
@@ -136,6 +152,9 @@ impl PoolConfig {
         }
         if self.max_hello_len == 0 || self.max_hello_len > crate::MAX_CLIENT_HELLO_LEN {
             return Err(Error::Config("pool max_hello_len"));
+        }
+        if self.min_hello_len > self.max_hello_len {
+            return Err(Error::Config("pool min_hello_len above max_hello_len"));
         }
         if self.max_hellos_per_address == 0 || self.max_bytes_per_address < self.max_hello_len {
             return Err(Error::Config("pool per-address limits below one hello"));
@@ -189,13 +208,17 @@ impl Entry {
     }
 }
 
-/// How much of a hello of `length` claimed bytes `progress` bytes are, in
-/// units of 2^-20: the eviction order. A fragment that claims a long
-/// hello for a few bytes scores low, a genuine fragment of a path's MTU
-/// scores high.
-fn score(progress: usize, length: usize) -> u32 {
-    let p = progress.min(length) as u64;
-    u32::try_from((p << 20) / (length.max(1) as u64)).unwrap_or(u32::MAX)
+/// The eviction rank of a hello of `length` claimed bytes of which
+/// `received` arrived: the bytes received per byte charged (`length +
+/// ENTRY_OVERHEAD`), in units of 2^-20. What a sender pays (the bytes it
+/// sends) against what the pool pays (the bytes it charges): a claim made
+/// of few bytes ranks low, whatever its length, and to outrank a genuine
+/// hello a forger must send about as much per byte charged as the client
+/// did.
+fn score(received: usize, length: usize) -> u32 {
+    let r = received.min(length) as u64;
+    let charged = length.saturating_add(ENTRY_OVERHEAD) as u64;
+    u32::try_from((r << 20) / charged.max(1)).unwrap_or(u32::MAX)
 }
 
 #[derive(Debug, Default)]
@@ -318,7 +341,11 @@ impl Pool {
         let length = frag.length as usize;
         // checked before anything is evicted for it
         let end = (frag.fragment_offset as usize).saturating_add(frag.fragment.len());
-        if length == 0 || length > self.config.max_hello_len || end > length {
+        if length == 0
+            || length < self.config.min_hello_len
+            || length > self.config.max_hello_len
+            || end > length
+        {
             return Pooled::Refused;
         }
         let key = Key {
@@ -526,7 +553,7 @@ impl Pool {
         if spare(self.addresses.capacity(), self.addresses.len()) {
             self.addresses.shrink_to_fit();
         }
-        if spare(self.order.capacity(), self.entries.len()) {
+        if spare(self.order.capacity(), self.order.len()) {
             self.compact();
             self.order.shrink_to_fit();
         }
@@ -592,6 +619,14 @@ mod tests {
     use super::*;
     use std::net::SocketAddr;
 
+    /// The defaults, but for hellos of any length.
+    fn small() -> PoolConfig {
+        PoolConfig {
+            min_hello_len: 1,
+            ..PoolConfig::default()
+        }
+    }
+
     fn peer(i: u16) -> ClientAddress {
         let a: SocketAddr = format!("192.0.2.1:{}", 1000 + i).parse().unwrap();
         ClientAddress::from(a)
@@ -652,7 +687,7 @@ mod tests {
 
     #[test]
     fn two_fragments_make_a_hello() {
-        let mut p = Pool::new(PoolConfig::default());
+        let mut p = Pool::new(small());
         let now = Instant::now();
         let body: Vec<u8> = (0..100u8).collect();
         assert!(matches!(
@@ -681,7 +716,7 @@ mod tests {
 
     #[test]
     fn another_length_is_another_hello() {
-        let mut p = Pool::new(PoolConfig::default());
+        let mut p = Pool::new(small());
         let now = Instant::now();
         let _ = p.push(now, &peer(0), 0, &frag(0, 100, 0, &[1; 50]), 60);
         let _ = p.push(now, &peer(0), 1, &frag(0, 120, 0, &[2; 60]), 60);
@@ -696,9 +731,13 @@ mod tests {
 
     #[test]
     fn within_an_address_the_lowest_score_goes_first() {
-        let mut p = Pool::new(PoolConfig::default());
+        let mut p = Pool::new(small());
         let now = Instant::now();
-        let has = |p: &Pool, len: u32| p.index.keys().any(|k| k.length == len);
+        let has = |p: &Pool, seq: u16, len: u32| {
+            p.index
+                .keys()
+                .any(|k| k.message_seq == seq && k.length == len)
+        };
         // the genuine hello: 1000 of 1500 bytes received
         let _ = p.push(now, &peer(0), 0, &frag(0, 1500, 0, &[1; 1000]), 1100);
         // forgeries of other lengths, small: they fill the other three
@@ -706,33 +745,35 @@ mod tests {
         for len in 2000..2010u32 {
             let _ = p.push(now, &peer(0), 0, &frag(0, len, 0, &[1; 10]), 30);
             p.check();
-            assert!(has(&p, 1500));
+            assert!(has(&p, 0, 1500));
         }
-        // a tie keeps the hello already there
+        // three hellos that score as the genuine one push the forgeries out
+        for seq in 1..4 {
+            assert!(matches!(
+                p.push(now, &peer(0), 0, &frag(seq, 1500, 0, &[1; 1000]), 1100),
+                Pooled::Pending
+            ));
+        }
+        // a fifth that scores the same is refused: a tie keeps the hellos
+        // already there
         assert!(matches!(
-            p.push(now, &peer(0), 0, &frag(0, 3000, 0, &[1; 2000]), 30),
+            p.push(now, &peer(0), 0, &frag(4, 1500, 0, &[1; 1000]), 1100),
+            Pooled::Refused
+        ));
+        // one that scores higher takes the room of the newest of the equal
+        assert!(matches!(
+            p.push(now, &peer(0), 0, &frag(5, 1500, 0, &[1; 1200]), 1300),
             Pooled::Pending
         ));
-        assert!(matches!(
-            p.push(now, &peer(0), 0, &frag(0, 1500, 0, &[2; 1000]), 30),
-            Pooled::Pending
-        ));
-        assert!(has(&p, 1500) && has(&p, 3000));
-        // a forger who sends more of its claim than the client did wins
-        let _ = p.push(now, &peer(0), 0, &frag(0, 1400, 0, &[1; 1300]), 1400);
-        let _ = p.push(now, &peer(0), 0, &frag(0, 1401, 0, &[1; 1300]), 1400);
-        let _ = p.push(now, &peer(0), 0, &frag(0, 1402, 0, &[1; 1300]), 1400);
-        // (the newest of two equal scores went first: the 3000-byte one)
-        assert!(has(&p, 1500) && !has(&p, 3000));
-        let _ = p.push(now, &peer(0), 0, &frag(0, 1403, 0, &[1; 1300]), 1400);
-        assert!(!has(&p, 1500));
+        assert!(has(&p, 0, 1500) && has(&p, 2, 1500) && !has(&p, 3, 1500));
         p.check();
         // after STALE_AFTER any hello may go, the oldest first
         let later = now + STALE_AFTER;
         assert!(matches!(
-            p.push(later, &peer(0), 0, &frag(0, 100, 0, &[1; 1]), 30),
+            p.push(later, &peer(0), 0, &frag(9, 300, 0, &[1; 1]), 30),
             Pooled::Pending
         ));
+        assert!(!has(&p, 0, 1500));
         p.check();
     }
 
@@ -744,6 +785,7 @@ mod tests {
             max_hellos_per_address: 2,
             max_hello_len: 1000,
             lifetime: Duration::from_secs(5),
+            min_hello_len: 1,
         };
         let has = |p: &Pool, i: u16, seq: u16| {
             p.index.contains_key(&Key {
@@ -785,7 +827,7 @@ mod tests {
 
     #[test]
     fn hellos_expire_from_their_first_fragment() {
-        let mut p = Pool::new(PoolConfig::default());
+        let mut p = Pool::new(small());
         let t0 = Instant::now();
         let _ = p.push(t0, &peer(0), 0, &frag(0, 100, 0, &[1; 10]), 30);
         // a trickle does not keep it alive
@@ -808,7 +850,7 @@ mod tests {
 
     #[test]
     fn refused_fragments_leave_nothing() {
-        let mut p = Pool::new(PoolConfig::default());
+        let mut p = Pool::new(small());
         let now = Instant::now();
         // past the claimed length
         assert!(matches!(
@@ -839,7 +881,7 @@ mod tests {
 
     #[test]
     fn order_stays_compact() {
-        let mut p = Pool::new(PoolConfig::default());
+        let mut p = Pool::new(small());
         let now = Instant::now();
         for i in 0..5000u16 {
             let _ = p.push(now, &peer(i), 0, &frag(0, 20, 0, &[1; 10]), 30);
@@ -866,6 +908,7 @@ mod tests {
             max_hellos_per_address: 2,
             max_hello_len: 300,
             lifetime: Duration::from_millis(500),
+            min_hello_len: 1,
         };
         let mut p = Pool::new(config);
         let mut now = Instant::now();
