@@ -28,6 +28,17 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   others moved to `PoolConfig::tuning` (`PoolTuning`), whose defaults
   follow from the budget and the lifetime.
 
+- `ServerConnection` is one type for both versions (DTLS 1.3, and DTLS
+  1.2 with the `dtls12` feature); `version()` says which.
+  `ServerConnection::key_update` on a DTLS 1.2 connection is the new
+  `Error::Unsupported`.
+- `DropReason::NotDtls13` became `DropReason::UnsupportedVersion`: the
+  ClientHello offers no version the chosen configuration speaks.
+- `ChooseConfig` sees the `ClientHelloInfo` of the highest version the
+  client offers.
+- The DTLS 1.3 alerts and the HelloRetryRequest are unchanged: the
+  recorded OpenSSL 4.1.1 handshakes replay byte for byte.
+
 - `Acceptor::route` sends a retransmitted later fragment of a
   connection's own ClientHello to the connection during the handshake,
   which compares its bytes; after a mismatch (a hello joined wrongly from
@@ -50,6 +61,26 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   `Acceptor::with_crypto_provider`, `pending_streamed_hellos`,
   `pending_reserved_bytes`, `recently_retried`, and the constants
   `DEFAULT_POOL_OUT_OF_ORDER_BYTES` and `DEFAULT_HRR_CACHE_LIFETIME`.
+
+- The DTLS 1.2 server (RFC 6347, RFC 5246, RFC 8422), feature `dtls12`
+  (default): the acceptor answers a DTLS 1.2 ClientHello with a
+  stateless HelloVerifyRequest (RFC 6347 §4.2.1; a new one for an
+  invalid cookie, no alert) and makes a connection after a valid cookie;
+  ECDHE_ECDSA with AES-GCM and ChaCha20-Poly1305 only; X25519, P-256,
+  P-384; ECDSA P-256, P-384 and Ed25519 server keys; extended master
+  secret required (RFC 7627); renegotiation refused (renegotiation_info
+  answered, RFC 5746; a no_renegotiation warning for a renegotiating
+  ClientHello); client certificates; the downgrade sentinel when the
+  server also speaks DTLS 1.3 (RFC 8446 §4.1.3) and inappropriate_fallback
+  for TLS_FALLBACK_SCSV (RFC 7507); retransmission of every flight (RFC
+  6347 §4.2.4); exporters (RFC 5705). The client's unprotected flight is
+  taken provisionally: no forged unprotected record ends the connection or
+  keeps its handshake from completing (docs/DESIGN.md §3.12, "As
+  implemented (M11)"). use_srtp is not negotiated.
+- `ServerConfigBuilder::with_versions`, `with_dtls12_cipher_suites`;
+  `ServerConfig::versions`, `supports`, `dtls12_cipher_suites`;
+  `DEFAULT_VERSIONS`, `DEFAULT_DTLS12_CIPHER_SUITES`;
+  `Stats::flight_restarts`; `Error::Unsupported`.
 
 - The pending ClientHello pool of the `Acceptor` (docs/DESIGN.md §7.2):
   a ClientHello in several fragments (an X25519MLKEM768 hello on a path

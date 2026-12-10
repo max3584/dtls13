@@ -1,6 +1,6 @@
-//! What the handshake targets share: the test client of dtls13-handshake
-//! (its `tests/common/client.rs`), a server configuration with a fixture
-//! key, and the acceptor.
+//! What the handshake targets share: the test clients of dtls13-handshake
+//! (its `tests/common/client.rs` and `client12.rs`), a server configuration
+//! with a fixture key, and the acceptor.
 #![allow(dead_code)]
 
 use std::sync::Arc;
@@ -14,6 +14,9 @@ use dtls13_handshake::{Acceptor, CookiePolicy, ServerConfig, TimeProvider};
 
 #[path = "../../../crates/dtls13-handshake/tests/common/client.rs"]
 pub mod client;
+
+#[path = "../../../crates/dtls13-handshake/tests/common/client12.rs"]
+pub mod client12;
 
 const SERVER_CERT: &[u8] = include_bytes!("../../../crates/dtls13-cert/tests/fixtures/server-p256.der");
 const SERVER_KEY: &[u8] = include_bytes!("../../../crates/dtls13-cert/tests/fixtures/server-p256.key.der");

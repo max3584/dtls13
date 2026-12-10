@@ -621,7 +621,7 @@ impl KxPending for AwsEcdhePending {
         &self.share
     }
 
-    fn finish(self: Box<Self>, server_share: &[u8]) -> Result<SharedSecret, KxError> {
+    fn agree(&self, server_share: &[u8]) -> Result<SharedSecret, KxError> {
         ecdhe_agree(self.name, self.alg, &self.private, server_share)
     }
 }

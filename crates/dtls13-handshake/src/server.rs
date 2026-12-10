@@ -33,6 +33,7 @@ use dtls13_record::{
 use crate::config::ServerConfig;
 use crate::error::Error;
 use crate::hello::{self, Hello};
+use crate::own_hello::{HelloSeen, OwnHello};
 use crate::wire;
 
 /// Sequence numbers at the end of an epoch that `send` leaves for the
@@ -54,7 +55,7 @@ pub enum Event {
     /// close_notify was queued in return).
     PeerClosed,
     /// The connection failed; drain
-    /// [`poll_transmit`](ServerConnection::poll_transmit), which may hold
+    /// [`poll_transmit`](crate::ServerConnection::poll_transmit), which may hold
     /// the alert, then drop it.
     Failed(Error),
     /// New keys are in use after a KeyUpdate (RFC 9147 §8): for receiving,
@@ -93,7 +94,7 @@ pub enum KeyUpdateDirection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Negotiated {
-    /// The protocol version (always DTLS 1.3 here).
+    /// The protocol version.
     pub version: DtlsVersion,
     /// The cipher suite.
     pub cipher_suite: CipherSuite,
@@ -131,6 +132,11 @@ pub struct Stats {
     pub retransmissions: u64,
     /// ACK records sent.
     pub acks_sent: u64,
+    /// DTLS 1.2: times the client's flight was taken again from the start
+    /// because one of its unprotected messages was refused or a
+    /// retransmission differed from what was taken (it may have been
+    /// forged; docs/DESIGN.md §3.12, "As implemented (M11)").
+    pub flight_restarts: u64,
 }
 
 /// Decrypted application data of one datagram, in place in the caller's
@@ -145,7 +151,11 @@ pub struct Incoming<'a> {
 }
 
 impl<'a> Incoming<'a> {
-    fn new(datagram: &'a [u8], items: [(usize, usize); MAX_INCOMING_RECORDS], len: usize) -> Self {
+    pub(crate) fn new(
+        datagram: &'a [u8],
+        items: [(usize, usize); MAX_INCOMING_RECORDS],
+        len: usize,
+    ) -> Self {
         Self {
             datagram,
             items,
@@ -231,16 +241,9 @@ struct PendingAlert {
     description: AlertDescription,
 }
 
-/// One DTLS 1.3 server connection (docs/DESIGN.md §4.2), made by the
-/// [`Acceptor`](crate::Acceptor) once the client's address is validated.
-///
-/// Sans-I/O: feed it datagrams ([`handle_datagram`](Self::handle_datagram))
-/// and timeouts ([`handle_timeout`](Self::handle_timeout) at
-/// [`poll_timeout`](Self::poll_timeout)), send what
-/// [`poll_transmit`](Self::poll_transmit) writes, and read
-/// [`poll_event`](Self::poll_event). Every call takes the current
-/// `Instant`; the connection never reads a clock.
-pub struct ServerConnection {
+/// One DTLS 1.3 server connection, behind
+/// [`ServerConnection`](crate::ServerConnection) (docs/DESIGN.md §4.2).
+pub(crate) struct Connection13 {
     config: Arc<ServerConfig>,
     state: State,
     record: RecordLayer13,
@@ -286,18 +289,8 @@ pub struct ServerConnection {
     negotiated: Negotiated,
     server_name: Option<String>,
     alpn: Option<Vec<u8>>,
-    client_random: [u8; 32],
-    /// The ClientHello this connection was made from (`message_seq` and
-    /// body), kept during the handshake to recognise a retransmission of
-    /// one of its later fragments (they do not carry the random).
-    own_client_hello: Option<(u16, Box<[u8]>)>,
-    /// A fragment of that `message_seq` came with other bytes: the hello
-    /// may have been joined wrongly in the pool, so its fragments now go
-    /// to the acceptor ([`Acceptor::route`](crate::Acceptor::route)).
-    own_client_hello_disowned: bool,
-    /// A record of the client deprotected: the client derived our keys,
-    /// so the ClientHello is confirmed and is never disowned.
-    client_has_keys: bool,
+    /// The ClientHello this connection was made from.
+    own_hello: OwnHello,
     events: VecDeque<Event>,
     alert: Option<PendingAlert>,
     deadline: Option<Instant>,
@@ -311,9 +304,9 @@ pub struct ServerConnection {
     new_association_reported: bool,
 }
 
-impl fmt::Debug for ServerConnection {
+impl fmt::Debug for Connection13 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ServerConnection")
+        f.debug_struct("Connection13")
             .field("state", &self.state)
             .field("negotiated", &self.negotiated)
             .field("server_name", &self.server_name)
@@ -471,7 +464,7 @@ fn encode(msg: &impl Encode) -> Result<Vec<u8>, Error> {
     msg.encode_to_vec().map_err(|_| Error::Internal("encoding"))
 }
 
-impl ServerConnection {
+impl Connection13 {
     /// Makes the connection for a ClientHello the acceptor validated, and
     /// its first flight: ServerHello (epoch 0), then EncryptedExtensions,
     /// Certificate, CertificateVerify and Finished (epoch 2) (RFC 8446
@@ -705,10 +698,7 @@ impl ServerConnection {
             negotiated,
             server_name: hello.server_name.map(str::to_owned),
             alpn: neg.alpn,
-            client_random: hello.ch.random,
-            own_client_hello: Some((message_seq, client_hello.into())),
-            own_client_hello_disowned: false,
-            client_has_keys: false,
+            own_hello: OwnHello::new(message_seq, client_hello, hello.ch.random),
             events: VecDeque::new(),
             alert: None,
             deadline: now.checked_add(config.handshake_timeout),
@@ -773,7 +763,7 @@ impl ServerConnection {
     /// with this random (see [`Acceptor::client_hello_random`](crate::Acceptor::client_hello_random))
     /// is a retransmission for this connection.
     pub fn client_random(&self) -> [u8; 32] {
-        self.client_random
+        self.own_hello.random()
     }
 
     /// The counters.
@@ -812,7 +802,7 @@ impl ServerConnection {
                     .saturating_mul(core::mem::size_of::<Event>()),
             )
             .saturating_add(self.server_name.as_ref().map_or(0, String::len))
-            .saturating_add(self.own_client_hello.as_ref().map_or(0, |(_, b)| b.len()))
+            .saturating_add(self.own_hello.len())
             .saturating_add(self.alpn.as_ref().map_or(0, Vec::len))
             .saturating_add(self.key_update.bytes())
             .saturating_add(chain_bytes(&self.client_chain))
@@ -912,8 +902,7 @@ impl ServerConnection {
                 self.last_activity = now;
                 // the client has our keys, so it took our ServerHello: the
                 // ClientHello we were made from is its own
-                self.own_client_hello_disowned = false;
-                self.client_has_keys = true;
+                self.own_hello.confirm();
             }
             let rn = RecordNumber {
                 epoch: opened.epoch,
@@ -996,88 +985,33 @@ impl ServerConnection {
         Incoming::new(datagram, items, len)
     }
 
-    /// Whether `frag` is a fragment of the ClientHello this connection was
-    /// made from: during the handshake, a fragment of the same
-    /// `message_seq`, the same length and the same bytes, wherever it
-    /// starts; otherwise (an earlier ClientHello, or after the handshake) a
-    /// first fragment with the connection's random.
-    pub(crate) fn owns_client_hello(&self, frag: &HandshakeFragment<'_>) -> bool {
-        if let Some((seq, body)) = &self.own_client_hello
-            && *seq == frag.message_seq
-        {
-            let start = frag.fragment_offset as usize;
-            return frag.length as usize == body.len()
-                && start
-                    .checked_add(frag.fragment.len())
-                    .and_then(|end| body.get(start..end))
-                    == Some(frag.fragment);
-        }
-        frag.fragment_offset == 0 && wire::client_hello_random(frag) == Some(self.client_random)
-    }
-
-    /// Whether [`Acceptor::route`](crate::Acceptor::route) sends `frag`
-    /// to this connection. During the handshake, every fragment of the
-    /// connection's ClientHello `message_seq` comes here, so that the
-    /// connection can compare its bytes (a fragment of another length is
-    /// another hello, for the acceptor); once one of the same length
-    /// differs (the hello was joined wrongly in the pool, docs/DESIGN.md
-    /// §7.2, or forged), none does any more: all the fragments of the
-    /// client's next retransmission go to the acceptor, whose validated
-    /// connection replaces this one (RFC 9147 §5.11). Once a record of the
-    /// client deprotected, the client has the keys of this connection's
-    /// ServerHello, so its hello is confirmed: then only fragments with its
-    /// bytes come here. Otherwise a first fragment with
-    /// the connection's random (a retransmitted earlier ClientHello, or
-    /// one after the handshake).
+    /// See [`OwnHello::claims`].
     pub(crate) fn claims_client_hello(&self, frag: &HandshakeFragment<'_>) -> bool {
-        if let Some((seq, body)) = &self.own_client_hello
-            && *seq == frag.message_seq
-        {
-            if frag.length as usize != body.len() {
-                return false;
-            }
-            // once the client has our keys the hello is confirmed: only
-            // its own bytes come here, another hello of the same length
-            // (a new association) goes to the acceptor
-            if self.client_has_keys {
-                return self.owns_client_hello(frag);
-            }
-            return !self.own_client_hello_disowned;
-        }
-        frag.fragment_offset == 0 && wire::client_hello_random(frag) == Some(self.client_random)
+        self.own_hello.claims(frag)
     }
 
     /// A ClientHello reached this connection.
     fn on_client_hello(&mut self, now: Instant, frag: &HandshakeFragment<'_>) {
-        if let Some((seq, body)) = &self.own_client_hello
-            && *seq == frag.message_seq
-            && !self.owns_client_hello(frag)
-        {
-            // Another hello with our message_seq. Of the same length and
-            // before the client showed it has our keys, the hello we were
-            // made from may have been joined wrongly in the pool: from now
-            // on its fragments go to the acceptor (claims_client_hello).
-            // Of another length it is another hello (or a forgery): it
-            // changes nothing.
-            if frag.length as usize == body.len() && !self.client_has_keys {
-                self.own_client_hello_disowned = true;
+        match self.own_hello.seen(frag) {
+            HelloSeen::Other => {}
+            HelloSeen::Retransmission => {
+                // The client retransmitted its ClientHello: our flight may
+                // be lost (RFC 9147 §5.8.1, case 3). Anyone can replay it,
+                // so the resend is rate-limited (docs/DESIGN.md §5.5).
+                if self.is_handshaking()
+                    && !self.flight.is_fully_acked()
+                    && self.timer.on_peer_retransmit(now)
+                {
+                    self.flight.begin_transmission(now);
+                    self.stats.retransmissions += 1;
+                }
             }
-            return;
-        }
-        if self.owns_client_hello(frag) {
-            // The client retransmitted its ClientHello: our flight may be
-            // lost (RFC 9147 §5.8.1, case 3). Anyone can replay it, so the
-            // resend is rate-limited (docs/DESIGN.md §5.5).
-            if self.is_handshaking()
-                && !self.flight.is_fully_acked()
-                && self.timer.on_peer_retransmit(now)
-            {
-                self.flight.begin_transmission(now);
-                self.stats.retransmissions += 1;
+            HelloSeen::NewAssociation => {
+                if !self.new_association_reported {
+                    self.new_association_reported = true;
+                    self.events.push_back(Event::NewAssociationRequested);
+                }
             }
-        } else if !self.new_association_reported {
-            self.new_association_reported = true;
-            self.events.push_back(Event::NewAssociationRequested);
         }
     }
 
@@ -1397,7 +1331,7 @@ impl ServerConnection {
         self.record.refuse_unprotected();
         self.state = State::Established;
         self.budget = None;
-        self.own_client_hello = None;
+        self.own_hello.forget();
         self.deadline = None;
         self.transcript = None;
         self.client_handshake = None;

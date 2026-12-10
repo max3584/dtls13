@@ -36,6 +36,14 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static A: Counting = Counting;
 
+/// The counters are the whole process's: the tests that read them run
+/// one at a time, or one would count the other's allocations.
+static MEASURING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn measuring() -> std::sync::MutexGuard<'static, ()> {
+    MEASURING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn spoofed(i: u32) -> dtls13_cookie::ClientAddress {
     dtls13_cookie::ClientAddress::from(std::net::SocketAddr::from((
         [10, (i >> 16) as u8, (i >> 8) as u8, i as u8],
@@ -95,6 +103,7 @@ fn fill(datagrams: impl Fn() -> Vec<Vec<u8>>) -> (usize, usize, isize, isize) {
 
 #[test]
 fn the_heap_stays_within_the_charge() {
+    let _one_at_a_time = measuring();
     type Datagrams = Box<dyn Fn() -> Vec<Vec<u8>>>;
     let cases: Vec<(&str, Datagrams)> = vec![
         // 32 one-byte ranges of a 64-byte hello: the most bookkeeping for
@@ -186,6 +195,7 @@ fn valid_body(len: usize) -> Vec<u8> {
 
 #[test]
 fn a_streamed_hello_stays_within_its_charge() {
+    let _one_at_a_time = measuring();
     // streamed hellos (PoolConfig::streaming, the default): the whole heap
     // (Rust and the provider's C allocations, glibc's statistics) while
     // the pool is full of them, against what they are charged. The

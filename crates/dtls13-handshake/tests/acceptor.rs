@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use common::*;
 use dtls13_codec::{
-    AlertDescription, CipherSuite, ContentType, Decode, Extension, ExtensionType,
+    AlertDescription, CipherSuite, ContentType, Decode, DtlsVersion, Extension, ExtensionType,
     HELLO_RETRY_REQUEST_RANDOM, HandshakeType, NamedGroup, ProtocolVersion, ServerHello,
 };
 use dtls13_handshake::{Accept, Acceptor, ChooseConfig, CookiePolicy, DropReason, ServerConfig};
@@ -320,14 +320,21 @@ fn what_is_not_a_client_hello_is_dropped_silently() {
 }
 
 #[test]
-fn a_dtls12_only_hello_is_dropped_for_now() {
-    // DTLS 1.2 comes with milestone M11
-    let mut a = acceptor(server_config());
+fn a_dtls12_only_hello_without_dtls12_configured_is_dropped() {
+    // a DTLS 1.3-only server has nothing for a DTLS 1.2-only hello, and
+    // before validation it sends no alert (docs/DESIGN.md §5.7)
+    let config = Arc::new(
+        server_builder("server-p256")
+            .with_versions(&[DtlsVersion::Dtls13])
+            .build()
+            .unwrap(),
+    );
+    let mut a = acceptor(config);
     let mut cfg = ClientConfig::new();
     cfg.misbehave.no_supported_versions = true;
     let (_, ch1) = client_hello1(cfg);
     let (r, _) = accept(&mut a, &client_address(), &ch1);
-    assert!(matches!(r, Accept::Drop(DropReason::NotDtls13)));
+    assert!(matches!(r, Accept::Drop(DropReason::UnsupportedVersion)));
     // the recorded OpenSSL 3.5.7 DTLS 1.2 hello
     let d = std::fs::read(format!(
         "{}/../dtls13-codec/tests/vectors/openssl-3.5.7_dtls12_clienthello1.bin",
@@ -335,7 +342,24 @@ fn a_dtls12_only_hello_is_dropped_for_now() {
     ))
     .unwrap();
     let (r, _) = accept(&mut a, &client_address(), &d);
-    assert!(matches!(r, Accept::Drop(DropReason::NotDtls13)), "{r:?}");
+    assert!(
+        matches!(r, Accept::Drop(DropReason::UnsupportedVersion)),
+        "{r:?}"
+    );
+    // with DTLS 1.2 (the default) it gets a HelloVerifyRequest; without
+    // the `dtls12` feature it is dropped
+    let mut a = acceptor(server_config());
+    let (r, out) = accept(&mut a, &client_address(), &d);
+    if cfg!(feature = "dtls12") {
+        assert!(matches!(r, Accept::Reply(_)), "{r:?}");
+        let (_, _, t, _) = plain_handshake(&out).expect("a handshake record");
+        assert_eq!(t, HandshakeType::HELLO_VERIFY_REQUEST);
+    } else {
+        assert!(
+            matches!(r, Accept::Drop(DropReason::UnsupportedVersion)),
+            "{r:?}"
+        );
+    }
 }
 
 #[test]

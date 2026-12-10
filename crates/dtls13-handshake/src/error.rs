@@ -103,6 +103,10 @@ pub enum Error {
     EpochsExhausted,
     /// The configuration is not usable; the text says why.
     Config(&'static str),
+    /// The call has no meaning in the negotiated protocol version (for
+    /// example `key_update` on a DTLS 1.2 connection, which has no key
+    /// update); the text says which.
+    Unsupported(&'static str),
 }
 
 impl Error {
@@ -126,7 +130,8 @@ impl Error {
             | Self::KeysExhausted
             | Self::KeyUpdateInProgress
             | Self::EpochsExhausted
-            | Self::Config(_) => Disposition::Refused,
+            | Self::Config(_)
+            | Self::Unsupported(_) => Disposition::Refused,
         }
     }
 
@@ -157,7 +162,8 @@ impl Error {
             | Self::KeysExhausted
             | Self::KeyUpdateInProgress
             | Self::EpochsExhausted
-            | Self::Config(_) => None,
+            | Self::Config(_)
+            | Self::Unsupported(_) => None,
         }
     }
 
@@ -209,6 +215,7 @@ impl fmt::Display for Error {
             Self::KeyUpdateInProgress => write!(f, "a KeyUpdate is not acknowledged yet"),
             Self::EpochsExhausted => write!(f, "no sending epoch left"),
             Self::Config(what) => write!(f, "invalid configuration: {what}"),
+            Self::Unsupported(what) => write!(f, "not in this protocol version: {what}"),
         }
     }
 }
@@ -255,6 +262,7 @@ mod tests {
             Error::KeyUpdateInProgress,
             Error::EpochsExhausted,
             Error::Config("x"),
+            Error::Unsupported("x"),
         ];
         for e in &refused {
             assert_eq!(e.disposition(), Disposition::Refused, "{e}");

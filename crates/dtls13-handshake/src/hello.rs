@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use dtls13_cert::{CertifiedKey, ClientHelloInfo};
 use dtls13_codec::{
-    AlertDescription, ClientHello, Decode, DistinguishedName, DtlsVersion, Extension,
+    AlertDescription, CipherSuite, ClientHello, Decode, DistinguishedName, DtlsVersion, Extension,
     ExtensionType, KeyShareEntry, NamedGroup, ProtocolVersion, ServerName, SignatureScheme,
 };
 use dtls13_crypto::{KxGroup, Tls13Suite};
@@ -95,11 +95,38 @@ pub(crate) struct Hello<'a> {
     pub cookie: Option<&'a [u8]>,
     pub record_size_limit: Option<u16>,
     pub offers_dtls13: bool,
-    /// The first rule the hello breaks, if any. The acceptor answers a
-    /// ClientHello without a cookie anyway (with a HelloRetryRequest) and
-    /// sends this alert once the address is validated (docs/DESIGN.md
-    /// §5.7).
+    /// DTLS 1.2 is offered: listed in supported_versions or, without that
+    /// extension, `legacy_version` is DTLS 1.2 (RFC 8446 §4.2.1: with the
+    /// extension present "servers MUST NOT use the ClientHello.legacy_version
+    /// value for version negotiation").
+    pub offers_dtls12: bool,
+    /// supported_groups was sent (DTLS 1.2: without it nothing restricts
+    /// the server's curves; RFC 8422 §5.1: it "SHOULD be sent").
+    pub sent_supported_groups: bool,
+    /// extended_master_secret was sent (RFC 7627 §5.1).
+    #[cfg_attr(not(feature = "dtls12"), allow(dead_code))]
+    pub extended_master_secret: bool,
+    /// The client supports secure renegotiation (RFC 5746 §3.6): an empty
+    /// renegotiation_info or TLS_EMPTY_RENEGOTIATION_INFO_SCSV. The DTLS
+    /// 1.2 ServerHello then carries an empty renegotiation_info.
+    #[cfg_attr(not(feature = "dtls12"), allow(dead_code))]
+    pub secure_renegotiation: bool,
+    /// ec_point_formats was sent (RFC 8422 §5.1.2); the DTLS 1.2 ServerHello
+    /// answers it.
+    #[cfg_attr(not(feature = "dtls12"), allow(dead_code))]
+    pub sent_ec_point_formats: bool,
+    /// TLS_FALLBACK_SCSV is in the cipher suites (RFC 7507 §3).
+    #[cfg_attr(not(feature = "dtls12"), allow(dead_code))]
+    pub fallback_scsv: bool,
+    /// The first rule the hello breaks, if any, when answered as DTLS 1.3.
+    /// The acceptor answers a ClientHello without a cookie anyway (with a
+    /// HelloRetryRequest) and sends this alert once the address is
+    /// validated (docs/DESIGN.md §5.7).
     pub problem: Option<Problem>,
+    /// The same for DTLS 1.2: the rules of RFC 5246, RFC 8422, RFC 5746 and
+    /// RFC 6066 a DTLS 1.2 ClientHello breaks.
+    #[cfg_attr(not(feature = "dtls12"), allow(dead_code))]
+    pub problem12: Option<Problem>,
 }
 
 impl<'a> Hello<'a> {
@@ -125,16 +152,37 @@ impl<'a> Hello<'a> {
             cookie: None,
             record_size_limit: None,
             offers_dtls13: false,
+            offers_dtls12: false,
+            sent_supported_groups: false,
+            extended_master_secret: false,
+            secure_renegotiation: false,
+            sent_ec_point_formats: false,
+            fallback_scsv: false,
             problem: None,
+            problem12: None,
         };
         h.read_extensions();
         Ok(h)
     }
 
+    /// A rule of DTLS 1.3.
     fn flag(&mut self, p: Problem) {
         if self.problem.is_none() {
             self.problem = Some(p);
         }
+    }
+
+    /// A rule of DTLS 1.2.
+    fn flag12(&mut self, p: Problem) {
+        if self.problem12.is_none() {
+            self.problem12 = Some(p);
+        }
+    }
+
+    /// A rule of both versions.
+    fn flag_both(&mut self, p: Problem) {
+        self.flag(p);
+        self.flag12(p);
     }
 
     fn read_extensions(&mut self) {
@@ -143,10 +191,41 @@ impl<'a> Hello<'a> {
         let mut supported_groups = None;
         let mut key_share = None;
         let mut signature_algorithms = false;
+        let mut supported_versions = false;
         for (i, e) in ext.iter().enumerate() {
             match e {
                 Extension::SupportedVersions(list) => {
+                    supported_versions = true;
                     self.offers_dtls13 = list.contains(&ProtocolVersion::DTLS1_3);
+                    self.offers_dtls12 = list.contains(&ProtocolVersion::DTLS1_2);
+                }
+                Extension::ExtendedMasterSecret => self.extended_master_secret = true,
+                Extension::RenegotiationInfo(data) => {
+                    // RFC 5746 §3.6: "The server MUST then verify that the
+                    // length of the "renegotiated_connection" field is zero,
+                    // and if it is not, MUST abort the handshake" (§3: "abort
+                    // the handshake" is "send a fatal handshake_failure
+                    // alert")
+                    if data.is_empty() {
+                        self.secure_renegotiation = true;
+                    } else {
+                        self.flag12(Problem {
+                            alert: AlertDescription::HANDSHAKE_FAILURE,
+                            reason: "renegotiation_info is not empty",
+                        });
+                    }
+                }
+                Extension::EcPointFormats(formats) => {
+                    self.sent_ec_point_formats = true;
+                    // RFC 8422 §5.1.2: "If the client sends the extension and
+                    // the extension does not contain the uncompressed point
+                    // format, and the client has used the Supported Groups
+                    // extension to indicate support for any of the curves
+                    // defined in this specification, then the server MUST abort
+                    // the handshake and return an illegal_parameter alert."
+                    if !formats.contains(&0) {
+                        self.flag12(Problem::illegal("ec_point_formats without uncompressed"));
+                    }
                 }
                 Extension::ServerName(list) => {
                     // RFC 6066 §3: "The ServerNameList MUST NOT contain more
@@ -156,11 +235,11 @@ impl<'a> Hello<'a> {
                     if let Some(host) = hosts.next() {
                         match core::str::from_utf8(host.name) {
                             Ok(s) if is_host_name(s) => self.server_name = Some(s),
-                            _ => self.flag(Problem::illegal("server_name is not a host name")),
+                            _ => self.flag_both(Problem::illegal("server_name is not a host name")),
                         }
                     }
                     if hosts.next().is_some() {
-                        self.flag(Problem::illegal("server_name with two host names"));
+                        self.flag_both(Problem::illegal("server_name with two host names"));
                     }
                 }
                 Extension::SignatureAlgorithms(list) => {
@@ -173,6 +252,7 @@ impl<'a> Hello<'a> {
                     self.schemes_cert = Some(s);
                 }
                 Extension::SupportedGroups(list) => {
+                    self.sent_supported_groups = true;
                     supported_groups = Some(list);
                     list.iter().for_each(|g| self.groups.push(g));
                 }
@@ -192,7 +272,7 @@ impl<'a> Hello<'a> {
                     // as a fatal error and generate an "illegal_parameter"
                     // alert"
                     if v < dtls13_record::MIN_RECORD_SIZE_LIMIT {
-                        self.flag(Problem::illegal("record_size_limit below 64"));
+                        self.flag_both(Problem::illegal("record_size_limit below 64"));
                     }
                     self.record_size_limit = Some(v);
                 }
@@ -208,6 +288,24 @@ impl<'a> Hello<'a> {
                 }
                 _ => {}
             }
+        }
+        if !supported_versions {
+            // RFC 6347 §4.2.1 and RFC 5246 §7.4.1.2: client_version is the
+            // highest version the client supports; DTLS versions count down
+            // (1.0 is 0xfeff, 1.2 0xfefd), and DTLS 1.0 is never accepted
+            // (RFC 8996)
+            let v = self.ch.legacy_version.0;
+            self.offers_dtls12 = v & 0xff00 == 0xfe00 && v <= ProtocolVersion::DTLS1_2.0;
+        }
+        let suites = self.ch.cipher_suites;
+        if suites.contains(&CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV) {
+            self.secure_renegotiation = true;
+        }
+        self.fallback_scsv = suites.contains(&CipherSuite::TLS_FALLBACK_SCSV);
+        // RFC 5246 §7.4.1.2: "This vector MUST contain, and all
+        // implementations MUST support, CompressionMethod.null"
+        if !self.ch.compression_methods.contains(&0) {
+            self.flag12(Problem::illegal("no null compression method"));
         }
         // RFC 9147 §5.3: "If a DTLS 1.3 ClientHello is received with any
         // other value in this field, the server MUST abort the handshake
@@ -253,12 +351,28 @@ impl<'a> Hello<'a> {
         }
     }
 
-    /// What `ResolvesServerCert` and `ChooseConfig` see.
-    pub(crate) fn info(&self) -> ClientHelloInfo<'_> {
-        let mut info = ClientHelloInfo::new(DtlsVersion::Dtls13, self.schemes.as_slice())
+    /// The highest version the client offers, which is what
+    /// `ChooseConfig` sees (the configuration then decides).
+    pub(crate) fn highest_version(&self) -> Option<DtlsVersion> {
+        if self.offers_dtls13 {
+            Some(DtlsVersion::Dtls13)
+        } else if self.offers_dtls12 {
+            Some(DtlsVersion::Dtls12)
+        } else {
+            None
+        }
+    }
+
+    /// What `ResolvesServerCert` and `ChooseConfig` see, for `version`.
+    pub(crate) fn info(&self, version: DtlsVersion) -> ClientHelloInfo<'_> {
+        let mut info = ClientHelloInfo::new(version, self.schemes.as_slice())
             .with_alpn(self.alpn.as_slice())
-            .with_supported_groups(self.groups.as_slice())
             .with_certificate_authorities(self.cas.as_slice());
+        // DTLS 1.2: without supported_groups (RFC 8422 §5.1: it "SHOULD be
+        // sent") nothing restricts the certificate's curve
+        if self.sent_supported_groups {
+            info = info.with_supported_groups(self.groups.as_slice());
+        }
         if let Some(name) = self.server_name {
             info = info.with_server_name(name);
         }
@@ -439,7 +553,7 @@ pub(crate) fn negotiate<'a>(
     };
     let key = config
         .cert_resolver
-        .resolve(&hello.info())
+        .resolve(&hello.info(DtlsVersion::Dtls13))
         .ok_or(no("certificate or signature scheme"))?;
     let alpn = if config.alpn.is_empty() || hello.alpn.as_slice().is_empty() {
         None

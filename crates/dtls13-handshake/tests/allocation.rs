@@ -103,3 +103,38 @@ fn the_reply_and_drop_paths_do_not_allocate() {
     assert!(matches!(r, Accept::New { .. }));
     assert!(n > 0);
 }
+
+#[cfg(feature = "dtls12")]
+#[test]
+fn the_hello_verify_request_does_not_allocate() {
+    // DTLS 1.2 (RFC 6347 §4.2.1): the HelloVerifyRequest for a hello without
+    // a cookie, and a new one for an invalid cookie, allocate nothing
+    let mut a = acceptor(server_config());
+    let peer = client_address();
+    let mut out = vec![0u8; 4096];
+    let now = Instant::now();
+    let mut c = TestClient12::new(provider(), Client12Config::new());
+    let mut d = vec![0u8; 4096];
+    let len = c.poll_transmit(now, &mut d).unwrap();
+    let ch1 = d[..len].to_vec();
+    let _ = a.accept(now, &peer, &ch1, &mut out);
+    let (n, r) = allocations(|| a.accept(now, &peer, &ch1, &mut out));
+    let Accept::Reply(m) = r else { panic!("{r:?}") };
+    assert_eq!(
+        plain_handshake(&out[..m]).unwrap().2,
+        dtls13_codec::HandshakeType::HELLO_VERIFY_REQUEST
+    );
+    assert_eq!(n, 0, "HelloVerifyRequest");
+    c.handle_datagram(now, &mut out[..m].to_vec());
+    let len = c.poll_transmit(now, &mut d).unwrap();
+    let ch2 = d[..len].to_vec();
+    // ClientHello2 from another address: a new HelloVerifyRequest
+    let other = addr(5);
+    let (n, r) = allocations(|| a.accept(now, &other, &ch2, &mut out));
+    assert!(matches!(r, Accept::Reply(_)));
+    assert_eq!(n, 0, "HelloVerifyRequest for an invalid cookie");
+    // the valid ClientHello2 allocates: the connection
+    let (n, r) = allocations(|| a.accept(now, &peer, &ch2, &mut out));
+    assert!(matches!(r, Accept::New { .. }));
+    assert!(n > 0);
+}

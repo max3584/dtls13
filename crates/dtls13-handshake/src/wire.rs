@@ -2,8 +2,9 @@
 
 use dtls13_codec::{
     Alert, AlertDescription, AlertLevel, CipherSuite, ContentType, Encode, EncodeError, Extension,
-    Extensions, HELLO_RETRY_REQUEST_RANDOM, HandshakeFragment, HandshakeType, NamedGroup,
-    PlaintextRecord, ProtocolVersion, RawRecord, ServerHello, Writer, handshake_fragments, records,
+    Extensions, HELLO_RETRY_REQUEST_RANDOM, HandshakeFragment, HandshakeType, HelloVerifyRequest,
+    NamedGroup, PlaintextRecord, ProtocolVersion, RawRecord, ServerHello, Writer,
+    handshake_fragments, records,
 };
 
 /// The DTLSPlaintext header: type, version, epoch, sequence number, length.
@@ -48,6 +49,31 @@ pub(crate) fn hello_retry_request(
         extensions: Some(Extensions::new(items)),
     }
     .encode_into(out)
+}
+
+/// Writes the body of a HelloVerifyRequest (RFC 6347 §4.2.1) into `out`.
+/// `server_version` is DTLS 1.0: "DTLS 1.2 server implementations SHOULD
+/// use DTLS version 1.0 regardless of the version of TLS that is expected
+/// to be negotiated."
+#[cfg_attr(not(feature = "dtls12"), allow(dead_code))]
+pub(crate) fn hello_verify_request(cookie: &[u8], out: &mut [u8]) -> Result<usize, EncodeError> {
+    HelloVerifyRequest {
+        server_version: ProtocolVersion::DTLS1_0,
+        cookie,
+    }
+    .encode_into(out)
+}
+
+/// Writes a DTLS 1.2 alert ([`alert12`]) as an unprotected record.
+#[cfg_attr(not(feature = "dtls12"), allow(dead_code))]
+pub(crate) fn plaintext_alert12(
+    alert: AlertDescription,
+    record_seq: u64,
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    let mut body = [0u8; 2];
+    alert12(alert).encode_into(&mut body)?;
+    plaintext_record(ContentType::ALERT, record_seq, &body, out)
 }
 
 /// Writes one unprotected record (DTLSPlaintext, epoch 0) carrying one
@@ -113,6 +139,24 @@ pub(crate) fn fatal_alert(description: AlertDescription) -> Alert {
     let level = if description == AlertDescription::CLOSE_NOTIFY
         || description == AlertDescription::USER_CANCELED
     {
+        AlertLevel::WARNING
+    } else {
+        AlertLevel::FATAL
+    };
+    Alert { level, description }
+}
+
+/// A DTLS 1.2 alert (RFC 5246 §7.2): close_notify, user_canceled and
+/// no_renegotiation are warnings, every other alert this server sends is
+/// fatal.
+#[cfg_attr(not(feature = "dtls12"), allow(dead_code))]
+pub(crate) fn alert12(description: AlertDescription) -> Alert {
+    let level = if matches!(
+        description,
+        AlertDescription::CLOSE_NOTIFY
+            | AlertDescription::USER_CANCELED
+            | AlertDescription::NO_RENEGOTIATION
+    ) {
         AlertLevel::WARNING
     } else {
         AlertLevel::FATAL

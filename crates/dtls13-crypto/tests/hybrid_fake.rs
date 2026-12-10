@@ -130,7 +130,7 @@ impl KxPending for FakeXPending {
         &[0x44; 32]
     }
 
-    fn finish(self: Box<Self>, server_share: &[u8]) -> Result<SharedSecret, KxError> {
+    fn agree(&self, server_share: &[u8]) -> Result<SharedSecret, KxError> {
         x25519_value(server_share)?;
         assert_eq!(
             server_share,

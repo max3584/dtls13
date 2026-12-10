@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use aws_lc_rs::{agreement, digest};
 use dtls13_cert::{CertifiedKey, ClientCertVerifier, WebPkiClientVerifier};
-use dtls13_codec::{CipherSuite, NamedGroup, SignatureScheme};
+use dtls13_codec::{CipherSuite, DtlsVersion, NamedGroup, SignatureScheme};
 use dtls13_crypto::{
     CryptoError, CryptoProvider, Encapsulated, Hash, HashAlgorithm, Hkdf, Hmac, Kem, KemAlgorithm,
     KemDecapsulationKey, KxAccepted, KxError, KxGroup, KxPending, PrivateKeyDer, SharedSecret,
@@ -241,11 +241,55 @@ impl KxGroup for FixedEcdhe {
         Ok(KxAccepted::new(share, secret))
     }
 
+    /// The server's key pair of DTLS 1.2 (ServerKeyExchange): the same
+    /// fixed private key.
     fn start(&self) -> Result<Box<dyn KxPending>, CryptoError> {
-        provider()
-            .kx_group(self.name)
-            .ok_or(CryptoError::UnsupportedAlgorithm)?
-            .start()
+        let private = agreement::PrivateKey::from_private_key(self.alg, self.private)
+            .map_err(|_| CryptoError::Unspecified)?;
+        let share = private
+            .compute_public_key()
+            .map_err(|_| CryptoError::Unspecified)?
+            .as_ref()
+            .to_vec();
+        Ok(Box::new(FixedPending {
+            name: self.name,
+            alg: self.alg,
+            private: self.private,
+            share,
+        }))
+    }
+}
+
+/// The fixed key pair of a [`FixedEcdhe`] group.
+#[derive(Debug)]
+pub struct FixedPending {
+    name: NamedGroup,
+    alg: &'static agreement::Algorithm,
+    private: &'static [u8],
+    share: Vec<u8>,
+}
+
+impl KxPending for FixedPending {
+    fn group(&self) -> NamedGroup {
+        self.name
+    }
+
+    fn share(&self) -> &[u8] {
+        &self.share
+    }
+
+    fn agree(&self, peer: &[u8]) -> Result<SharedSecret, KxError> {
+        check_ecdhe_share(self.name, peer)?;
+        let private = agreement::PrivateKey::from_private_key(self.alg, self.private)
+            .map_err(|_| CryptoError::Unspecified)?;
+        let peer = agreement::UnparsedPublicKey::new(self.alg, peer);
+        let name = self.name;
+        agreement::agree(&private, peer, KxError::InvalidPublicKey, |ss| {
+            if name == NamedGroup::X25519 {
+                check_x25519_shared_secret(ss)?;
+            }
+            Ok(SharedSecret::new(ss)?)
+        })
     }
 }
 
@@ -342,6 +386,13 @@ pub enum KeyUpdates {
 #[derive(Clone, Copy, Debug)]
 pub struct Case {
     pub name: &'static str,
+    /// The version s_client is told to speak (`-dtls1_3`, `-dtls1_2`), and
+    /// that must be negotiated. With `any_version` s_client gets `-dtls`
+    /// (any version) instead.
+    pub version: DtlsVersion,
+    pub any_version: bool,
+    /// The server's versions (None: the defaults, DTLS 1.3 and 1.2).
+    pub server_versions: Option<&'static [DtlsVersion]>,
     pub server_key: &'static str,
     /// The server's groups in preference order (None: the defaults).
     pub groups: Option<&'static [NamedGroup]>,
@@ -378,6 +429,9 @@ pub struct Case {
 
 const BASE: Case = Case {
     name: "",
+    version: DtlsVersion::Dtls13,
+    any_version: false,
+    server_versions: None,
     server_key: "server-p256",
     groups: None,
     cookie_when_needed: false,
@@ -739,7 +793,165 @@ pub const CASES: &[Case] = &[
         client_cert: true,
         ..BASE
     },
+    // DTLS 1.2 (M11): `s_client -dtls1_2`, the HelloVerifyRequest every
+    // time (CookiePolicy::Always), extended master secret, the downgrade
+    // sentinel (the server speaks DTLS 1.3 too)
+    Case {
+        name: "dtls12_defaults",
+        ..BASE12
+    },
+    Case {
+        name: "dtls12_secp256r1",
+        client_args: &["-groups", "P-256"],
+        group: NamedGroup::SECP256R1,
+        ..BASE12
+    },
+    Case {
+        name: "dtls12_p384",
+        server_key: "server-p384",
+        client_args: &["-groups", "P-384"],
+        group: NamedGroup::SECP384R1,
+        ..BASE12
+    },
+    Case {
+        name: "dtls12_ed25519",
+        server_key: "server-ed25519",
+        ..BASE12
+    },
+    Case {
+        name: "dtls12_aes256",
+        client_args: &["-cipher", "ECDHE-ECDSA-AES256-GCM-SHA384"],
+        suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        ..BASE12
+    },
+    Case {
+        name: "dtls12_chacha20",
+        server_key: "server-ed25519",
+        client_args: &["-cipher", "ECDHE-ECDSA-CHACHA20-POLY1305"],
+        suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        ..BASE12
+    },
+    // OpenSSL with any DTLS version against a DTLS 1.2-only server: DTLS
+    // 1.2, without the sentinel (OpenSSL would refuse it, RFC 8446 §4.1.3)
+    Case {
+        name: "dtls12_server_only",
+        any_version: true,
+        server_versions: Some(&[DtlsVersion::Dtls12]),
+        ..BASE12
+    },
+    // client certificates (RFC 5246 §7.4.4, §7.4.8; RFC 8422 §5.5, §5.8)
+    Case {
+        name: "dtls12_client_auth_p256",
+        client_auth: ClientAuth::Required,
+        client_args: &[
+            "-cert",
+            "{fixtures}/client-p256.der",
+            "-certform",
+            "DER",
+            "-key",
+            "{fixtures}/client-p256.key.der",
+            "-keyform",
+            "DER",
+        ],
+        client_cert: true,
+        ..BASE12
+    },
+    Case {
+        name: "dtls12_client_auth_ed25519",
+        server_key: "server-ed25519",
+        client_auth: ClientAuth::Required,
+        client_args: &[
+            "-cert",
+            "{fixtures}/client-ed25519.der",
+            "-certform",
+            "DER",
+            "-key",
+            "{fixtures}/client-ed25519.key.der",
+            "-keyform",
+            "DER",
+        ],
+        client_cert: true,
+        ..BASE12
+    },
+    Case {
+        name: "dtls12_client_auth_optional_none",
+        client_auth: ClientAuth::Optional,
+        ..BASE12
+    },
+    // CookiePolicy::WhenNeeded: OpenSSL's DTLS 1.2 hello is too small for
+    // flight 4 twice in three times its size, so the HelloVerifyRequest
+    // still comes
+    Case {
+        name: "dtls12_when_needed",
+        cookie_when_needed: true,
+        ..BASE12
+    },
+    // small MTUs: flight 4 and the client's certificate flight in many
+    // fragments (RFC 6347 §4.2.3)
+    Case {
+        name: "dtls12_mtu_fragments",
+        client_auth: ClientAuth::Required,
+        mtu: Some(200),
+        client_args: &[
+            "-mtu",
+            "400",
+            "-cert",
+            "{fixtures}/client-p256.der",
+            "-certform",
+            "DER",
+            "-key",
+            "{fixtures}/client-p256.key.der",
+            "-keyform",
+            "DER",
+        ],
+        client_cert: true,
+        ..BASE12
+    },
+    // lost flights (RFC 6347 §4.2.4): flight 4 (the server resends it on
+    // its timer), flight 5 (the client resends it), flight 6 (the client
+    // resends flight 5, the server answers with flight 6 again)
+    Case {
+        name: "dtls12_lost_flight4",
+        drops: &[(false, 1)],
+        ..BASE12
+    },
+    Case {
+        name: "dtls12_lost_flight5",
+        drops: &[(true, 2)],
+        ..BASE12
+    },
+    Case {
+        name: "dtls12_lost_flight6",
+        drops: &[(false, 2)],
+        ..BASE12
+    },
+    // random loss both ways, with a client certificate
+    Case {
+        name: "dtls12_loss",
+        client_auth: ClientAuth::Required,
+        client_args: &[
+            "-cert",
+            "{fixtures}/client-p256.der",
+            "-certform",
+            "DER",
+            "-key",
+            "{fixtures}/client-p256.key.der",
+            "-keyform",
+            "DER",
+        ],
+        loss_seed: Some(5),
+        client_cert: true,
+        ..BASE12
+    },
 ];
+
+/// A DTLS 1.2 case: `s_client -dtls1_2`, the first DTLS 1.2 suite and
+/// X25519 by the server's preference.
+const BASE12: Case = Case {
+    version: DtlsVersion::Dtls12,
+    suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    ..BASE
+};
 
 pub fn case(name: &str) -> &'static Case {
     CASES
@@ -873,7 +1085,7 @@ pub struct Recording {
 impl Recording {
     pub fn to_text(&self) -> String {
         let mut s = String::new();
-        s.push_str("# A DTLS 1.3 handshake of OpenSSL's s_client with dtls13-handshake's\n");
+        s.push_str("# A DTLS handshake of OpenSSL's s_client with dtls13-handshake's\n");
         s.push_str("# server, recorded by tests/openssl.rs; replayed by tests/recorded.rs.\n");
         s.push_str("# See tests/vectors/openssl/README.md for the format.\n");
         let _ = writeln!(s, "case = {}", self.case);
@@ -970,6 +1182,9 @@ impl ServerSide {
         }
         if let Some(m) = case.mtu {
             b = b.with_mtu(m);
+        }
+        if let Some(v) = case.server_versions {
+            b = b.with_versions(v);
         }
         b = b.with_empty_session_ticket(
             case.ticket && std::env::var("DTLS13_TICKET").map_or(true, |v| v != "0"),
@@ -1149,6 +1364,7 @@ impl ServerSide {
         );
         let conn = self.conn.as_ref().unwrap();
         let n = conn.negotiated();
+        assert_eq!(n.version, case.version, "{}", case.name);
         assert_eq!(n.cipher_suite, case.suite, "{}", case.name);
         assert_eq!(n.group, case.group, "{}", case.name);
         assert_eq!(

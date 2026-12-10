@@ -591,3 +591,32 @@ fn received_bytes() {
     assert_eq!(m.body, other);
     assert_eq!(r.received_bytes(), 0);
 }
+
+/// `next_ready_protection` (for DTLS 1.2, docs/DESIGN.md §3.12, "As
+/// implemented (M11)"): the protection of the message `pop` would return,
+/// so that a protected Finished that came before the ChangeCipherSpec can
+/// wait in place.
+#[test]
+fn the_protection_of_the_next_ready_message() {
+    let mut r = reassembler();
+    assert_eq!(r.next_ready_protection(), None);
+    let a = body(20, 3);
+    let b = body(12, 4);
+    // message 1 (protected) is complete, message 0 is not there yet
+    r.push(&piece(FIN, 1, &b, 0, 12), Protection::Protected)
+        .unwrap();
+    assert_eq!(r.next_ready_protection(), None);
+    // message 0, unprotected, half of it
+    r.push(&piece(CERT, 0, &a, 0, 10), Protection::Unprotected)
+        .unwrap();
+    assert_eq!(r.next_ready_protection(), None);
+    r.push(&piece(CERT, 0, &a, 10, 10), Protection::Unprotected)
+        .unwrap();
+    assert_eq!(r.next_ready_protection(), Some(Protection::Unprotected));
+    assert_eq!(r.pop().unwrap().message_seq, 0);
+    assert_eq!(r.next_ready_protection(), Some(Protection::Protected));
+    // peeking takes nothing
+    assert_eq!(r.next_ready_protection(), Some(Protection::Protected));
+    assert_eq!(r.pop().unwrap().message_seq, 1);
+    assert_eq!(r.next_ready_protection(), None);
+}

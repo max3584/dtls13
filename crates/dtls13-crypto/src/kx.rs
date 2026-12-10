@@ -53,7 +53,25 @@ pub trait KxPending: Send + Debug {
     ///
     /// As [`KxGroup::accept`], and [`KxError::DecapsulationFailed`] when an
     /// ML-KEM decapsulation fails for a reason other than the length.
-    fn finish(self: Box<Self>, server_share: &[u8]) -> Result<SharedSecret, KxError>;
+    fn finish(self: Box<Self>, server_share: &[u8]) -> Result<SharedSecret, KxError> {
+        self.agree(server_share)
+    }
+
+    /// Completes the exchange with the peer's `key_exchange` value and
+    /// keeps the private key, so that the same key pair can be completed
+    /// again with another value.
+    ///
+    /// A DTLS 1.2 server sends its public value first (ServerKeyExchange,
+    /// RFC 8422 §5.4) and takes the client's from a ClientKeyExchange that
+    /// arrives unprotected: if that one turns out to be forged, the
+    /// client's genuine value must still meet the same key pair
+    /// (docs/DESIGN.md §3.12, "As implemented (M11)"). The values are
+    /// validated as in [`KxGroup::accept`].
+    ///
+    /// # Errors
+    ///
+    /// As [`finish`](Self::finish).
+    fn agree(&self, peer_share: &[u8]) -> Result<SharedSecret, KxError>;
 }
 
 /// The server's result of a key exchange: its `key_exchange` value and the
@@ -427,7 +445,7 @@ impl KxPending for HybridPending {
         &self.share
     }
 
-    fn finish(self: Box<Self>, server_share: &[u8]) -> Result<SharedSecret, KxError> {
+    fn agree(&self, server_share: &[u8]) -> Result<SharedSecret, KxError> {
         // RFC 10024 §4.2: the client checks the ciphertext length
         // (illegal_parameter); the X25519 part has a fixed length too.
         let expected = X25519MlKem768::server_len();
@@ -440,11 +458,10 @@ impl KxPending for HybridPending {
         let (ct, x) = server_share
             .split_at_checked(X25519MlKem768::KEM.ciphertext_len())
             .ok_or(KxError::InvalidPublicKey)?;
-        let this = *self;
-        let x_secret = this.x.finish(x)?;
+        let x_secret = self.x.agree(x)?;
         // RFC 10024 §4.3: the all-zero check, whatever the X25519 group does.
         check_x25519_shared_secret(x_secret.secret_bytes())?;
-        let k_secret = this.dk.decapsulate(ct)?;
+        let k_secret = self.dk.decapsulate(ct)?;
         if k_secret.len() != X25519MlKem768::KEM.shared_secret_len() {
             // The KEM returned a secret of the wrong size: a provider bug.
             return Err(CryptoError::InvalidLength {

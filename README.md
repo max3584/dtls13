@@ -9,13 +9,13 @@ draft-ietf-tls-ecdhe-mlkem) on top of DTLS 1.3.
 provider traits with the aws-lc-rs provider (`dtls13-crypto`), key
 derivation (`dtls13-keys`), the record layer (`dtls13-record`), handshake
 fragmentation, flights and retransmission (`dtls13-fragment`), stateless
-cookies (`dtls13-cookie`), certificates (`dtls13-cert`), a DTLS 1.3 server
-(`dtls13-handshake`: the stateless acceptor and the server connection,
-tested with the network simulator `dtls13-sim`) and the facade `dtls13`
-with an echo example exist so far. The server interoperates with OpenSSL
-4.1's `s_client -dtls1_3` (checked in CI, `.github/workflows/interop.yml`)
-and dimpl 0.9. DTLS 1.2, the client side and X25519MLKEM768 by default are
-not there yet.**
+cookies (`dtls13-cookie`), certificates (`dtls13-cert`), a DTLS 1.3 and
+DTLS 1.2 server (`dtls13-handshake`: the stateless acceptor and the server
+connection, X25519MLKEM768 first by default, tested with the network
+simulator `dtls13-sim`) and the facade `dtls13` with an echo example exist
+so far. The server interoperates with OpenSSL 4.1's `s_client -dtls1_3`
+and `-dtls1_2`, dimpl 0.9 and webrtc-rs `dtls` 0.17 (checked in CI,
+`.github/workflows/interop.yml`). The client side is not there yet.**
 
 ## Try it: the echo server
 
