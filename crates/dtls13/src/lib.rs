@@ -283,9 +283,10 @@
 //! | Feature | Default | What it turns on |
 //! |---|---|---|
 //! | `server` | yes | [`server`][server]: the acceptor and server connection |
+//! | `client` | no | `client`: the client connection (DTLS 1.3) and the server certificate verifiers |
 //! | `dtls12` | yes | DTLS 1.2 in the server (RFC 6347): the HelloVerifyRequest, the DTLS 1.2 state machine, `DEFAULT_VERSIONS` with both versions |
 //! | `aws-lc-rs` | yes | the default crypto provider, `crypto::aws_lc_rs`, and `ServerConfig::builder` |
-//! | `webpki` | yes | `cert::WebPkiClientVerifier`, the client certificate verifier built on rustls-webpki |
+//! | `webpki` | yes | `cert::WebPkiClientVerifier` and `cert::WebPkiServerVerifier`, the certificate verifiers built on rustls-webpki |
 //! | `mlkem` | yes | X25519MLKEM768 (RFC 10024) first in the server's default groups (`DEFAULT_GROUPS`) |
 //!
 //! Without `aws-lc-rs`, bring your own [`crypto::CryptoProvider`] and use
@@ -419,4 +420,67 @@ pub mod server {
 
 #[cfg(feature = "server")]
 #[cfg_attr(docsrs, doc(cfg(feature = "server")))]
-pub use dtls13_handshake::{Error, Event, ServerConfig};
+pub use dtls13_handshake::ServerConfig;
+
+#[cfg(any(feature = "server", feature = "client"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "server", feature = "client"))))]
+pub use dtls13_handshake::{Error, Event};
+
+/// The client (milestone M13): the `ClientConfig`, the `ClientConnection`
+/// for one server (DTLS 1.3), and the verification of the server's
+/// certificate (`ServerCertVerifier`; `WebPkiServerVerifier` with the
+/// `webpki` feature). The same sans-I/O shape as the server's connection:
+/// datagrams and the current `Instant` in, datagrams and events out.
+///
+/// ```no_run
+/// use std::net::UdpSocket;
+/// use std::sync::Arc;
+/// use std::time::Instant;
+///
+/// use dtls13::client::{ClientConfig, ClientConnection, Event, ServerCertVerifier, ServerName};
+/// use dtls13::crypto::CryptoProvider;
+/// # fn run(
+/// #     provider: Arc<dyn CryptoProvider>,
+/// #     verifier: Arc<dyn ServerCertVerifier>,
+/// # ) -> Result<(), Box<dyn std::error::Error>> {
+/// // `ClientConfig::builder()` with the `aws-lc-rs` feature
+/// let config = Arc::new(
+///     ClientConfig::builder_with_provider(provider)
+///         .with_server_cert_verifier(verifier)
+///         .build()?,
+/// );
+/// let name = ServerName::try_from("backend.example")?;
+/// let mut conn = ClientConnection::new(config, name, Instant::now())?;
+/// let socket = UdpSocket::bind("0.0.0.0:0")?;
+/// socket.connect("192.0.2.1:4433")?;
+/// let (mut buf, mut out) = ([0u8; 65536], [0u8; 1500]);
+/// loop {
+///     while let Some(n) = conn.poll_transmit(Instant::now(), &mut out) {
+///         socket.send(&out[..n])?;
+///     }
+///     if let Some(Event::HandshakeComplete) = conn.poll_event() {
+///         break;
+///     }
+///     // wait for a datagram until conn.poll_timeout(), then
+///     let n = socket.recv(&mut buf)?;
+///     for data in conn.handle_datagram(Instant::now(), &mut buf[..n]) {
+///         println!("{data:?}");
+///     }
+/// }
+/// # Ok(()) }
+/// ```
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
+pub mod client {
+    pub use dtls13_handshake::{
+        ClientConfig, ClientConfigBuilder, ClientConnection, Disposition, Error, Event, Incoming,
+        KeyUpdateDirection, Limits, MAX_RECORD_LEN, MIN_MTU, Negotiated, Stats, SystemTimeProvider,
+        TimeProvider,
+    };
+
+    #[cfg(feature = "webpki")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "webpki")))]
+    pub use dtls13_cert::WebPkiServerVerifier;
+    pub use dtls13_cert::pki_types::ServerName;
+    pub use dtls13_cert::{CertifiedKey, ServerCertVerified, ServerCertVerifier, danger};
+}

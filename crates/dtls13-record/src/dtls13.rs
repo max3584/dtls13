@@ -457,6 +457,21 @@ impl RecordLayer13 {
             })
     }
 
+    /// The next sequence number `epoch` (0 for unprotected records) would
+    /// seal with, or `None` for an epoch without write keys. A client that
+    /// learns its cipher suite from the ServerHello makes a layer for it
+    /// and carries its epoch-0 numbering over with
+    /// [`advance_write_seq`](Self::advance_write_seq).
+    pub fn next_write_seq(&self, epoch: u64) -> Option<u64> {
+        if epoch == 0 {
+            return Some(self.plain_next_seq);
+        }
+        self.write
+            .iter()
+            .find(|w| w.epoch == epoch)
+            .map(|w| w.next_seq)
+    }
+
     /// Moves the next sequence number of `epoch` (0 for unprotected
     /// records) forward to `next`. Sequence numbers never go back, so no
     /// nonce is reused. Skipped numbers count as sealed against the

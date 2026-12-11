@@ -6,6 +6,8 @@
 pub mod client;
 pub mod client12;
 pub mod interop;
+pub mod real_client;
+pub mod server13;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
@@ -126,6 +128,7 @@ pub fn server_key(name: &str) -> Arc<CertifiedKey> {
     let root = match name {
         "server-p384" => "root-p384",
         "server-ed25519" => "root-ed25519",
+        n if n.starts_with("names-") => "names-root",
         _ => "root-p256",
     };
     let chain = vec![cert(name), cert(root)];

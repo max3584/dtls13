@@ -40,23 +40,28 @@ dtls13-cookie = { version = "0.0.0", path = "../dtls13-cookie" }
 # verification, re-exported as `dtls13::cert`; the `webpki` feature builds
 # its rustls-webpki verifier.
 dtls13-cert = { version = "0.0.0", path = "../dtls13-cert", default-features = false }
-# The server: the stateless acceptor and the server connection (DTLS 1.3,
+# The server and the client: the stateless acceptor and the server connection (DTLS 1.3,
 # and DTLS 1.2 with `dtls12`), behind the `server` feature as
-# `dtls13::server` (docs/DESIGN.md §3.13).
+# `dtls13::server`, and the client connection behind the `client` feature as
+# `dtls13::client` (docs/DESIGN.md §3.13).
 dtls13-handshake = { version = "0.0.0", path = "../dtls13-handshake", default-features = false, optional = true }
 
 [features]
 # docs/DESIGN.md §3.13 plans server, client, dtls12, mlkem, aws-lc-rs,
 # webpki and std. Each comes with what it turns on, so that no feature is
-# a no-op: `client` with the client (M13). `std` stays out: no_std is not a
+# a no-op. `client` is off by default (docs/DESIGN.md §3.13). `std` stays out: no_std is not a
 # goal (decision Q7).
 default = ["server", "aws-lc-rs", "webpki", "mlkem", "dtls12"]
 # The server, `dtls13::server`: Acceptor, ServerConfig, ServerConnection.
 server = ["dep:dtls13-handshake"]
+# The client, `dtls13::client`: ClientConfig, ClientConnection, and the
+# server certificate verifiers (M13; docs/DESIGN.md §3.12).
+client = ["dep:dtls13-handshake"]
 # The default crypto provider, `dtls13::crypto::aws_lc_rs`, and
 # `ServerConfig::builder` with it.
 aws-lc-rs = ["dtls13-crypto/aws-lc-rs", "dtls13-handshake?/aws-lc-rs"]
-# The default client certificate verifier, `dtls13::cert::WebPkiClientVerifier`.
+# The default certificate verifiers, `dtls13::cert::WebPkiClientVerifier`
+# (server side) and `dtls13::cert::WebPkiServerVerifier` (client side).
 webpki = ["dtls13-cert/webpki"]
 # X25519MLKEM768 (RFC 10024) first in the server's default groups
 # (`dtls13::server::DEFAULT_GROUPS`, docs/DESIGN.md §7.4). Without it the
@@ -71,6 +76,10 @@ dtls12 = ["dtls13-handshake?/dtls12"]
 [[example]]
 name = "echo_server"
 required-features = ["server", "aws-lc-rs", "webpki"]
+
+[[example]]
+name = "echo_client"
+required-features = ["client", "aws-lc-rs", "webpki"]
 
 [package.metadata.docs.rs]
 all-features = true

@@ -37,20 +37,22 @@ echo "::group::dtls13-handshake tests without dtls12"
 "$cargo" test --locked -p dtls13-handshake --no-default-features --features aws-lc-rs,mlkem
 echo "::endgroup::"
 
-# the facade: all thirty-two combinations
+# the facade: all sixty-four combinations
 for server in "" server; do
-  for aws in "" aws-lc-rs; do
-    for webpki in "" webpki; do
-      for mlkem in "" mlkem; do
-        for dtls12 in "" dtls12; do
-          features=$(echo "$server $aws $webpki $mlkem $dtls12" | xargs | tr ' ' ',')
-          echo "::group::dtls13 [$features]"
-          args=(--locked -p dtls13 --no-default-features)
-          [ -n "$features" ] && args+=(--features "$features")
-          "$cargo" clippy "${args[@]}" --all-targets -- -D warnings
-          "$cargo" test "${args[@]}" --doc
-          RUSTDOCFLAGS="-D warnings" "$cargo" doc "${args[@]}" --no-deps
-          echo "::endgroup::"
+  for client in "" client; do
+    for aws in "" aws-lc-rs; do
+      for webpki in "" webpki; do
+        for mlkem in "" mlkem; do
+          for dtls12 in "" dtls12; do
+            features=$(echo "$server $client $aws $webpki $mlkem $dtls12" | xargs | tr ' ' ',')
+            echo "::group::dtls13 [$features]"
+            args=(--locked -p dtls13 --no-default-features)
+            [ -n "$features" ] && args+=(--features "$features")
+            "$cargo" clippy "${args[@]}" --all-targets -- -D warnings
+            "$cargo" test "${args[@]}" --doc
+            RUSTDOCFLAGS="-D warnings" "$cargo" doc "${args[@]}" --no-deps
+            echo "::endgroup::"
+          done
         done
       done
     done

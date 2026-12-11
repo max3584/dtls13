@@ -8,6 +8,11 @@ the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Added
 
+- (M13) The `client` feature (off by default): `dtls13::client` with
+  `ClientConfig`, `ClientConnection`, the server certificate verifiers
+  (`WebPkiServerVerifier` with `webpki`, `danger::AcceptAnyServerCert`)
+  and `ServerName`; `Error` and `Event` at the root with `server` or
+  `client`. The example `echo_client`.
 - "Admission before the expensive part" in the crate documentation:
   `Acceptor::validate`, admission, `ValidatedHello::build`. The echo
   example admits (its connection cap) before it builds a connection.

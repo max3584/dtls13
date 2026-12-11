@@ -6,6 +6,32 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
 
 ## Unreleased
 
+### Added
+
+- (M13) The DTLS 1.3 client: `ClientConnection` (the same sans-I/O calls
+  as `ServerConnection`), `ClientConfig` and `ClientConfigBuilder` (main
+  settings: the server certificate verifier, a client certificate, ALPN,
+  MTU, timeouts; advanced ones with derived defaults, among them the
+  first key shares: the first group and, after a hybrid one, the first
+  classical one). The ClientHello and ClientHello2 after a
+  HelloRetryRequest (a cookie, a requested group, X25519MLKEM768), sent
+  in fragments within the MTU; the server's certificate verified for the
+  connection's name (DNS or IP address); client certificates; ALPN;
+  record_size_limit; KeyUpdates both ways; the exporter; close. What the
+  server sends before its keys are in use is never fatal: alerts and
+  ACKs are ignored, every HelloRetryRequest and ServerHello is a
+  candidate (16 at most, cheap: a trial read layer each; one key
+  agreement per ServerHello) until a protected record picks one;
+  records that no candidate opens yet are kept and tried again when one
+  is added (with the new candidates only); a full table gives way at
+  random, not by anything the peer can count up, and a ServerHello in
+  pieces is reassembled apart from forged pieces (32 copies, the least
+  recently added to gives way) (docs/DESIGN.md §3.12, "As implemented (M13)"). The final flight is retransmitted until an ACK or
+  a post-handshake message of the server acknowledges it; data may go
+  from `Event::HandshakeComplete` on.
+- `Stats::hello_retry_requests`; `Stats::flight_restarts` also counts the
+  client's extra epoch-0 candidates.
+
 ### Changed
 
 - `ServerConnection::send` is no longer limited by the MTU: a record

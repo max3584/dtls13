@@ -22,6 +22,12 @@ name: Interop
 #   at once; the recordings are uploaded as the artifact
 #   `openssl-recordings` (the ones in
 #   crates/dtls13-handshake/tests/vectors/openssl/ were made this way).
+# - `cargo test -p dtls13-handshake --test openssl_client -- --ignored`:
+#   the client (M13) against `openssl s_server -dtls1_3`: defaults
+#   (X25519MLKEM768), each group, suite and key type, a HelloRetryRequest
+#   for another group, ALPN, client certificates, small MTUs, KeyUpdates
+#   both ways, chosen lost datagrams, the name check;
+# - the echo client against the echo server;
 # - the echo example (crates/dtls13/examples/echo_server.rs) with each
 #   server key type and three s_client processes at once (DTLS 1.3, and
 #   DTLS 1.2), and with three clients on a 1500-byte path (OpenSSL's
@@ -116,6 +122,27 @@ jobs:
 
       - name: the recordings replay
         run: cargo test --locked -p dtls13-handshake --test recorded
+
+      - name: the client against s_server
+        run: |
+          cargo test --locked -p dtls13-handshake --test openssl_client -- \
+            --ignored --test-threads 1
+
+      - name: the echo client against the echo server
+        run: |
+          set -euo pipefail
+          cargo build --locked -p dtls13 --features client --example echo_server --example echo_client
+          fixtures=crates/dtls13-cert/tests/fixtures
+          target/debug/examples/echo_server "$fixtures/server-p256.der" "$fixtures/server-p256.key.der" \
+            --listen 127.0.0.1:24700 >"$RUNNER_TEMP/echo-pair.log" 2>&1 &
+          pid=$!
+          sleep 1
+          out=$(target/debug/examples/echo_client 127.0.0.1:24700 --name localhost \
+            --ca "$fixtures/root-p256.der" --message one --message two)
+          kill "$pid"
+          cat "$RUNNER_TEMP/echo-pair.log"
+          echo "$out"
+          [ "$out" = "$(printf 'one\ntwo')" ]
 
       - name: upload the recordings
         if: always()

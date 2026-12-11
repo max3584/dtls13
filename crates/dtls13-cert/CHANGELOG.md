@@ -8,6 +8,16 @@ the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Added
 
+- (M13) `ServerCertVerifier` and `ServerCertVerified` (the client's side):
+  the server's chain for a `ServerName` (DNS name or IP address), its
+  signature, and the schemes the client offers. `WebPkiServerVerifier`
+  (feature `webpki`): rustls-webpki path building with id-kp-serverAuth,
+  the name check (DNS names with wildcards, IP address names, never the
+  common name), optional CRLs, extra chain algorithms for RSA CAs; the
+  server's key must be ECDSA P-256, ECDSA P-384 or Ed25519.
+  `danger::AcceptAnyServerCert` accepts any chain and name but checks the
+  server's signature. New fixtures for the name checks
+  (`tests/fixtures/generate-names.sh`).
 - `CertifiedKey`: a certificate chain with the key of its end-entity
   certificate (ECDSA P-256, ECDSA P-384 or Ed25519; RSA is refused), loaded
   through the crypto provider from PKCS #8 or SEC 1, checked against the

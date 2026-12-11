@@ -27,6 +27,11 @@
 //!   does so with rustls-webpki: path building to the trust anchors,
 //!   validity at the caller's time, id-kp-clientAuth, name and basic
 //!   constraints, optional CRLs.
+//! - [`ServerCertVerifier`] is the client's side: it verifies the
+//!   server's chain for the name the client connects to (a DNS name or an
+//!   IP address) and the server's signature; `WebPkiServerVerifier`
+//!   (feature `webpki`) does so with rustls-webpki (id-kp-serverAuth).
+//!   [`danger::AcceptAnyServerCert`] skips the chain and the name.
 //! - [`CertInfo`]: the few certificate fields selection needs (key type,
 //!   public key, signature algorithm, issuer, subject, key usage), read
 //!   from DER without validation.
@@ -106,6 +111,7 @@
 mod client;
 mod error;
 mod server;
+mod server_verifier;
 mod signature;
 #[cfg(feature = "webpki")]
 mod webpki_verifier;
@@ -119,13 +125,17 @@ pub use server::{
     CertifiedKey, ClientHelloInfo, ResolvesServerCert, SniCertResolver, StaticCertResolver,
     Suitability, choose_key,
 };
+pub use server_verifier::{ServerCertVerified, ServerCertVerifier, danger};
 pub use signature::{
     CLIENT_CONTEXT, PAD_LEN, SERVER_CONTEXT, Side, dtls12_server_key_exchange_content,
     select_scheme, tls13_signed_content, usable_for_handshake, verify_signature,
 };
 #[cfg(feature = "webpki")]
 #[cfg_attr(docsrs, doc(cfg(feature = "webpki")))]
-pub use webpki_verifier::{WebPkiClientVerifier, WebPkiClientVerifierBuilder};
+pub use webpki_verifier::{
+    WebPkiClientVerifier, WebPkiClientVerifierBuilder, WebPkiServerVerifier,
+    WebPkiServerVerifierBuilder,
+};
 pub use x509::{CertInfo, CertSignatureAlgorithm, ECDSA_SHA1, KeyType, RSA_PKCS1_SHA1};
 
 /// The certificate types of rustls-pki-types this crate's API uses

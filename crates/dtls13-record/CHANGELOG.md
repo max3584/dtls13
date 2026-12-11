@@ -8,6 +8,9 @@ the rules in docs/DESIGN.md ("Library hygiene").
 
 ### Added
 
+- (M13) `RecordLayer13::next_write_seq`: the next sequence number of an
+  epoch, so that a client carries its epoch-0 numbering over to the layer
+  of the cipher suite the ServerHello chose.
 - `RecordLayer13`, the DTLS 1.3 record layer (RFC 9147 §4): sealing of
   DTLSInnerPlaintext with padding under a unified header (8- or 16-bit
   sequence number, with or without a length), the AEAD with the header

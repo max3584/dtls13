@@ -1,12 +1,12 @@
 [package]
 name = "dtls13-handshake"
-description = "The sans-I/O DTLS 1.3 (RFC 9147) and DTLS 1.2 (RFC 6347) server: a stateless acceptor with HelloRetryRequest and HelloVerifyRequest cookies and the server connection state machines"
+description = "The sans-I/O DTLS 1.3 (RFC 9147) and DTLS 1.2 (RFC 6347) state machines: a server with a stateless acceptor (HelloRetryRequest and HelloVerifyRequest cookies) and a DTLS 1.3 client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-keywords = ["dtls", "tls", "handshake", "server", "sans-io"]
+keywords = ["dtls", "tls", "handshake", "server", "client"]
 categories = ["cryptography", "network-programming"]
 # Nothing is published before the first release (docs/DESIGN.md, "Library hygiene").
 publish = false
