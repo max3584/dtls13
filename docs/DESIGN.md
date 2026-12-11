@@ -2390,10 +2390,13 @@ comes in a second pull request.
     eight entries fresh, so the genuine ServerHello's first piece was
     refused on every retransmission (33 pieces a second: 113 of 200
     taken; 100 a second, about 12 KB/s: none). The pieces of a genuine
-    message come within one flight, so a forger now has to add 32
-    pieces between two of them (32 / g pieces a second for a gap g
-    between them, 3,200 a second for 10 ms), and a retransmission adds
-    to the same copy again. *Bound*: no policy keeps a fragmented
+    message come within one flight, and a datagram may start two new
+    copies at most (the final re-review packed 32 one-byte pieces of new
+    lengths into one record, which pushed out the genuine copy in
+    progress), so a forger now has to send 16 datagrams between two of
+    them (16 / g datagrams a second for a gap g between them, 1,600 a
+    second for 10 ms), and a retransmission adds to the same copy
+    again. *Bound*: no policy keeps a fragmented
     unprotected message safe from a blind forger fast enough to
     replace the whole table between two of its pieces; this one makes
     that rate the table size over the gap, rather than a trickle.

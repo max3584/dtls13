@@ -127,6 +127,11 @@ const MAX_RETRIES: usize = 16;
 /// way (`on_hello_fragment`).
 const MAX_COPIES: usize = 32;
 const MAX_COPY_BYTES: usize = 64 * 1024;
+/// New copies one datagram may start (more pieces of other lengths in it
+/// are dropped): a genuine datagram carries a piece of one message, or of
+/// two, so pushing out a copy in progress takes MAX_COPIES /
+/// MAX_NEW_COPIES datagrams, not one datagram of many tiny pieces.
+const MAX_NEW_COPIES: usize = 2;
 
 /// The most protected records kept while no candidate's keys open them
 /// (records of the server's flight that came before their ServerHello, or
@@ -269,6 +274,8 @@ struct HelloPhase {
     /// records were not tried with yet.
     next_serial: u64,
     early_tried: u64,
+    /// New reassembly copies started by the datagram being processed.
+    new_copies: usize,
 }
 
 /// An epoch-0 message of the server being reassembled.
@@ -609,6 +616,7 @@ impl Client13 {
                 early_bytes: 0,
                 next_serial: 0,
                 early_tried: 0,
+                new_copies: 0,
             }),
             reassembler: None,
             flight,
@@ -816,6 +824,9 @@ impl Client13 {
         if !self.is_terminal() {
             self.stats.datagrams_received += 1;
             self.stats.bytes_received += datagram.len() as u64;
+        }
+        if let Some(h) = self.hello.as_mut() {
+            h.new_copies = 0;
         }
         let incoming = self.process(now, datagram);
         // a candidate was added: the records that came before its keys
@@ -1164,13 +1175,19 @@ impl Client13 {
         let key = (frag.message_seq, frag.msg_type, frag.length);
         let same = |c: &Copy| (c.message_seq, c.msg_type, c.length) == key;
         if !hello.copies.iter().any(same) {
+            if hello.new_copies >= MAX_NEW_COPIES {
+                self.stats.fragments_dropped += 1;
+                return;
+            }
+            hello.new_copies += 1;
             let Ok(r) = Reassembler::starting_at(limits, frag.message_seq) else {
                 return;
             };
-            // A newcomer is always taken; the copy least recently added to
-            // gives way. The pieces of a genuine message come close
-            // together (one flight), so a forger must add MAX_COPIES pieces
-            // between two of them to push it out. Refusing a newcomer while
+            // A newcomer is always taken (two per datagram at most); the
+            // copy least recently added to gives way. The pieces of a
+            // genuine message come close together (one flight), so a forger
+            // must send MAX_COPIES / MAX_NEW_COPIES datagrams between two of
+            // them to push it out. Refusing a newcomer while
             // the table was fresh let a slow trickle of forged pieces keep
             // the genuine message out (review of the M13 pull request).
             if hello.copies.len() >= MAX_COPIES {

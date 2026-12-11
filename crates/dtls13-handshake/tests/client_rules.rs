@@ -1450,3 +1450,44 @@ fn planted_hello_retry_requests_do_not_multiply_a_forged_server_hello() {
         }
     }
 }
+
+#[test]
+fn many_tiny_pieces_in_one_datagram() {
+    // the final re-review: one plaintext record of 32 one-byte ServerHello
+    // pieces, each claiming a new length, between the two pieces of the
+    // genuine ServerHello pushed out its copy in progress (20 of 20
+    // stalled until the server's retransmission); one datagram starts two
+    // copies at most now
+    for trial in 0..20u32 {
+        let mut r = Run::new(script());
+        let ch = r.hello();
+        let d = r.server.answer(&ch, &mut |_| {});
+        let (first, second) = split_in_two(&d[0], 40);
+        r.deliver(vec![first]);
+        let mut hs = Vec::new();
+        for i in 0..32u32 {
+            hs.extend(
+                HandshakeFragment {
+                    msg_type: HandshakeType::SERVER_HELLO,
+                    length: 500 + trial * 100 + i,
+                    message_seq: 0,
+                    fragment_offset: 0,
+                    fragment: &[i as u8],
+                }
+                .encode_to_vec()
+                .unwrap(),
+            );
+        }
+        let mut out = vec![0u8; hs.len() + 32];
+        let n = plaintext(ContentType::HANDSHAKE, 77, &hs, &mut out);
+        out.truncate(n);
+        r.deliver(vec![out]);
+        r.deliver(vec![second]);
+        r.deliver(d[1..].to_vec());
+        assert!(
+            r.client.complete(),
+            "trial {trial}: {}",
+            r.client.describe()
+        );
+    }
+}
