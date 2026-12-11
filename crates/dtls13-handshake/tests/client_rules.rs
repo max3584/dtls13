@@ -249,6 +249,9 @@ fn server_hello_rules() {
     type Make = fn(&ServerHello<'_>) -> Vec<u8>;
     let cases: [(&str, Make, AlertDescription); 6] = [
         (
+            // a DTLS 1.2 ServerHello: without the extended master secret
+            // when the client offers DTLS 1.2 too (tests/client12.rs),
+            // else a version it did not offer
             "DTLS 1.2 (no supported_versions)",
             |sh| {
                 server_hello(
@@ -258,7 +261,11 @@ fn server_hello_rules() {
                     &[],
                 )
             },
-            AlertDescription::PROTOCOL_VERSION,
+            if cfg!(feature = "dtls12") {
+                AlertDescription::HANDSHAKE_FAILURE
+            } else {
+                AlertDescription::PROTOCOL_VERSION
+            },
         ),
         (
             "a suite not offered",

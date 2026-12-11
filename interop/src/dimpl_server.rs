@@ -1,5 +1,6 @@
-//! dimpl as the DTLS 1.3 server and our client (`dtls13::client`, M13), in
-//! memory, on a virtual clock (the mirror of `dimpl_peer`). A case runs:
+//! dimpl as the DTLS 1.3, DTLS 1.2 or either-version server and our
+//! client (`dtls13::client`, M13), in memory, on a virtual clock (the
+//! mirror of `dimpl_peer`). A case runs:
 //! the handshake (dimpl's stateless cookie HelloRetryRequest by default),
 //! [`PING`] from the client, dimpl's echo and [`GREETING`], then a
 //! close_notify from the client.
@@ -16,8 +17,21 @@ use dtls13::crypto::PrivateKeyDer;
 
 use crate::{ClientKey, Dir, GREETING, Loss, PING, ServerKey, fixture};
 
+/// Which dimpl server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerMode {
+    /// `Dtls::new_13`.
+    Dtls13,
+    /// `Dtls::new_12`: DTLS 1.2 only.
+    Dtls12,
+    /// `Dtls::new_auto`: DTLS 1.3 or 1.2, as the ClientHello offers.
+    Auto,
+}
+
 /// One case.
 pub struct DimplServerCase {
+    /// Which dimpl server.
+    pub mode: ServerMode,
     /// dimpl's configuration (its defaults ask for a client certificate:
     /// [`DimplServerCase::new`] turns that off).
     pub config: Config,
@@ -40,6 +54,7 @@ impl DimplServerCase {
     /// client's defaults.
     pub fn new() -> Self {
         Self {
+            mode: ServerMode::Dtls13,
             config: Config::builder()
                 .require_client_certificate(false)
                 .build()
@@ -67,6 +82,8 @@ pub struct DimplServerOutcome {
     pub events: Vec<Event>,
     /// Our client's statistics.
     pub stats: dtls13::client::Stats,
+    /// The version our client ended with.
+    pub version: Option<dtls13::codec::DtlsVersion>,
     /// What our client negotiated.
     pub negotiated: Option<dtls13::client::Negotiated>,
     /// The application data our client received.
@@ -127,7 +144,8 @@ pub fn client_builder() -> ClientConfigBuilder {
     ClientConfig::builder().with_server_cert_verifier(Arc::new(verifier))
 }
 
-fn client_cert(key: ClientKey) -> Arc<dtls13::cert::CertifiedKey> {
+/// Our client's certificate, with its root.
+pub fn client_cert(key: ClientKey) -> Arc<dtls13::cert::CertifiedKey> {
     let provider = dtls13::crypto::aws_lc_rs::provider();
     let chain = vec![
         CertificateDer::from(key.cert()),
@@ -145,6 +163,7 @@ fn client_cert(key: ClientKey) -> Arc<dtls13::cert::CertifiedKey> {
 /// Runs a case.
 pub fn run(case: DimplServerCase) -> DimplServerOutcome {
     let DimplServerCase {
+        mode,
         config,
         key,
         client,
@@ -170,12 +189,17 @@ pub fn run(case: DimplServerCase) -> DimplServerOutcome {
         certificate: key.chain().remove(0),
         private_key: key.key(),
     };
-    let mut server = Dtls::new_13(Arc::new(config), cert, now);
+    let mut server = match mode {
+        ServerMode::Dtls13 => Dtls::new_13(Arc::new(config), cert, now),
+        ServerMode::Dtls12 => Dtls::new_12(Arc::new(config), cert, now),
+        ServerMode::Auto => Dtls::new_auto(Arc::new(config), cert, now),
+    };
 
     let mut out = DimplServerOutcome {
         events: Vec::new(),
         stats: Default::default(),
         negotiated: None,
+        version: None,
         received: Vec::new(),
         dimpl_connected: false,
         dimpl_error: None,
@@ -225,6 +249,18 @@ pub fn run(case: DimplServerCase) -> DimplServerOutcome {
                 Output::ApplicationData(d) => {
                     let d = d.to_vec();
                     if let Err(e) = server.send_application_data(&d) {
+                        out.dimpl_error = Some(format!("{e:?}"));
+                        break 'run;
+                    }
+                    // the greeting again if it was dropped: sent right after
+                    // dimpl's last flight, it reaches a DTLS 1.2 client that
+                    // lost that flight before its handshake completed, and
+                    // is dropped there (application data is not taken before
+                    // the server's Finished)
+                    if d == PING
+                        && !out.received.iter().any(|r| r == GREETING)
+                        && let Err(e) = server.send_application_data(GREETING)
+                    {
                         out.dimpl_error = Some(format!("{e:?}"));
                         break 'run;
                     }
@@ -318,6 +354,7 @@ pub fn run(case: DimplServerCase) -> DimplServerOutcome {
     }
     out.stats = c.stats();
     out.negotiated = c.negotiated();
+    out.version = Some(c.version());
     out.dimpl_version = server.protocol_version();
     out.elapsed = now - start;
     out.dropped = (loss.dropped_to_server, loss.dropped_to_client);

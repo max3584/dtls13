@@ -253,6 +253,16 @@ impl RecordLayer12 {
             .is_some_and(|k| k.write_next_seq >= self.limits.soft_sealed)
     }
 
+    /// The next sequence number to seal in `epoch` (0, or 1 once its keys
+    /// are installed).
+    pub fn next_write_seq(&self, epoch: u64) -> Option<u64> {
+        match (epoch, self.keys.as_ref()) {
+            (0, _) => Some(self.plain_next_seq),
+            (1, Some(k)) => Some(k.write_next_seq),
+            _ => None,
+        }
+    }
+
     /// Moves the next sequence number of `epoch` (0 or 1) forward to
     /// `next` (for example the ServerHello after a HelloVerifyRequest, RFC
     /// 6347 §4.2.1).

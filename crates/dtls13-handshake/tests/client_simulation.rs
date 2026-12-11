@@ -6,6 +6,10 @@
 //! HelloRetryRequests of its own (whole or in fragments), handshake
 //! fragments of every type, alerts, ACKs and garbage. None of them may end
 //! or stall the handshake (docs/DESIGN.md §3.12, "As implemented (M13)").
+//! A third of the seeds run DTLS 1.2 (a DTLS 1.2-only server): their
+//! forger also sends HelloVerifyRequests, DTLS 1.2 ServerHellos and pieces
+//! of the rest of flight 4 (Certificate, ServerKeyExchange,
+//! CertificateRequest, ServerHelloDone).
 //! Half the forging seeds have an adaptive forger, which times its forged
 //! ServerHellos and HelloRetryRequests around each genuine one (racing it
 //! and filling the gap before its next records). Every run completes and
@@ -25,8 +29,8 @@ use std::time::{Duration, Instant};
 use common::real_client::*;
 use common::*;
 use dtls13_codec::{
-    CipherSuite, ContentType, Encode, Extension, Extensions, HandshakeFragment, HandshakeType,
-    KeyShareEntry, NamedGroup, ProtocolVersion, ServerHello,
+    CipherSuite, ContentType, DtlsVersion, Encode, Extension, Extensions, HandshakeFragment,
+    HandshakeType, KeyShareEntry, NamedGroup, ProtocolVersion, ServerHello,
 };
 use dtls13_fragment::TimerConfig;
 use dtls13_handshake::{Acceptor, CookiePolicy, Error, Event, KeyUpdateDirection, ServerConfig};
@@ -50,6 +54,8 @@ struct Scenario {
     /// On top of the forgeries, a steady trickle of ServerHello pieces,
     /// each claiming a new length (the re-review of the M13 pull request).
     trickle: bool,
+    /// A DTLS 1.2-only server.
+    dtls12: bool,
 }
 
 impl Scenario {
@@ -63,7 +69,7 @@ impl Scenario {
             // rarely arrives whole, with any stack
             loss = 0.3;
         }
-        Self {
+        let mut sc = Self {
             loss,
             duplicate: [0.0, 0.1, 0.3][r.below(3) as usize],
             jitter: Duration::from_millis([0, 20, 300][r.below(3) as usize]),
@@ -74,7 +80,16 @@ impl Scenario {
             hybrid,
             key_updates: r.chance(0.3),
             trickle: r.chance(0.5),
+            dtls12: r.chance(0.33) && cfg!(feature = "dtls12"),
+        };
+        if sc.dtls12 && sc.hybrid {
+            // the DTLS 1.2 server answers a hello in fragments (the hybrid
+            // share) only once a retransmission of it arrives whole, for
+            // ClientHello1 and ClientHello2 (`DropReason::RetryBuffered`):
+            // with six fragments (MTU 300) a third lost rarely leaves one
+            sc.loss = sc.loss.min(if sc.mtu < 1200 { 0.1 } else { 0.3 });
         }
+        sc
     }
 }
 
@@ -85,22 +100,26 @@ fn patient_timer() -> TimerConfig {
     t
 }
 
-fn server(sim: &Sim, mtu: usize) -> ServerEndpoint {
-    let config = Arc::new(
-        ServerConfig::builder()
-            .with_single_cert(full_key("server-p384"))
-            .with_groups(&[
-                NamedGroup::X25519_MLKEM768,
-                NamedGroup::X25519,
-                NamedGroup::SECP256R1,
-            ])
-            .with_time_provider(Arc::new(SimTime(sim.clock())))
-            .with_mtu(mtu)
-            .with_timer(patient_timer())
-            .with_handshake_timeout(Duration::from_secs(600))
-            .build()
-            .unwrap(),
-    );
+fn server(sim: &Sim, sc: &Scenario) -> ServerEndpoint {
+    let mtu = sc.mtu;
+    let builder = ServerConfig::builder()
+        .with_single_cert(full_key("server-p384"))
+        .with_groups(&[
+            NamedGroup::X25519_MLKEM768,
+            NamedGroup::X25519,
+            NamedGroup::SECP256R1,
+        ])
+        .with_time_provider(Arc::new(SimTime(sim.clock())))
+        .with_mtu(mtu)
+        .with_timer(patient_timer())
+        .with_handshake_timeout(Duration::from_secs(600));
+    // the default versions otherwise (DTLS 1.3, and 1.2 with the feature)
+    let builder = if sc.dtls12 {
+        builder.with_versions(&[DtlsVersion::Dtls12])
+    } else {
+        builder
+    };
+    let config = Arc::new(builder.build().unwrap());
     let acceptor = Acceptor::with_config(config, CookiePolicy::Always(cookie_keys()))
         .with_time_provider(Arc::new(SimTime(sim.clock())));
     let mut s = ServerEndpoint::new(acceptor);
@@ -109,14 +128,18 @@ fn server(sim: &Sim, mtu: usize) -> ServerEndpoint {
 }
 
 fn client(sim: &Sim, sc: &Scenario, now: Instant) -> ClientEndpoint<RealClient> {
-    let groups: &[NamedGroup] = if sc.hybrid {
-        &[NamedGroup::X25519_MLKEM768, NamedGroup::X25519]
+    let mut groups = if sc.hybrid {
+        vec![NamedGroup::X25519_MLKEM768, NamedGroup::X25519]
     } else {
-        &[NamedGroup::X25519, NamedGroup::SECP256R1]
+        vec![NamedGroup::X25519, NamedGroup::SECP256R1]
     };
+    if sc.dtls12 {
+        // RFC 8422 §5.1: the curve of the server's ECDSA certificate
+        groups.push(NamedGroup::SECP384R1);
+    }
     let config = Arc::new(
         real_builder()
-            .with_groups(groups)
+            .with_groups(&groups)
             .with_mtu(sc.mtu)
             .with_timer(patient_timer())
             .with_handshake_timeout(Duration::from_secs(600))
@@ -284,6 +307,105 @@ fn forgeries(
     out
 }
 
+/// A forged DTLS 1.2 ServerHello body: a random of the forger's own (it
+/// cannot know the server's, which the ServerKeyExchange signs), the
+/// extensions the client asks for.
+fn forged_hello12(rng: &mut Rng) -> Vec<u8> {
+    let mut random = [0u8; 32];
+    rng.fill(&mut random);
+    ServerHello {
+        legacy_version: ProtocolVersion::DTLS1_2,
+        random,
+        legacy_session_id_echo: &[],
+        cipher_suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        legacy_compression_method: 0,
+        extensions: Some(Extensions::new(&[
+            Extension::RenegotiationInfo(&[]),
+            Extension::ExtendedMasterSecret,
+            Extension::EcPointFormats(&[0]),
+        ])),
+    }
+    .encode_to_vec()
+    .unwrap()
+}
+
+/// DTLS 1.2 forgeries towards the client: HelloVerifyRequests, ServerHellos
+/// at message_seq 0 and 1, and whole or partial messages of the rest of
+/// flight 4 with random bytes (the forger cannot sign). `adaptive`: behind
+/// each of the server's ServerHello datagrams, at once.
+fn forgeries12(rng: &mut Rng, to: usize, d: &[u8], adaptive: bool) -> Vec<(Duration, Vec<u8>)> {
+    if to != CLIENT {
+        return Vec::new();
+    }
+    let count = if adaptive && hello_kinds(d).1 {
+        rng.range_inclusive(1, 6)
+    } else if rng.chance(0.3) {
+        rng.range_inclusive(1, 2)
+    } else {
+        0
+    };
+    let mut out = Vec::new();
+    for _ in 0..count {
+        let delay = if adaptive {
+            Duration::from_micros(rng.below(12_000))
+        } else {
+            rng.duration_up_to(Duration::from_millis(50))
+        };
+        let rseq = rng.below(50);
+        let d = match rng.below(4) {
+            0 => {
+                let mut cookie = vec![0u8; rng.range_inclusive(1, 32) as usize];
+                rng.fill(&mut cookie);
+                let hvr = dtls13_codec::HelloVerifyRequest {
+                    server_version: ProtocolVersion::DTLS1_0,
+                    cookie: &cookie,
+                }
+                .encode_to_vec()
+                .unwrap();
+                record(
+                    HandshakeType::HELLO_VERIFY_REQUEST,
+                    0,
+                    hvr.len() as u32,
+                    0,
+                    &hvr,
+                    rseq,
+                )
+            }
+            1 => {
+                let sh = forged_hello12(rng);
+                let seq = rng.below(2) as u16;
+                record(
+                    HandshakeType::SERVER_HELLO,
+                    seq,
+                    sh.len() as u32,
+                    0,
+                    &sh,
+                    rseq,
+                )
+            }
+            _ => {
+                let t = [
+                    HandshakeType::CERTIFICATE,
+                    HandshakeType::SERVER_KEY_EXCHANGE,
+                    HandshakeType::CERTIFICATE_REQUEST,
+                    HandshakeType::SERVER_HELLO_DONE,
+                ][rng.below(4) as usize];
+                let seq = rng.range_inclusive(1, 5) as u16;
+                let mut body = vec![0u8; rng.below(150) as usize];
+                rng.fill(&mut body);
+                if t == HandshakeType::SERVER_HELLO_DONE {
+                    body.clear();
+                }
+                let len = body.len() as u32 + rng.below(50) as u32;
+                let off = rng.below(u64::from(len - body.len() as u32 + 1)) as u32;
+                record(t, seq, len, off, &body, rseq)
+            }
+        };
+        out.push((delay, d));
+    }
+    out
+}
+
 /// A steady trickle towards the client: behind every datagram, five
 /// ServerHello pieces 10 ms apart, each at message_seq 0 or 1 and claiming
 /// a length of its own (about 100 pieces a second while the handshake
@@ -386,7 +508,7 @@ fn run_seed(seed: u64) -> Result<Duration, String> {
             .with_mtu_change(Duration::from_secs(3), Some(900));
     }
     sim.set_links(SERVER, CLIENT, link);
-    let (adaptive, trickle) = (sc.adaptive, sc.trickle);
+    let (adaptive, trickle, dtls12) = (sc.adaptive, sc.trickle, sc.dtls12);
     if sc.forge {
         sim.set_interceptor(Box::new(move |r, at, f, t, d| {
             let mut out = if adaptive {
@@ -394,19 +516,23 @@ fn run_seed(seed: u64) -> Result<Duration, String> {
             } else {
                 forgeries(r, at, f, t, d)
             };
+            if dtls12 {
+                out.extend(forgeries12(r, t, d, adaptive));
+            }
             if trickle {
                 out.extend(trickle_of_pieces(r, t));
             }
             out
         }));
     }
-    let mut server = server(&sim, sc.mtu);
+    let mut server = server(&sim, &sc);
     let mut client = client(&sim, &sc, sim.now());
     let limit = Duration::from_secs(900);
     let mut restarts = 0;
     let mut last_mtu = None;
     let mut pinged_at = None;
-    let mut updates_left = if sc.key_updates { 4 } else { 0 };
+    // DTLS 1.2 has no KeyUpdate
+    let mut updates_left = if sc.key_updates && !sc.dtls12 { 4 } else { 0 };
     let mut updated_at: Option<Duration> = None;
     loop {
         if sim.elapsed() > limit {
@@ -446,11 +572,13 @@ fn run_seed(seed: u64) -> Result<Duration, String> {
                 continue;
             }
             return Err(format!(
-                "{sc:?}: client failed {e:?} at {:?}: {}; server made {:?}, drops {:?}",
+                "{sc:?}: client failed {e:?} at {:?}: {}; server made {:?}, drops {:?}, events {:?}, stats {:?}",
                 sim.elapsed(),
                 client.client.describe(),
                 server.made,
-                server.drops
+                server.drops,
+                server.events,
+                server.conns.values().map(|c| c.stats()).collect::<Vec<_>>()
             ));
         }
         let done = server.complete(CLIENT) && client.client.is_done();
@@ -496,7 +624,16 @@ fn run_seed(seed: u64) -> Result<Duration, String> {
             sim.advance_to(t);
         }
     }
-    if sc.key_updates {
+    let version = client.client.conn.version();
+    let want = if sc.dtls12 {
+        DtlsVersion::Dtls12
+    } else {
+        DtlsVersion::Dtls13
+    };
+    if version != want {
+        return Err(format!("{sc:?}: negotiated {version:?}"));
+    }
+    if sc.key_updates && !sc.dtls12 {
         let sent = client
             .client
             .events
@@ -518,7 +655,7 @@ fn run_seed(seed: u64) -> Result<Duration, String> {
             ));
         }
     }
-    if sc.hybrid {
+    if sc.hybrid && !sc.dtls12 {
         let g = client.client.conn.negotiated().unwrap().group;
         if g != NamedGroup::X25519_MLKEM768 {
             return Err(format!("{sc:?}: negotiated {g:?}"));

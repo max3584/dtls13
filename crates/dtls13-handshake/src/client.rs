@@ -137,6 +137,20 @@ const MAX_NEW_COPIES: usize = 2;
 /// (records of the server's flight that came before their ServerHello, or
 /// while it was being reassembled), and their bytes in all.
 const MAX_EARLY_RECORDS: usize = 16;
+/// DTLS 1.2: the timer retransmissions of a ClientHello2 after which a
+/// HelloVerifyRequest with another cookie is taken, without and with a
+/// client certificate (`take_hello_verify_request`).
+const HVR_SWITCH_AFTER: u32 = 2;
+const HVR_SWITCH_AFTER_SIGNED: u32 = 3;
+/// DTLS 1.2: the last message_seq of flight 4 (a ServerHello at 1, then
+/// four messages).
+const FLIGHT4_LAST_SEQ: u16 = 5;
+/// DTLS 1.2: whole messages of flight 4 kept.
+const MAX_FLIGHT4_MESSAGES: usize = 16;
+/// DTLS 1.2: the flights checked when a message comes.
+const MAX_FLIGHT4_CHECKS: usize = 16;
+/// DTLS 1.2: the earlier ClientHello2s kept.
+const MAX_PREVIOUS_HELLOS: usize = 3;
 const MAX_EARLY_BYTES: usize = 16 * 1024;
 
 /// Which entry of a full table gives way to a new one: one picked at
@@ -276,6 +290,45 @@ struct HelloPhase {
     early_tried: u64,
     /// New reassembly copies started by the datagram being processed.
     new_copies: usize,
+    /// DTLS 1.2: the ClientHello2 answering the HelloVerifyRequest taken
+    /// (RFC 6347 §4.2.1), with its message_seq.
+    hvr: Option<(u16, Vec<u8>)>,
+    /// How many times the flight went out again on the timer since that
+    /// ClientHello2 was made (see `take_hello_verify_request`).
+    hvr_retransmissions: u32,
+    /// The ClientHello2s of earlier cookies, newest first (a few): the
+    /// server may have taken one of them (see `Client12`'s alternatives).
+    hvr_previous: Vec<Vec<u8>>,
+    /// DTLS 1.2: the server's flight 4 being assembled.
+    flight4: Option<Flight4>,
+}
+
+/// DTLS 1.2: the server's flight 4 (ServerHello, Certificate,
+/// ServerKeyExchange, CertificateRequest, ServerHelloDone, RFC 5246 §7.3),
+/// all unprotected. Every DTLS 1.2 ServerHello taken is a candidate, as in
+/// DTLS 1.3, and so is every whole message of the rest of the flight
+/// (reassembled like the ServerHellos, one copy per message_seq, type and
+/// length). When a new one comes, the flights it completes are checked as
+/// a whole: the ServerKeyExchange signature over both randoms (RFC 8422
+/// §5.4) picks the server's, which a blind forger, knowing neither random,
+/// can neither pass nor push out.
+struct Flight4 {
+    hellos: Vec<Hello12>,
+    msgs: Vec<Msg12>,
+}
+
+/// A DTLS 1.2 ServerHello taken.
+struct Hello12 {
+    sh: Taken,
+    /// The ClientHello it answers: message_seq and body.
+    answers: (u16, Vec<u8>),
+    added: Instant,
+}
+
+/// A whole message of flight 4 after the ServerHello.
+struct Msg12 {
+    msg: Message,
+    added: Instant,
 }
 
 /// An epoch-0 message of the server being reassembled.
@@ -293,13 +346,33 @@ impl HelloPhase {
     fn known(&self, frag: &HandshakeFragment<'_>) -> bool {
         self.retries.iter().any(|r| r.msg.matches(frag))
             || self.candidates.iter().any(|k| k.sh.matches(frag))
+            || self.flight4.as_ref().is_some_and(|f| {
+                f.hellos.iter().any(|h| h.sh.matches(frag))
+                    || f.msgs.iter().any(|m| {
+                        Taken {
+                            msg_type: m.msg.msg_type,
+                            message_seq: m.msg.message_seq,
+                            body: m.msg.body.clone(),
+                        }
+                        .matches(frag)
+                    })
+            })
     }
 
     fn known_message(&self, msg: &Message) -> bool {
         let same = |t: &Taken| {
             t.msg_type == msg.msg_type && t.message_seq == msg.message_seq && t.body == *msg.body
         };
-        self.retries.iter().any(|r| same(&r.msg)) || self.candidates.iter().any(|k| same(&k.sh))
+        self.retries.iter().any(|r| same(&r.msg))
+            || self.candidates.iter().any(|k| same(&k.sh))
+            || self.flight4.as_ref().is_some_and(|f| {
+                f.hellos.iter().any(|h| same(&h.sh))
+                    || f.msgs.iter().any(|m| {
+                        m.msg.msg_type == msg.msg_type
+                            && m.msg.message_seq == msg.message_seq
+                            && m.msg.body == msg.body
+                    })
+            })
     }
 
     /// Keeps a protected record no candidate opened. When full, one kept
@@ -394,6 +467,9 @@ pub(crate) struct Client13 {
     flight_holds_ch1: bool,
     /// A candidate was added: the early records are tried again.
     early_retry: bool,
+    /// DTLS 1.2: the server's flight 4 was taken; the connection goes on
+    /// as `Client12` (`ClientConnection` swaps it in).
+    handoff: Option<Box<crate::client12::Handoff12>>,
 
     timer: RetransmitTimer,
     flight_needs_arm: bool,
@@ -481,27 +557,59 @@ fn client_hello_body(
     host: Option<&str>,
     shares: &[KeyShareEntry<'_>],
     cookie: Option<&[u8]>,
+    legacy_cookie: &[u8],
 ) -> Result<(Vec<u8>, Vec<ExtensionType>), Error> {
-    let versions = [ProtocolVersion::DTLS1_3];
-    let suites: Vec<CipherSuite> = config.suites.iter().map(|s| s.suite()).collect();
-    let groups: Vec<NamedGroup> = config.groups.iter().map(|g| g.name()).collect();
+    let offer13 = config.supports(DtlsVersion::Dtls13);
+    let offer12 = config.supports(DtlsVersion::Dtls12);
+    let versions: &[ProtocolVersion] = if offer12 {
+        &[ProtocolVersion::DTLS1_3, ProtocolVersion::DTLS1_2]
+    } else {
+        &[ProtocolVersion::DTLS1_3]
+    };
+    let mut suites: Vec<CipherSuite> = Vec::new();
+    if offer13 {
+        suites.extend(config.suites.iter().map(|s| s.suite()));
+    }
+    if offer12 {
+        suites.extend(config.suites12.iter().map(|s| s.suite()));
+        // RFC 5746 §3.4: secure renegotiation signalled by the SCSV (the
+        // client never renegotiates)
+        suites.push(CipherSuite::TLS_EMPTY_RENEGOTIATION_INFO_SCSV);
+    }
+    // hybrid groups are TLS 1.3 only (docs/DESIGN.md §7.4)
+    let groups: Vec<NamedGroup> = config
+        .groups
+        .iter()
+        .map(|g| g.name())
+        .filter(|g| offer13 || !crate::client_config::is_hybrid(*g))
+        .collect();
     let host_item = host.map(|h| SniName {
         name_type: SniName::HOST_NAME,
         name: h.as_bytes(),
     });
     let host_list = host_item.map(|h| [h]);
     let alpn: Vec<ProtocolName<'_>> = config.alpn.iter().map(|p| ProtocolName(p)).collect();
-    let mut ext: Vec<Extension<'_>> = Vec::with_capacity(9);
+    let mut ext: Vec<Extension<'_>> = Vec::with_capacity(12);
     if let Some(list) = &host_list {
         ext.push(Extension::ServerName(List::from_items(list)));
     }
-    ext.push(Extension::SupportedVersions(List::from_items(&versions)));
+    if offer13 {
+        ext.push(Extension::SupportedVersions(List::from_items(versions)));
+    }
     ext.push(Extension::SupportedGroups(List::from_items(&groups)));
+    if offer12 {
+        // RFC 8422 §5.1.2: uncompressed points only
+        ext.push(Extension::EcPointFormats(&[0]));
+    }
     ext.push(Extension::SignatureAlgorithms(List::from_items(
         config.verifier.supported_schemes(),
     )));
     if !alpn.is_empty() {
         ext.push(Extension::Alpn(List::from_items(&alpn)));
+    }
+    if offer12 {
+        // RFC 7627 §5.1, required (docs/DESIGN.md §2)
+        ext.push(Extension::ExtendedMasterSecret);
     }
     if let Some(l) = config.record_size_limit {
         ext.push(Extension::RecordSizeLimit(l));
@@ -509,13 +617,21 @@ fn client_hello_body(
     if let Some(c) = cookie {
         ext.push(Extension::Cookie(c));
     }
-    ext.push(Extension::KeyShareClient(List::from_items(shares)));
-    let offered = ext.iter().map(|e| e.ext_type()).collect();
+    if offer13 {
+        ext.push(Extension::KeyShareClient(List::from_items(shares)));
+    }
+    let mut offered: Vec<ExtensionType> = ext.iter().map(|e| e.ext_type()).collect();
+    if offer12 {
+        // the SCSV asks for renegotiation_info (RFC 5746 §3.6)
+        offered.push(ExtensionType::RENEGOTIATION_INFO);
+    }
     let body = encode(&ClientHello {
         legacy_version: ProtocolVersion::DTLS1_2,
         random,
         legacy_session_id: &[],
-        cookie: &[],
+        // RFC 6347 §4.2.1: the HelloVerifyRequest's cookie (empty in DTLS
+        // 1.3, RFC 9147 §5.3)
+        cookie: legacy_cookie,
         cipher_suites: List::from_items(&suites),
         compression_methods: &[0],
         extensions: Some(Extensions::new(&ext)),
@@ -565,6 +681,87 @@ fn check_extensions(
     Ok(())
 }
 
+/// DTLS 1.2: the messages of flight 4 after the ServerHello.
+fn is_flight4_rest(t: HandshakeType) -> bool {
+    matches!(
+        t,
+        HandshakeType::CERTIFICATE
+            | HandshakeType::SERVER_KEY_EXCHANGE
+            | HandshakeType::CERTIFICATE_REQUEST
+            | HandshakeType::SERVER_HELLO_DONE
+    )
+}
+
+/// Decodes a DTLS 1.2 message of the server's flight 4.
+fn decode12(m: &Message, codec: dtls13_codec::Limits) -> Result<HandshakeMessage<'_>, Error> {
+    HandshakeMessage::decode(DtlsVersion::Dtls12, m.msg_type, &m.body, codec).map_err(|e| {
+        Error::peer(
+            e.alert().unwrap_or(AlertDescription::DECODE_ERROR),
+            "malformed handshake message",
+        )
+    })
+}
+
+/// RFC 5246 §7.4.1.4, RFC 7627 §5.1, RFC 5746 §3.4, RFC 8422 §5.1.2,
+/// RFC 7301 §3.1: the extensions of a DTLS 1.2 ServerHello.
+fn check_server_hello12_extensions(
+    sh: &ServerHello<'_>,
+    offered: &[ExtensionType],
+    config: &ClientConfig,
+) -> Result<(), Error> {
+    let ext = sh.extensions();
+    check_extensions(
+        ext,
+        offered,
+        &[
+            ExtensionType::EXTENDED_MASTER_SECRET,
+            ExtensionType::RENEGOTIATION_INFO,
+            ExtensionType::EC_POINT_FORMATS,
+            ExtensionType::ALPN,
+            ExtensionType::SERVER_NAME,
+            ExtensionType::RECORD_SIZE_LIMIT,
+            // not defined in a DTLS 1.2 ServerHello (RFC 8422 §5.2), but
+            // webrtc-rs `dtls` sends its groups there: ignored
+            ExtensionType::SUPPORTED_GROUPS,
+        ],
+    )?;
+    // the extended master secret is required (docs/DESIGN.md §2; RFC 7627
+    // §5.3: a client that requires it "MUST abort the handshake")
+    if ext.get(ExtensionType::EXTENDED_MASTER_SECRET).is_none() {
+        return Err(Error::NoCommonParameters {
+            alert: AlertDescription::HANDSHAKE_FAILURE,
+            what: "extended master secret",
+        });
+    }
+    for e in ext.iter() {
+        match e {
+            // RFC 5746 §3.4: "the client MUST verify that the length of the
+            // "renegotiated_connection" field is zero"
+            Extension::RenegotiationInfo(d) if !d.is_empty() => {
+                return Err(Error::NoCommonParameters {
+                    alert: AlertDescription::HANDSHAKE_FAILURE,
+                    what: "renegotiation",
+                });
+            }
+            // RFC 8422 §5.2: the server's list must include uncompressed
+            Extension::EcPointFormats(f) if !f.contains(&0) => {
+                return Err(Error::illegal("no uncompressed point format"));
+            }
+            Extension::Alpn(list) => {
+                let mut names = list.iter();
+                let (Some(name), None) = (names.next(), names.next()) else {
+                    return Err(Error::illegal("ALPN answer with other than one name"));
+                };
+                if !config.alpn.iter().any(|p| p.as_slice() == name.0) {
+                    return Err(Error::illegal("ALPN protocol the client did not offer"));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl Client13 {
     /// A new connection to `server_name`, with its ClientHello ready to be
     /// sent.
@@ -577,8 +774,10 @@ impl Client13 {
         let mut random = [0u8; 32];
         provider.fill_random(&mut random)?;
         let mut shares: Vec<Box<dyn KxPending>> = Vec::with_capacity(config.key_shares.len());
-        for g in &config.key_shares {
-            shares.push(g.start()?);
+        if config.supports(DtlsVersion::Dtls13) {
+            for g in &config.key_shares {
+                shares.push(g.start()?);
+            }
         }
         let ch1_groups: Vec<NamedGroup> = shares.iter().map(|s| s.group()).collect();
         let host = sni_host(&server_name);
@@ -589,11 +788,16 @@ impl Client13 {
                 key_exchange: p.share(),
             })
             .collect();
-        let (ch1, offered) = client_hello_body(&config, random, host.as_deref(), &entries, None)?;
+        let (ch1, offered) =
+            client_hello_body(&config, random, host.as_deref(), &entries, None, &[])?;
         drop(entries);
-        let first = *config
+        // a layer for epoch 0 until a suite is chosen (any DTLS 1.3 suite
+        // will do: it seals and opens nothing but DTLSPlaintext)
+        let first = config
             .suites
             .first()
+            .copied()
+            .or_else(|| provider.tls13_suite(CipherSuite::TLS_AES_128_GCM_SHA256))
             .ok_or(Error::Config("no cipher suite"))?;
         let record = RecordLayer13::new(first, config.record.clone()).map_err(record_error)?;
         let mut flight =
@@ -617,12 +821,17 @@ impl Client13 {
                 next_serial: 0,
                 early_tried: 0,
                 new_copies: 0,
+                hvr: None,
+                hvr_retransmissions: 0,
+                hvr_previous: Vec::new(),
+                flight4: None,
             }),
             reassembler: None,
             flight,
             hello_flight: true,
             flight_holds_ch1: true,
             early_retry: false,
+            handoff: None,
             timer: RetransmitTimer::new(config.timer).map_err(|_| Error::Internal("timer"))?,
             flight_needs_arm: true,
             final_pending: false,
@@ -690,7 +899,12 @@ impl Client13 {
     }
 
     fn is_terminal(&self) -> bool {
-        self.is_closed()
+        self.is_closed() || self.handoff.is_some()
+    }
+
+    /// DTLS 1.2 was negotiated: what `Client12` takes over.
+    pub(crate) fn take_handoff(&mut self) -> Option<Box<crate::client12::Handoff12>> {
+        self.handoff.take()
     }
 
     pub fn negotiated(&self) -> Option<Negotiated> {
@@ -777,7 +991,7 @@ impl Client13 {
 
     /// Ends the connection with `error`, queuing its alert (RFC 9147
     /// §5.10: alerts are sent once).
-    fn fail(&mut self, error: Error) {
+    pub(crate) fn fail(&mut self, error: Error) {
         if self.is_terminal() {
             return;
         }
@@ -1149,8 +1363,16 @@ impl Client13 {
         };
         // only the server's first two messages are unprotected (RFC 9147
         // §6.1: a HelloRetryRequest at message_seq 0, a ServerHello at 0 or
-        // 1)
-        if frag.msg_type != HandshakeType::SERVER_HELLO || frag.message_seq > 1 {
+        // 1; DTLS 1.2: a HelloVerifyRequest at 0, RFC 6347 §4.2.1), and in
+        // DTLS 1.2 the rest of the server's flight 4 after a ServerHello
+        let hvr = frag.msg_type == HandshakeType::HELLO_VERIFY_REQUEST
+            && self.config.supports(DtlsVersion::Dtls12);
+        let rest12 = is_flight4_rest(frag.msg_type)
+            && hello.flight4.is_some()
+            && (1..=FLIGHT4_LAST_SEQ).contains(&frag.message_seq);
+        if !rest12
+            && (!(frag.msg_type == HandshakeType::SERVER_HELLO || hvr) || frag.message_seq > 1)
+        {
             self.stats.fragments_dropped += 1;
             return;
         }
@@ -1235,6 +1457,10 @@ impl Client13 {
         let Some(hello) = self.hello.as_mut() else {
             return;
         };
+        if is_flight4_rest(msg.msg_type) && !hello.known_message(&msg) {
+            self.on_flight4_message(now, msg);
+            return;
+        }
         if hello.known_message(&msg) {
             // a HelloRetryRequest taken before, again while the flight is
             // ClientHello1: it is the answer to ClientHello1 now
@@ -1271,6 +1497,9 @@ impl Client13 {
     /// Takes (or refuses) a whole epoch-0 ServerHello or
     /// HelloRetryRequest.
     fn take_hello_message(&mut self, now: Instant, msg: &Message) -> Result<(), Error> {
+        if msg.msg_type == HandshakeType::HELLO_VERIFY_REQUEST {
+            return self.take_hello_verify_request(now, msg);
+        }
         let sh =
             ServerHello::decode_exact_with(&msg.body, self.config.limits.codec).map_err(|e| {
                 refuse(
@@ -1286,12 +1515,25 @@ impl Client13 {
                 "a ServerHello that is not DTLS 1.3",
             ));
         }
+        let ext = sh.extensions();
+        // RFC 8446 §4.2.1: without supported_versions the server chose
+        // DTLS 1.2 (legacy_version)
+        if ext.get(ExtensionType::SUPPORTED_VERSIONS).is_none()
+            && self.config.supports(DtlsVersion::Dtls12)
+        {
+            return self.take_server_hello12(now, msg, &sh);
+        }
+        if !self.config.supports(DtlsVersion::Dtls13) {
+            return Err(refuse(
+                AlertDescription::PROTOCOL_VERSION,
+                "a DTLS 1.3 ServerHello to a DTLS 1.2 client",
+            ));
+        }
         if !sh.legacy_session_id_echo.is_empty() || sh.legacy_compression_method != 0 {
             return Err(Error::illegal("ServerHello legacy fields"));
         }
         // RFC 8446 §4.2.1: a version not offered, or one before TLS 1.3, is
         // illegal_parameter
-        let ext = sh.extensions();
         match ext.get(ExtensionType::SUPPORTED_VERSIONS) {
             Some(Extension::SelectedVersion(ProtocolVersion::DTLS1_3)) => {}
             Some(_) => return Err(Error::illegal("ServerHello selects another version")),
@@ -1502,6 +1744,7 @@ impl Client13 {
             host.as_deref(),
             &entries,
             cookie.as_deref(),
+            &[],
         )?;
         drop(entries);
         let hello = self.hello.as_mut().ok_or(Error::Internal("no hello"))?;
@@ -1581,6 +1824,492 @@ impl Client13 {
         r.sent = true;
         let ch2 = r.ch2.clone();
         self.set_hello_flight(now, 1, ch2)
+    }
+
+    /// RFC 6347 §4.2.1: a HelloVerifyRequest; ClientHello1 with its cookie
+    /// is the new flight (message_seq 1, RFC 6347 §4.2.2). Unprotected, so
+    /// the newest one is used: a server that refuses a cookie answers with
+    /// a new HelloVerifyRequest (§4.2.1), and a forged one costs one round
+    /// trip.
+    fn take_hello_verify_request(&mut self, now: Instant, msg: &Message) -> Result<(), Error> {
+        let hvr = dtls13_codec::HelloVerifyRequest::decode_exact_with(
+            &msg.body,
+            self.config.limits.codec,
+        )
+        .map_err(|e| {
+            refuse(
+                e.alert().unwrap_or(AlertDescription::DECODE_ERROR),
+                "malformed HelloVerifyRequest",
+            )
+        })?;
+        // RFC 6347 §4.2.1: "DTLS 1.2 server implementations SHOULD use DTLS
+        // version 1.0 regardless"; 1.2 is taken too
+        if !matches!(
+            hvr.server_version,
+            ProtocolVersion::DTLS1_0 | ProtocolVersion::DTLS1_2
+        ) {
+            return Err(refuse(
+                AlertDescription::PROTOCOL_VERSION,
+                "a HelloVerifyRequest of another version",
+            ));
+        }
+        let hello = self.hello.as_ref().ok_or(Error::Internal("no hello"))?;
+        // the ServerHellos taken may be forged: they do not stop a
+        // HelloVerifyRequest. A ClientHello2 answering a HelloRetryRequest
+        // does (the server is a DTLS 1.3 one), unless the flight is
+        // ClientHello1 again
+        if !self.flight_holds_ch1 && hello.retries.iter().any(|r| r.answered) {
+            return Err(refuse(
+                AlertDescription::UNEXPECTED_MESSAGE,
+                "a HelloVerifyRequest after a HelloRetryRequest",
+            ));
+        }
+        let host = sni_host(&self.server_name);
+        let entries: Vec<KeyShareEntry<'_>> = hello
+            .ch1_groups
+            .iter()
+            .filter_map(|g| hello.share(*g))
+            .map(|p| KeyShareEntry {
+                group: p.group(),
+                key_exchange: p.share(),
+            })
+            .collect();
+        let (ch2, _) = client_hello_body(
+            &self.config,
+            self.random,
+            host.as_deref(),
+            &entries,
+            None,
+            hvr.cookie,
+        )?;
+        drop(entries);
+        let hello = self.hello.as_mut().ok_or(Error::Internal("no hello"))?;
+        if hello.hvr.as_ref().is_some_and(|(_, b)| *b == ch2) {
+            // the same cookie again: the server's retransmission
+            self.peer_retransmitted(now);
+            return Ok(());
+        }
+        // Another cookie is taken once the current ClientHello2 went out
+        // again on the timer twice without an answer (a server that refuses the
+        // cookie answers every ClientHello2 with a new HelloVerifyRequest,
+        // RFC 6347 §4.2.1), not at once: the ServerHello does not say which
+        // ClientHello2 it answers, and the transcript holds it (§4.2.6).
+        // The earlier ClientHello2s are kept: `Client12` sends a Finished
+        // for each, and the server's Finished tells which one it took. With
+        // a client certificate the CertificateVerify signs one transcript
+        // only, so the client waits longer before it switches
+        // (docs/DESIGN.md §3.12, "As implemented (M13)").
+        let wait = if self.config.client_cert.is_some() {
+            HVR_SWITCH_AFTER_SIGNED
+        } else {
+            HVR_SWITCH_AFTER
+        };
+        if hello.hvr.is_some() && hello.hvr_retransmissions < wait {
+            return Err(refuse(
+                AlertDescription::UNEXPECTED_MESSAGE,
+                "a HelloVerifyRequest with another cookie",
+            ));
+        }
+        if let Some((_, old)) = hello.hvr.take() {
+            hello.hvr_previous.insert(0, old);
+            hello.hvr_previous.truncate(MAX_PREVIOUS_HELLOS);
+        }
+        hello.hvr = Some((1, ch2.clone()));
+        hello.hvr_retransmissions = 0;
+        self.stats.hello_verify_requests += 1;
+        self.set_hello_flight(now, 1, ch2)
+    }
+
+    /// RFC 5246 §7.4.1.3, RFC 8446 §4.1.3: a DTLS 1.2 ServerHello starts
+    /// a flight 4 (a newer one replaces the one being assembled).
+    fn take_server_hello12(
+        &mut self,
+        now: Instant,
+        msg: &Message,
+        sh: &ServerHello<'_>,
+    ) -> Result<(), Error> {
+        if sh.legacy_version != ProtocolVersion::DTLS1_2 {
+            return Err(refuse(
+                AlertDescription::PROTOCOL_VERSION,
+                "a ServerHello of another version",
+            ));
+        }
+        // RFC 8446 §4.1.3 (RFC 9147 §5): "TLS 1.3 clients receiving a
+        // ServerHello indicating TLS 1.2 or below MUST check that the last
+        // 8 bytes are not equal to either of these values ... If a match
+        // is found, the client MUST abort the handshake with an
+        // "illegal_parameter" alert." The ServerHello is unprotected, so it
+        // is refused (not taken, no alert): the server's own ServerHello
+        // may still come.
+        if self.config.supports(DtlsVersion::Dtls13)
+            && sh.random[24..] == dtls13_codec::DOWNGRADE_SENTINEL_DTLS12
+        {
+            return Err(Error::illegal("the downgrade sentinel"));
+        }
+        if self.config.suite12(sh.cipher_suite).is_none() {
+            return Err(Error::illegal(
+                "a DTLS 1.2 cipher suite the client did not offer",
+            ));
+        }
+        if sh.legacy_compression_method != 0 {
+            return Err(Error::illegal("compression"));
+        }
+        check_server_hello12_extensions(sh, &self.offered, &self.config)?;
+        let hello = self.hello.as_ref().ok_or(Error::Internal("no hello"))?;
+        // the ClientHello it answers: ClientHello1 (message 0) or the one
+        // with the HelloVerifyRequest's cookie (message 1, RFC 6347 §4.2.2)
+        let answers = match (msg.message_seq, &hello.hvr) {
+            (0, _) => (0, hello.ch1.clone()),
+            (1, Some((seq, ch2))) => (*seq, ch2.clone()),
+            _ => {
+                return Err(Error::unexpected(
+                    "ServerHello with an unexpected message_seq",
+                ));
+            }
+        };
+        let mut random = [0u8; 1];
+        self.config.provider.fill_random(&mut random)?;
+        let min_age = self.timer.ack_delay();
+        let hello = self.hello.as_mut().ok_or(Error::Internal("no hello"))?;
+        let f4 = hello.flight4.get_or_insert_with(|| Flight4 {
+            hellos: Vec::new(),
+            msgs: Vec::new(),
+        });
+        if f4.hellos.len() >= MAX_CANDIDATES {
+            // as for the DTLS 1.3 candidates: one taken before the last
+            // acknowledgement delay gives way, at random
+            if let Some(i) = evictable(
+                f4.hellos.iter().map(|h| h.added),
+                now,
+                min_age,
+                random[0],
+            ) {
+                f4.hellos.remove(i);
+            }
+        }
+        f4.hellos.push(Hello12 {
+            sh: Taken {
+                msg_type: msg.msg_type,
+                message_seq: msg.message_seq,
+                body: msg.body.to_vec(),
+            },
+            answers,
+            added: now,
+        });
+        let new = f4.hellos.len() - 1;
+        self.try_flight4(Some(new), None);
+        Ok(())
+    }
+
+    /// A whole message of flight 4 after a ServerHello: kept (the
+    /// oldest, past the acknowledgement delay, give way at random), and the
+    /// flights it completes are checked.
+    fn on_flight4_message(&mut self, now: Instant, msg: Message) {
+        let min_age = self.timer.ack_delay();
+        let mut random = [0u8; 1];
+        let _ = self.config.provider.fill_random(&mut random);
+        let Some(f4) = self.hello.as_mut().and_then(|h| h.flight4.as_mut()) else {
+            return;
+        };
+        if f4.msgs.len() >= MAX_FLIGHT4_MESSAGES {
+            match evictable(
+                f4.msgs.iter().map(|m| m.added),
+                now,
+                min_age,
+                random[0],
+            ) {
+                Some(i) => {
+                    f4.msgs.remove(i);
+                }
+                None => return,
+            }
+        }
+        f4.msgs.push(Msg12 { msg, added: now });
+        let new = f4.msgs.len() - 1;
+        self.try_flight4(None, Some(new));
+    }
+
+    /// Checks the flights that ServerHello `hello` or message `msg` (an
+    /// index into the flight's lists) completes: a ServerHello, then a
+    /// Certificate, a ServerKeyExchange, a CertificateRequest perhaps and
+    /// a ServerHelloDone at the message_seqs that follow it. The newest
+    /// first, at most `MAX_FLIGHT4_CHECKS`; the first that passes is taken.
+    fn try_flight4(&mut self, hello: Option<usize>, msg: Option<usize>) {
+        let Some(f4) = self.hello.as_ref().and_then(|h| h.flight4.as_ref()) else {
+            return;
+        };
+        let at = |seq: u16, t: HandshakeType| -> Vec<usize> {
+            let mut v: Vec<usize> = f4
+                .msgs
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.msg.message_seq == seq && m.msg.msg_type == t)
+                .map(|(i, _)| i)
+                .collect();
+            v.reverse();
+            v
+        };
+        let mut flights: Vec<(usize, Vec<usize>)> = Vec::new();
+        'outer: for (hi, h) in f4.hellos.iter().enumerate().rev() {
+            if hello.is_some_and(|n| n != hi) {
+                continue;
+            }
+            let s = h.sh.message_seq;
+            let (Some(s1), Some(s2), Some(s3), Some(s4)) = (
+                s.checked_add(1),
+                s.checked_add(2),
+                s.checked_add(3),
+                s.checked_add(4),
+            ) else {
+                continue;
+            };
+            for c in at(s1, HandshakeType::CERTIFICATE) {
+                for k in at(s2, HandshakeType::SERVER_KEY_EXCHANGE) {
+                    let mut tails: Vec<Vec<usize>> = at(s3, HandshakeType::SERVER_HELLO_DONE)
+                        .into_iter()
+                        .map(|d| vec![d])
+                        .collect();
+                    for r in at(s3, HandshakeType::CERTIFICATE_REQUEST) {
+                        for d in at(s4, HandshakeType::SERVER_HELLO_DONE) {
+                            tails.push(vec![r, d]);
+                        }
+                    }
+                    for tail in tails {
+                        let mut set = vec![c, k];
+                        set.extend(tail);
+                        if msg.is_some_and(|n| !set.contains(&n)) {
+                            continue;
+                        }
+                        flights.push((hi, set));
+                        if flights.len() >= MAX_FLIGHT4_CHECKS {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        let mut result = None;
+        for (hi, set) in flights {
+            let (Some(h), Some(msgs)) = (
+                f4.hellos.get(hi),
+                set.iter()
+                    .map(|&i| f4.msgs.get(i).map(|m| m.msg.clone()))
+                    .collect::<Option<Vec<Message>>>(),
+            ) else {
+                continue;
+            };
+            match self.check_flight4(h, &msgs) {
+                Ok(handoff) => {
+                    result = Some(Ok(handoff));
+                    break;
+                }
+                Err(e) => result = Some(Err(e)),
+            }
+        }
+        match result {
+            None => {}
+            Some(Ok(mut h)) => {
+                // RFC 5246 §7.4.2: the chain, for the connection's name. The
+                // ServerKeyExchange signature verified under it, so the
+                // flight is not a blind forgery: a refusal is fatal (the
+                // server's own misconfiguration fails at once, not at the
+                // deadline)
+                let unix = UnixTime::since_unix_epoch(self.config.time.now());
+                let checked = match h.server_chain.split_first() {
+                    Some((end_entity, intermediates)) => self
+                        .config
+                        .verifier
+                        .verify_server_cert(end_entity, intermediates, &self.server_name, unix)
+                        .map(|_| ())
+                        .map_err(Error::Certificate),
+                    None => Err(Error::Internal("no chain")),
+                };
+                match checked {
+                    Ok(()) => {
+                        h.stats = self.stats;
+                        h.events = core::mem::take(&mut self.events);
+                        h.unprotected_alert = self.unprotected_alert;
+                        h.next_plain_seq = self.record.next_write_seq(0).unwrap_or(0);
+                        self.handoff = Some(Box::new(h));
+                    }
+                    Err(e) => self.fail(e),
+                }
+            }
+            Some(Err(
+                e @ (Error::Internal(_) | Error::Crypto(_) | Error::Config(_) | Error::Record(_)),
+            )) => self.fail(e),
+            // refused (forged pieces, or no candidate is the server's): the
+            // messages stay, for the server's retransmission
+            Some(Err(e)) => self.last_refusal = Some(e),
+        }
+    }
+
+    /// Checks the whole of flight 4 (RFC 5246 §7.3, §7.4; RFC 8422 §5.4)
+    /// and makes what `Client12` takes over.
+    fn check_flight4(
+        &self,
+        f4: &Hello12,
+        msgs: &[Message],
+    ) -> Result<crate::client12::Handoff12, Error> {
+        let codec = self.config.limits.codec;
+        let sh = ServerHello::decode_exact_with(&f4.sh.body, codec)
+            .map_err(|_| Error::Internal("ServerHello"))?;
+        let suite = self
+            .config
+            .suite12(sh.cipher_suite)
+            .ok_or(Error::Internal("suite"))?;
+        let decode = |m| decode12(m, codec);
+        let mut it = msgs.iter();
+        // Certificate (RFC 5246 §7.4.2: the ECDHE_ECDSA suites need one)
+        let cert_msg = it.next().ok_or(Error::unexpected("no Certificate"))?;
+        let HandshakeMessage::Certificate12(cert) = decode(cert_msg)? else {
+            return Err(Error::unexpected("Certificate expected"));
+        };
+        let chain: Vec<CertificateDer<'static>> = cert
+            .certificate_list
+            .iter()
+            .map(|c| CertificateDer::from(c.0.to_vec()))
+            .collect();
+        let Some((end_entity, _)) = chain.split_first() else {
+            return Err(Error::peer(
+                AlertDescription::DECODE_ERROR,
+                "the server sent no certificate",
+            ));
+        };
+        // ServerKeyExchange: a classical group the client offered (the
+        // hybrid ones are TLS 1.3 only), signed over both randoms
+        let ske_msg = it.next().ok_or(Error::unexpected("no ServerKeyExchange"))?;
+        let HandshakeMessage::ServerKeyExchange(ske) = decode(ske_msg)? else {
+            return Err(Error::unexpected("ServerKeyExchange expected"));
+        };
+        let group = ske.params.named_curve;
+        if crate::client_config::is_hybrid(group) || self.config.group(group).is_none() {
+            return Err(Error::illegal(
+                "a ServerKeyExchange group the client did not offer",
+            ));
+        }
+        // the signature over both randoms tells the flight of whoever saw
+        // the ClientHello from a blind forgery: the chain is verified after
+        // (`on_flight4_fragment`), and its failure is fatal
+        let params_bytes = encode(&ske.params)?;
+        let content = dtls13_cert::dtls12_server_key_exchange_content(
+            &self.random,
+            &sh.random,
+            &params_bytes,
+        );
+        self.config
+            .verifier
+            .verify_signature(
+                DtlsVersion::Dtls12,
+                &content,
+                end_entity,
+                ske.signed_params.algorithm,
+                ske.signed_params.signature,
+            )
+            .map_err(Error::Certificate)?;
+        // CertificateRequest (optional), then ServerHelloDone
+        let mut next = it.next().ok_or(Error::unexpected("no ServerHelloDone"))?;
+        let mut cert_request = None;
+        if next.msg_type == HandshakeType::CERTIFICATE_REQUEST {
+            let HandshakeMessage::CertificateRequest12(cr) = decode(next)? else {
+                return Err(Error::unexpected("CertificateRequest expected"));
+            };
+            // RFC 8422 §5.5: ecdsa_sign(64) covers ECDSA and Ed25519 keys;
+            // a request without it gets an empty Certificate
+            let schemes: Vec<SignatureScheme> =
+                if cr.certificate_types.contains(&crate::client12::ECDSA_SIGN) {
+                    cr.supported_signature_algorithms.iter().collect()
+                } else {
+                    Vec::new()
+                };
+            cert_request = Some(schemes);
+            next = it.next().ok_or(Error::unexpected("no ServerHelloDone"))?;
+        }
+        if next.msg_type != HandshakeType::SERVER_HELLO_DONE || !next.body.is_empty() {
+            return Err(Error::unexpected("ServerHelloDone expected"));
+        }
+        if it.next().is_some() {
+            return Err(Error::unexpected("a message after ServerHelloDone"));
+        }
+        let mut alpn = None;
+        let mut peer_record_size_limit = None;
+        for e in sh.extensions().iter() {
+            match e {
+                Extension::Alpn(list) => alpn = list.iter().next().map(|p| p.0.to_vec()),
+                Extension::RecordSizeLimit(l) => peer_record_size_limit = Some(l),
+                _ => {}
+            }
+        }
+        let mut messages = vec![
+            (
+                Side::Client,
+                HandshakeType::CLIENT_HELLO,
+                f4.answers.0,
+                f4.answers.1.clone(),
+            ),
+            (
+                Side::Server,
+                f4.sh.msg_type,
+                f4.sh.message_seq,
+                f4.sh.body.clone(),
+            ),
+        ];
+        for m in msgs {
+            messages.push((Side::Server, m.msg_type, m.message_seq, m.body.to_vec()));
+        }
+        let server_next_seq = next
+            .message_seq
+            .checked_add(1)
+            .ok_or(Error::Internal("message_seq"))?;
+        let client_next_seq = f4
+            .answers
+            .0
+            .checked_add(1)
+            .ok_or(Error::Internal("message_seq"))?;
+        let mut server_random = [0u8; 32];
+        server_random.copy_from_slice(&sh.random[..]);
+        let server_point = ske.params.public.to_vec();
+        let scheme = ske.signed_params.algorithm;
+        Ok(crate::client12::Handoff12 {
+            config: self.config.clone(),
+            server_name: self.server_name.clone(),
+            deadline: self.deadline,
+            client_random: self.random,
+            server_random,
+            suite,
+            group,
+            server_point,
+            scheme,
+            messages,
+            cert_request,
+            alternatives: if f4.answers.0 == 1 {
+                self.hello
+                    .as_ref()
+                    .map(|h| {
+                        h.hvr
+                            .iter()
+                            .map(|(_, b)| b)
+                            .chain(h.hvr_previous.iter())
+                            .filter(|b| **b != f4.answers.1)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            },
+            server_chain: chain.clone(),
+            alpn,
+            peer_record_size_limit,
+            // set when it is taken
+            next_plain_seq: 0,
+            server_next_seq,
+            client_next_seq,
+            stats: Stats::default(),
+            events: VecDeque::new(),
+            unprotected_alert: None,
+            mtu: self.mtu,
+        })
     }
 
     /// RFC 8446 §4.1.3: the keys and transcript that follow from a
@@ -2558,7 +3287,14 @@ impl Client13 {
         }
         if self.timer.deadline().is_some_and(|d| now >= d) {
             match self.timer.on_timeout(now) {
-                TimerAction::Retransmit => self.retransmit(now),
+                TimerAction::Retransmit => {
+                    // on the timer only: a copy of anything the server
+                    // sent (which anyone can replay) does not count
+                    if let Some(h) = self.hello.as_mut() {
+                        h.hvr_retransmissions = h.hvr_retransmissions.saturating_add(1);
+                    }
+                    self.retransmit(now)
+                }
                 TimerAction::GiveUp if self.is_handshaking() => {
                     self.give_up();
                     return;

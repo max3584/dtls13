@@ -1,6 +1,7 @@
 //! Interoperability of the library's client (`ClientConnection`, M13) with
-//! OpenSSL's DTLS 1.3 server (`openssl s_server -dtls1_3`, OpenSSL 4.1 or
-//! later, Apache-2.0), over real UDP on the loopback: OpenSSL's defaults
+//! OpenSSL's DTLS 1.3 and 1.2 servers (`openssl s_server -dtls1_3`,
+//! `-dtls1_2`, `-dtls`; OpenSSL 4.1 or later, Apache-2.0), over real UDP on
+//! the loopback. DTLS 1.3: OpenSSL's defaults
 //! (X25519MLKEM768), each classical group, each suite, each server key
 //! type, a HelloRetryRequest for another group (OpenSSL 4.1.1's s_server
 //! has no DTLS 1.3 cookie exchange: `-listen` is DTLS 1.2 only, and
@@ -8,7 +9,11 @@
 //! MTUs, KeyUpdates both ways, chosen lost datagrams both ways (among them
 //! the datagram with the ServerHello, and the ACK of the client's
 //! Finished: OpenSSL issue 34329 seen from the client), the name check, and
-//! close. Each case echoes data both ways through s_server's standard
+//! close. DTLS 1.2: the client with both versions and with DTLS 1.2 only,
+//! the HelloVerifyRequest (`-listen`), each suite and server key type,
+//! ALPN, client certificates, a small MTU, lost datagrams, the name check,
+//! and the downgrade sentinel of a server with both versions (taken by a
+//! client that offered DTLS 1.2 only). Each case echoes data both ways through s_server's standard
 //! input and output.
 //!
 //! Ignored by default, as `openssl.rs`: run with
@@ -33,7 +38,7 @@ use common::real_client::{dns, full_key};
 use common::{FixedTime, NOW_UNIX, cert, fixture, provider};
 use dtls13_cert::pki_types::ServerName;
 use dtls13_cert::{CertError, CertifiedKey, WebPkiServerVerifier};
-use dtls13_codec::{CipherSuite, NamedGroup, SignatureScheme};
+use dtls13_codec::{CipherSuite, DtlsVersion, NamedGroup, SignatureScheme};
 use dtls13_crypto::PrivateKeyDer;
 use dtls13_handshake::{
     ClientConfig, ClientConfigBuilder, ClientConnection, Error, Event, KeyUpdateDirection,
@@ -111,6 +116,10 @@ fn fixtures() -> String {
 
 /// One case.
 struct Case {
+    /// s_server's version option (`-dtls1_3`, `-dtls1_2`, or `-dtls` for
+    /// both) and the version the client must end up with.
+    server_version: &'static str,
+    version: DtlsVersion,
     /// The server's key (a fixture).
     key: &'static str,
     /// More arguments for s_server.
@@ -141,6 +150,8 @@ struct Case {
 impl Default for Case {
     fn default() -> Self {
         Self {
+            server_version: "-dtls1_3",
+            version: DtlsVersion::Dtls13,
             key: "server-p256",
             server: Vec::new(),
             client: |b| b,
@@ -294,7 +305,7 @@ fn run(name: &str, case: Case) {
     let port = free_port();
     let mut args: Vec<String> = vec![
         "s_server".into(),
-        "-dtls1_3".into(),
+        case.server_version.into(),
         "-accept".into(),
         format!("127.0.0.1:{port}"),
         "-naccept".into(),
@@ -402,6 +413,8 @@ fn run(name: &str, case: Case) {
         r.events.contains(&Event::HandshakeComplete)
     });
     let n = r.conn.negotiated().unwrap();
+    assert_eq!(r.conn.version(), case.version, "{}", dump(&r));
+    assert_eq!(n.version, case.version, "{}", dump(&r));
     if let Some(g) = case.expect_group {
         assert_eq!(n.group, g, "{}", dump(&r));
     }
@@ -756,6 +769,229 @@ fn wrong_name() {
         Case {
             name: "other.test",
             expect_failure: Some(Error::Certificate(CertError::NotValidForName)),
+            ..Case::default()
+        },
+    );
+}
+
+// ------------------------------------------------------------ DTLS 1.2
+// (`#[cfg(feature = "dtls12")]` on each: the client offers DTLS 1.2 with
+// that feature only)
+
+#[cfg(feature = "dtls12")]
+fn dtls12(case: Case) -> Case {
+    Case {
+        server_version: "-dtls1_2",
+        version: DtlsVersion::Dtls12,
+        ..case
+    }
+}
+
+#[cfg(feature = "dtls12")]
+fn only12(b: ClientConfigBuilder) -> ClientConfigBuilder {
+    b.with_versions(&[DtlsVersion::Dtls12])
+}
+
+#[cfg(feature = "dtls12")]
+#[test]
+#[ignore = "needs OpenSSL 4.1 (OPENSSL_BIN)"]
+fn dtls12_defaults() {
+    // the default client (both versions, the hybrid share first: a
+    // ClientHello in two datagrams), and one with DTLS 1.2 only
+    run(
+        "dtls12 defaults",
+        dtls12(Case {
+            expect_group: Some(NamedGroup::X25519),
+            expect_scheme: Some(SignatureScheme::ECDSA_SECP256R1_SHA256),
+            ..Case::default()
+        }),
+    );
+    run(
+        "dtls12 only",
+        dtls12(Case {
+            client: only12,
+            expect_group: Some(NamedGroup::X25519),
+            ..Case::default()
+        }),
+    );
+}
+
+#[cfg(feature = "dtls12")]
+#[test]
+#[ignore = "needs OpenSSL 4.1 (OPENSSL_BIN)"]
+fn dtls12_hello_verify_request() {
+    // s_server -listen: DTLSv1_listen's HelloVerifyRequest. It takes a
+    // ClientHello in one datagram only: a classical share (or DTLS 1.2
+    // only)
+    run(
+        "dtls12 listen",
+        dtls12(Case {
+            server: vec!["-listen"],
+            client: |b| b.with_key_shares(&[NamedGroup::X25519]),
+            ..Case::default()
+        }),
+    );
+    run(
+        "dtls12 listen, DTLS 1.2 only",
+        dtls12(Case {
+            server: vec!["-listen"],
+            client: only12,
+            ..Case::default()
+        }),
+    );
+}
+
+#[cfg(feature = "dtls12")]
+#[test]
+#[ignore = "needs OpenSSL 4.1 (OPENSSL_BIN)"]
+fn dtls12_suites() {
+    for suite in [
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    ] {
+        let client: fn(ClientConfigBuilder) -> ClientConfigBuilder = match suite {
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => |b| {
+                b.with_dtls12_cipher_suites(&[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256])
+            },
+            CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => |b| {
+                b.with_dtls12_cipher_suites(&[CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384])
+            },
+            _ => |b| {
+                b.with_dtls12_cipher_suites(&[
+                    CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+                ])
+            },
+        };
+        run(
+            &format!("dtls12 {suite:?}"),
+            dtls12(Case {
+                client,
+                expect_suite: Some(suite),
+                ..Case::default()
+            }),
+        );
+    }
+}
+
+#[cfg(feature = "dtls12")]
+#[test]
+#[ignore = "needs OpenSSL 4.1 (OPENSSL_BIN)"]
+fn dtls12_server_keys() {
+    for (key, scheme) in [
+        ("server-p256", SignatureScheme::ECDSA_SECP256R1_SHA256),
+        // TLS 1.2 does not tie the hash to the curve: OpenSSL signs with
+        // SHA-256, the client's first ECDSA scheme
+        ("server-p384", SignatureScheme::ECDSA_SECP256R1_SHA256),
+        ("server-ed25519", SignatureScheme::ED25519),
+    ] {
+        run(
+            &format!("dtls12 {key}"),
+            dtls12(Case {
+                key,
+                expect_scheme: Some(scheme),
+                ..Case::default()
+            }),
+        );
+    }
+}
+
+#[cfg(feature = "dtls12")]
+#[test]
+#[ignore = "needs OpenSSL 4.1 (OPENSSL_BIN)"]
+fn dtls12_alpn_client_certificates_and_small_mtu() {
+    run(
+        "dtls12 alpn",
+        dtls12(Case {
+            server: vec!["-alpn", "b,a"],
+            client: |b| b.with_alpn_protocols(vec![b"a".to_vec(), b"b".to_vec()]),
+            expect_alpn: Some(b"b"),
+            ..Case::default()
+        }),
+    );
+    run(
+        "dtls12 client certificate",
+        dtls12(Case {
+            server: vec![
+                "-Verify",
+                "2",
+                "-verifyCAfile",
+                "{pem}/root-p256.pem",
+                "-verify_return_error",
+            ],
+            client: client_cert,
+            ..Case::default()
+        }),
+    );
+    run(
+        "dtls12 mtu 300",
+        dtls12(Case {
+            server: vec!["-mtu", "300"],
+            client: |b| b.with_mtu(300),
+            ..Case::default()
+        }),
+    );
+}
+
+#[cfg(feature = "dtls12")]
+#[test]
+#[ignore = "needs OpenSSL 4.1 (OPENSSL_BIN)"]
+fn dtls12_lost_datagrams() {
+    // the client's ClientHello, its flight 5; the server's flight 4 (its
+    // first datagram), its Finished
+    for (out, inn) in [
+        (&[0usize][..], &[][..]),
+        (&[2], &[]),
+        (&[], &[0]),
+        (&[], &[1]),
+    ] {
+        run(
+            &format!("dtls12 lost out {out:?} in {inn:?}"),
+            dtls12(Case {
+                client: only12,
+                drop_out: out,
+                drop_in: inn,
+                ..Case::default()
+            }),
+        );
+    }
+}
+
+#[cfg(feature = "dtls12")]
+#[test]
+#[ignore = "needs OpenSSL 4.1 (OPENSSL_BIN)"]
+fn dtls12_wrong_name() {
+    run(
+        "dtls12 wrong name",
+        dtls12(Case {
+            client: only12,
+            name: "other.test",
+            expect_failure: Some(Error::Certificate(CertError::NotValidForName)),
+            ..Case::default()
+        }),
+    );
+}
+
+#[cfg(feature = "dtls12")]
+#[test]
+#[ignore = "needs OpenSSL 4.1 (OPENSSL_BIN)"]
+fn dtls12_and_dtls13_server() {
+    // a server with both versions: the client with both gets DTLS 1.3, the
+    // client with DTLS 1.2 only gets DTLS 1.2 and the sentinel (RFC 8446
+    // §4.1.3), which it does not refuse
+    run(
+        "both versions",
+        Case {
+            server_version: "-dtls",
+            ..Case::default()
+        },
+    );
+    run(
+        "both versions, DTLS 1.2 client",
+        Case {
+            server_version: "-dtls",
+            version: DtlsVersion::Dtls12,
+            client: only12,
             ..Case::default()
         },
     );

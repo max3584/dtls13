@@ -2,7 +2,9 @@
 
 The dtls13 server (the facade, default features) against the DTLS 1.2
 clients of two Rust implementations (docs/DESIGN.md §9.5, "As done in
-M11"). OpenSSL's cases are in `crates/dtls13-handshake/tests/openssl.rs`.
+M11"), and the dtls13 client (M13) against their servers: dimpl's DTLS
+1.3, DTLS 1.2 and either-version servers and webrtc-rs's DTLS 1.2 server
+(§9.5, "As done in M13"). OpenSSL's cases are in `crates/dtls13-handshake/tests/openssl.rs` and `openssl_client.rs`.
 
 This is a workspace of its own, excluded from the main one: dimpl 0.9
 needs Rust 1.89, above the library's MSRV (1.88), and the peers'
@@ -19,6 +21,9 @@ cargo test --locked
 |---|---|---|
 | `tests/dimpl.rs` | dimpl 0.9 (MIT OR Apache-2.0), DTLS 1.2 and its dual-version mode | sans-I/O, in memory on a virtual clock (`src/dimpl_peer.rs`) |
 | `tests/webrtc.rs` | webrtc-rs `dtls` 0.17 (MIT OR Apache-2.0), the client rproxy-api's DTLS code uses | over UDP on the loopback, the server in its own thread (`src/udp.rs`, `src/webrtc_peer.rs`) |
+| `tests/dimpl_server.rs` | dimpl 0.9's DTLS 1.3 server against our client (M13) | in memory on a virtual clock (`src/dimpl_server.rs`) |
+| `tests/dimpl_server12.rs` | dimpl 0.9's DTLS 1.2 server (`Dtls::new_12`) and either-version server (`new_auto`) against our client (M13) | as above |
+| `tests/webrtc_server.rs` | webrtc-rs `dtls` 0.17 as the DTLS 1.2 server against our client (M13) | over UDP on the loopback, the server in a tokio task (`src/webrtc_server.rs`) |
 
 Each case runs the cookie exchange, the handshake, data both ways and
 close_notify, and checks what was negotiated on both sides (suite, group,
@@ -33,7 +38,13 @@ networks (chosen and seeded random loss).
   DTLS-SRTP keys after a negotiated use_srtp, which the server does not
   negotiate.
 - webrtc-rs has no AES-256-GCM among our suites and always sends
-  supported_groups P-256, X25519, P-384.
+  supported_groups P-256, X25519, P-384, also in its DTLS 1.2
+  ServerHello, where it is not defined (RFC 8422 §5.2): our client
+  ignores it there (found by `tests/webrtc_server.rs`).
+- dimpl's server sends application data right after its last flight;
+  our DTLS 1.2 client drops data that comes before the server's
+  Finished, so when that flight is lost the greeting is lost too: the
+  harness sends it again on the client's first data.
 - Both write one application data record per call whatever their MTU
   (which only shapes their handshake flights), as the server does, so
   records of up to 2^14 bytes go both ways (`large_records*`). webrtc-rs
