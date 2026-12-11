@@ -23,6 +23,7 @@ pub mod dimpl_peer;
 pub mod dimpl_server;
 pub mod udp;
 pub mod webrtc_peer;
+pub mod webrtc_server;
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;

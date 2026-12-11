@@ -29,7 +29,23 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   recently added to gives way) (docs/DESIGN.md §3.12, "As implemented (M13)"). The final flight is retransmitted until an ACK or
   a post-handshake message of the server acknowledges it; data may go
   from `Event::HandshakeComplete` on.
-- `Stats::hello_retry_requests`; `Stats::flight_restarts` also counts the
+- (M13) The DTLS 1.2 client, with the `dtls12` feature: the ClientHello
+  offers both versions (`ClientConfigBuilder::with_versions`,
+  `with_dtls12_cipher_suites`); a DTLS 1.2 server's HelloVerifyRequest,
+  ServerHello and the rest of its first flight are taken as candidates
+  like the DTLS 1.3 ones (the ServerKeyExchange signature over both
+  randoms picks the server's), with the extended master secret required,
+  renegotiation refused and the downgrade sentinel refused when DTLS 1.3
+  was offered (RFC 8446 §4.1.3); then flight 5 (a client certificate if
+  asked for), the server's Finished, application data, the exporter and
+  close. `ClientConnection::version` reports DTLS 1.2 once its first
+  flight is taken; `key_update` is `Error::Unsupported` there. After a
+  change of cookie the client sends a Finished for each ClientHello2 the
+  server may have taken, and the server's Finished tells which (flight 5
+  is then made again with that transcript's Finished)
+  (docs/DESIGN.md §3.12, "As implemented (M13): the DTLS 1.2 client").
+- `Stats::hello_retry_requests`, `Stats::hello_verify_requests`,
+  `Stats::transcript_switches`; `Stats::flight_restarts` also counts the
   client's extra epoch-0 candidates.
 
 ### Changed

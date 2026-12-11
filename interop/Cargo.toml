@@ -1,6 +1,7 @@
 # Interoperability of the dtls13 server and client with other Rust DTLS
 # implementations (docs/DESIGN.md §9.5): dimpl and webrtc-rs `dtls` as DTLS
-# 1.2 clients, dimpl as a DTLS 1.3 server.
+# 1.2 clients; dimpl as a DTLS 1.3, DTLS 1.2 and either-version server and
+# webrtc-rs `dtls` as a DTLS 1.2 server, for our client.
 #
 # A workspace of its own, excluded from the main one (the root Cargo.toml):
 # dimpl's MSRV (1.89) is above ours (1.88), and the peers' dependencies

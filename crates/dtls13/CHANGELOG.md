@@ -12,7 +12,8 @@ the rules in docs/DESIGN.md ("Library hygiene").
   `ClientConfig`, `ClientConnection`, the server certificate verifiers
   (`WebPkiServerVerifier` with `webpki`, `danger::AcceptAnyServerCert`)
   and `ServerName`; `Error` and `Event` at the root with `server` or
-  `client`. The example `echo_client`.
+  `client`. The example `echo_client`. With `dtls12` too, the client
+  speaks DTLS 1.2 to a server that has only that (it offers both).
 - "Admission before the expensive part" in the crate documentation:
   `Acceptor::validate`, admission, `ValidatedHello::build`. The echo
   example admits (its connection cap) before it builds a connection.

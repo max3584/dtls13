@@ -10,6 +10,14 @@
 //! passes (its handshake deadline or retransmission limit), or after the
 //! genuine server failed or closed (its protected alert).
 //!
+//! With the prefix `12` the server speaks DTLS 1.2 only: the client's
+//! DTLS 1.2 path (HelloVerifyRequest, flight 4 taken whole, flight 5 and
+//! its other transcripts), and the forged fragments may be any message of
+//! flight 4. There a genuine datagram changed on the path may also end the
+//! handshake with a certificate error: a flight whose ServerKeyExchange
+//! verifies under its certificate is not a blind forgery
+//! (docs/DESIGN.md §3.12, "As implemented (M13)").
+//!
 //! Input: a sequence of `op (1) || len (1) || bytes (len)`.
 #![no_main]
 
@@ -21,8 +29,10 @@ use std::time::{Duration, Instant};
 
 use dtls13_cert::pki_types::{CertificateDer, ServerName};
 use dtls13_codec::{ContentType, Encode, HandshakeFragment, HandshakeType, NamedGroup};
+use dtls13_codec::DtlsVersion;
 use dtls13_handshake::{
-    Accept, Acceptor, ClientConfig, ClientConnection, Event, Route, ServerConnection,
+    Accept, Acceptor, ClientConfig, ClientConnection, Error, Event, Route, ServerConfig,
+    ServerConnection,
 };
 use handshake::{Fixed, acceptor, config, peer};
 use libfuzzer_sys::fuzz_target;
@@ -126,10 +136,39 @@ impl Server {
     }
 }
 
+/// The server of [`config`] with DTLS 1.2 only.
+fn config12() -> Arc<ServerConfig> {
+    let provider = dtls13_crypto::aws_lc_rs::provider();
+    let key = dtls13_cert::CertifiedKey::from_der(
+        vec![CertificateDer::from(SERVER_CERT.to_vec())],
+        dtls13_crypto::PrivateKeyDer::Pkcs8(SERVER_KEY),
+        &*provider,
+    )
+    .unwrap();
+    Arc::new(
+        ServerConfig::builder()
+            .with_versions(&[DtlsVersion::Dtls12])
+            .with_single_cert(Arc::new(key))
+            .with_time_provider(Arc::new(Fixed))
+            .with_mtu(MTU)
+            .build()
+            .unwrap(),
+    )
+}
+
+const SERVER_CERT: &[u8] =
+    include_bytes!("../../crates/dtls13-cert/tests/fixtures/server-p256.der");
+const SERVER_KEY: &[u8] =
+    include_bytes!("../../crates/dtls13-cert/tests/fixtures/server-p256.key.der");
+
 fuzz_target!(|data: &[u8]| {
     let mut now = Instant::now();
+    let (dtls12, data) = match data.strip_prefix(b"12") {
+        Some(rest) => (true, rest),
+        None => (false, data),
+    };
     let mut server = Server {
-        acceptor: acceptor(config(MTU)),
+        acceptor: acceptor(if dtls12 { config12() } else { config(MTU) }),
         conn: None,
         replies: Vec::new(),
     };
@@ -199,7 +238,8 @@ fuzz_target!(|data: &[u8]| {
             // HelloRetryRequest (message_seq 0 or 1): the fuzzer's bytes
             5 | 6 => {
                 if bytes.len() >= 4 {
-                    let seq = u16::from(bytes[0] & 1);
+                    // DTLS 1.2: flight 4 runs to message_seq 5
+                    let seq = u16::from(bytes[0] & if dtls12 { 7 } else { 1 });
                     let off = u32::from(bytes[1]) * 4;
                     let body = &bytes[4..];
                     let length = if bytes[2] & 1 == 0 {
@@ -262,14 +302,20 @@ fuzz_target!(|data: &[u8]| {
         }
         server_ended |= server.ended();
         while let Some(e) = c.poll_event() {
-            if let Event::Failed(_) = e {
+            if let Event::Failed(e) = e {
                 failed = true;
                 // only time, or the genuine server's own failure or close
-                // (a fatal alert it sent, protected) ends the client
-                assert!(timed || server_ended, "the client failed on unprotected input");
+                // (a fatal alert it sent, protected) ends the client; in
+                // DTLS 1.2 also a certificate refused after its
+                // ServerKeyExchange verified (a genuine flight changed)
+                let changed12 = dtls12 && matches!(e, Error::Certificate(_));
+                assert!(
+                    timed || server_ended || changed12,
+                    "the client failed on unprotected input: {e:?}"
+                );
             }
         }
-        assert!(c.memory_usage() < 160 * 1024, "{}", c.memory_usage());
+        assert!(c.memory_usage() < 256 * 1024, "{}", c.memory_usage());
         if failed {
             // nothing more is taken
             let _ = c.handle_datagram(now, &mut vec![0x16; 20]).count();

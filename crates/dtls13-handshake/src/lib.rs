@@ -1,5 +1,5 @@
 //! The sans-I/O DTLS 1.3 ([RFC 9147]) and DTLS 1.2 ([RFC 6347], feature
-//! `dtls12`) server, and the DTLS 1.3 client: a stateless [`Acceptor`] that validates the client's
+//! `dtls12`) server, and the client of both: a stateless [`Acceptor`] that validates the client's
 //! address with a HelloRetryRequest or HelloVerifyRequest cookie before it
 //! allocates anything, and the [`ServerConnection`] state machine that runs
 //! the rest of the handshake and carries application data, the same type
@@ -39,13 +39,16 @@
 //!   the extended master secret (RFC 7627) required. A server that also
 //!   speaks DTLS 1.3 sets the downgrade sentinel (RFC 8446 §4.1.3).
 //!
-//! - [`ClientConnection`] (milestone M13) is the DTLS 1.3 client: it sends
-//!   the ClientHello (and ClientHello2 after a HelloRetryRequest), checks
+//! - [`ClientConnection`] (milestone M13) is the client: it sends the
+//!   ClientHello (and ClientHello2 after a HelloRetryRequest or, from a
+//!   DTLS 1.2 server, a HelloVerifyRequest; with `dtls12` it offers both
+//!   versions and refuses a downgrade by the sentinel), checks
 //!   the server's certificate for the name it connects to with a
 //!   `ServerCertVerifier` of `dtls13-cert`, answers a CertificateRequest,
 //!   and then carries application data and KeyUpdates like the server's
-//!   connection. Nothing the server sends unprotected (the
-//!   HelloRetryRequest, the ServerHello, alerts) can end its handshake
+//!   connection (DTLS 1.2: no KeyUpdate). Nothing the server sends
+//!   unprotected (the HelloRetryRequest, the ServerHello, alerts, a DTLS
+//!   1.2 server's whole first flight) can end its handshake
 //!   ([`ClientConfig`], docs/DESIGN.md §3.12 "As implemented (M13)").
 //!
 //! The pieces come from the other crates of this project: records from
@@ -102,6 +105,7 @@
 
 mod acceptor;
 mod client;
+mod client12;
 mod client_config;
 mod client_connection;
 mod config;

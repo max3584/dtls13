@@ -9,6 +9,7 @@ use dtls13_codec::{AlertDescription, DtlsVersion};
 
 use crate::client::Client13;
 use crate::client_config::ClientConfig;
+use crate::client12::Client12;
 use crate::error::Error;
 use crate::server::{Event, Incoming, Negotiated, Stats};
 
@@ -36,13 +37,35 @@ use crate::server::{Event, Incoming, Negotiated, Stats};
 /// unprotected alert is only reported
 /// ([`unprotected_alert`](Self::unprotected_alert), and as the error if the
 /// handshake times out; docs/DESIGN.md §3.12, "As implemented (M13)").
+///
+/// With DTLS 1.2 enabled (the default with the `dtls12` feature) the
+/// ClientHello offers both versions; a DTLS 1.2 server's answer
+/// (HelloVerifyRequest, then its flight 4) makes this a DTLS 1.2
+/// connection ([`version`](Self::version)), and a DTLS 1.2 ServerHello
+/// carrying the downgrade sentinel of a DTLS 1.3 server (RFC 8446 §4.1.3)
+/// is refused.
 pub struct ClientConnection {
-    inner: Client13,
+    inner: Inner,
+}
+
+enum Inner {
+    V13(Box<Client13>),
+    V12(Box<Client12>),
+}
+
+/// Calls `$m` on whichever version the connection runs.
+macro_rules! each {
+    ($s:expr, $c:ident => $e:expr) => {
+        match $s {
+            Inner::V13($c) => $e,
+            Inner::V12($c) => $e,
+        }
+    };
 }
 
 impl fmt::Debug for ClientConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.inner.fmt(f)
+        each!(&self.inner, c => c.fmt(f))
     }
 }
 
@@ -63,13 +86,32 @@ impl ClientConnection {
         now: Instant,
     ) -> Result<Self, Error> {
         Ok(Self {
-            inner: Client13::new(config, server_name, now)?,
+            inner: Inner::V13(Box::new(Client13::new(config, server_name, now)?)),
         })
     }
 
-    /// The protocol version of this connection (DTLS 1.3).
+    /// The hello phase took a DTLS 1.2 server's flight 4: the connection
+    /// goes on as DTLS 1.2.
+    fn upgrade(&mut self, now: Instant) {
+        let Inner::V13(c) = &mut self.inner else {
+            return;
+        };
+        let Some(h) = c.take_handoff() else {
+            return;
+        };
+        match Client12::new(*h, now) {
+            Ok(c12) => self.inner = Inner::V12(Box::new(c12)),
+            Err(e) => c.fail(e),
+        }
+    }
+
+    /// The protocol version of this connection: DTLS 1.3 until a DTLS 1.2
+    /// server's ServerHello and the rest of its first flight are taken.
     pub fn version(&self) -> DtlsVersion {
-        DtlsVersion::Dtls13
+        match self.inner {
+            Inner::V13(_) => DtlsVersion::Dtls13,
+            Inner::V12(_) => DtlsVersion::Dtls12,
+        }
     }
 
     /// Whether the handshake is still running. It is complete when the
@@ -77,42 +119,42 @@ impl ClientConnection {
     /// ([`Event::HandshakeComplete`]); the final flight is retransmitted
     /// until the server acknowledges it.
     pub fn is_handshaking(&self) -> bool {
-        self.inner.is_handshaking()
+        each!(&self.inner, c => c.is_handshaking())
     }
 
     /// Whether the connection is over (closed or failed). Drain
     /// [`poll_transmit`](Self::poll_transmit) once more: it may hold a
     /// close_notify or a fatal alert.
     pub fn is_closed(&self) -> bool {
-        self.inner.is_closed()
+        each!(&self.inner, c => c.is_closed())
     }
 
     /// The parameters the handshake agreed on, once the server's
     /// CertificateVerify verified.
     pub fn negotiated(&self) -> Option<Negotiated> {
-        self.inner.negotiated()
+        each!(&self.inner, c => c.negotiated())
     }
 
     /// The name this connection is for.
     pub fn server_name(&self) -> &ServerName<'static> {
-        self.inner.server_name()
+        each!(&self.inner, c => c.server_name())
     }
 
     /// The application protocol the server chose (ALPN), if any.
     pub fn alpn(&self) -> Option<&[u8]> {
-        self.inner.alpn()
+        each!(&self.inner, c => c.alpn())
     }
 
     /// The server's certificate chain (end entity first) once the handshake
     /// is complete: verified by the configuration's verifier, with the
     /// server's proof of its key.
     pub fn peer_certificates(&self) -> Option<&[CertificateDer<'static>]> {
-        self.inner.peer_certificates()
+        each!(&self.inner, c => c.peer_certificates())
     }
 
     /// The `random` of this connection's ClientHello.
     pub fn client_random(&self) -> [u8; 32] {
-        self.inner.client_random()
+        each!(&self.inner, c => c.client_random())
     }
 
     /// The last unprotected (unauthenticated, so ignored) fatal alert that
@@ -121,18 +163,18 @@ impl ClientConnection {
     /// knows the addresses. It is also the error if the handshake then
     /// times out.
     pub fn unprotected_alert(&self) -> Option<AlertDescription> {
-        self.inner.unprotected_alert()
+        each!(&self.inner, c => c.unprotected_alert())
     }
 
     /// The counters.
     pub fn stats(&self) -> Stats {
-        self.inner.stats()
+        each!(&self.inner, c => c.stats())
     }
 
     /// The largest datagram [`poll_transmit`](Self::poll_transmit) writes.
     /// It does not limit [`send`](Self::send).
     pub fn mtu(&self) -> usize {
-        self.inner.mtu()
+        each!(&self.inner, c => c.mtu())
     }
 
     /// Changes the largest datagram this connection sends, for example
@@ -140,17 +182,17 @@ impl ClientConnection {
     /// 9147 §5.5). Values below [`MIN_MTU`](crate::MIN_MTU) are raised to
     /// it.
     pub fn set_mtu(&mut self, mtu: usize) {
-        self.inner.set_mtu(mtu)
+        each!(&mut self.inner, c => c.set_mtu(mtu))
     }
 
     /// Bytes this connection holds, approximately (docs/DESIGN.md §5.4).
     pub fn memory_usage(&self) -> usize {
-        self.inner.memory_usage()
+        each!(&self.inner, c => c.memory_usage())
     }
 
     /// The next event, if any.
     pub fn poll_event(&mut self) -> Option<Event> {
-        self.inner.poll_event()
+        each!(&mut self.inner, c => c.poll_event())
     }
 
     /// Exports keying material (RFC 8446 §7.5; for example DTLS-SRTP keys,
@@ -167,7 +209,7 @@ impl ClientConnection {
         label: &[u8],
         context: Option<&[u8]>,
     ) -> Result<(), Error> {
-        self.inner.export_keying_material(out, label, context)
+        each!(&self.inner, c => c.export_keying_material(out, label, context))
     }
 
     /// Processes a datagram from the server: handshake messages, ACKs,
@@ -176,12 +218,14 @@ impl ClientConnection {
     /// records of unknown epochs are dropped silently (RFC 9147 §4.5.2) and
     /// counted in [`stats`](Self::stats).
     pub fn handle_datagram<'d>(&mut self, now: Instant, datagram: &'d mut [u8]) -> Incoming<'d> {
-        self.inner.handle_datagram(now, datagram)
+        let incoming = each!(&mut self.inner, c => c.handle_datagram(now, datagram));
+        self.upgrade(now);
+        incoming
     }
 
     /// When [`handle_timeout`](Self::handle_timeout) should be called next.
     pub fn poll_timeout(&self) -> Option<Instant> {
-        self.inner.poll_timeout()
+        each!(&self.inner, c => c.poll_timeout())
     }
 
     /// Time passed: retransmits on timeout (RFC 9147 §5.8), ends a
@@ -190,7 +234,7 @@ impl ClientConnection {
     /// that came last), and ends what has a grace period or an idle
     /// timeout.
     pub fn handle_timeout(&mut self, now: Instant) {
-        self.inner.handle_timeout(now)
+        each!(&mut self.inner, c => c.handle_timeout(now))
     }
 
     /// Writes the next datagram to send into `out` (at most
@@ -199,7 +243,7 @@ impl ClientConnection {
     /// every other call (and after [`new`](Self::new), for the
     /// ClientHello).
     pub fn poll_transmit(&mut self, now: Instant, out: &mut [u8]) -> Option<usize> {
-        self.inner.poll_transmit(now, out)
+        each!(&mut self.inner, c => c.poll_transmit(now, out))
     }
 
     /// Starts a KeyUpdate of the client's sending keys (RFC 8446 §4.6.3,
@@ -209,12 +253,17 @@ impl ClientConnection {
     ///
     /// # Errors
     ///
+    /// [`Error::Unsupported`] on a DTLS 1.2 connection;
     /// [`Error::NotEstablished`], [`Error::Closed`];
     /// [`Error::KeyUpdateInProgress`] while the client's final flight or
     /// its previous KeyUpdate is not acknowledged (RFC 9147 §8 and erratum
     /// 8047); [`Error::EpochsExhausted`].
     pub fn key_update(&mut self, now: Instant, request_peer: bool) -> Result<(), Error> {
-        self.inner.key_update(now, request_peer)
+        match &mut self.inner {
+            Inner::V13(c) => c.key_update(now, request_peer),
+            // DTLS 1.2 has no KeyUpdate (RFC 6347)
+            Inner::V12(_) => Err(Error::Unsupported("KeyUpdate")),
+        }
     }
 
     /// Seals `data` as one application data record into `out` (one
@@ -231,11 +280,11 @@ impl ClientConnection {
     ///
     /// As [`ServerConnection::send`](crate::ServerConnection::send).
     pub fn send(&mut self, now: Instant, data: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        self.inner.send(now, data, out)
+        each!(&mut self.inner, c => c.send(now, data, out))
     }
 
     /// Closes the connection: queues a close_notify (RFC 8446 §6.1).
     pub fn close(&mut self, now: Instant) {
-        self.inner.close(now)
+        each!(&mut self.inner, c => c.close(now))
     }
 }

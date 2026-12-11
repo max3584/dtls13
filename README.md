@@ -15,7 +15,9 @@ connection, X25519MLKEM768 first by default, tested with the network
 simulator `dtls13-sim`) and the facade `dtls13` with an echo example exist
 so far. The server interoperates with OpenSSL 4.1's `s_client -dtls1_3`
 and `-dtls1_2`, dimpl 0.9 and webrtc-rs `dtls` 0.17 (checked in CI,
-`.github/workflows/interop.yml`). The client side is not there yet.**
+`.github/workflows/interop.yml`). The client (feature `client`, DTLS 1.3
+and 1.2) interoperates with OpenSSL 4.1's `s_server`, dimpl 0.9's servers
+and webrtc-rs `dtls` 0.17's server.**
 
 ## Try it: the echo server
 
@@ -91,7 +93,7 @@ the codec for a sniffer or a proxy, can depend on that crate alone.
 
 | Crate | Scope |
 |---|---|
-| `dtls13` | Facade: re-exports the crates below behind the features `server`, `aws-lc-rs` and `webpki` (later `client`, `dtls12`, `mlkem`) |
+| `dtls13` | Facade: re-exports the crates below behind the features `server`, `client`, `dtls12`, `mlkem`, `aws-lc-rs` and `webpki` |
 | `dtls13-codec` | Encoding and decoding of records and handshake messages (pure functions) |
 | `dtls13-crypto` | The crypto provider traits, with aws-lc-rs as the default provider |
 | `dtls13-record` | Record layer: protection, epochs, the replay window |

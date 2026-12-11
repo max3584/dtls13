@@ -2233,7 +2233,7 @@ against the RFC texts (RFC 9147 §4.5.2, §5, §5.1, §5.2, §5.5, §5.7, §5.8,
 §6.1, §7, §8; RFC 8446 §2, §4.1.2 to §4.1.4, §4.2, §4.2.1, §4.2.8,
 §4.3.1, §4.3.2, §4.4.2 to §4.4.4, §4.6.1, §4.6.3, §5.1, §6; RFC 6066 §3;
 RFC 7301 §3.1; RFC 8449 §4; fetched 2026-12-11). The DTLS 1.2 client
-comes in a second pull request.
+follows it (below).
 
 - **API.** `ClientConnection::new(Arc<ClientConfig>, ServerName<'static>,
   now)` (rustls-pki-types' `ServerName`: a DNS name, sent as
@@ -2493,14 +2493,177 @@ comes in a second pull request.
   it costs one retransmission and never stops the client's data (OpenSSL
   issue 34328's case; test `lost_ack_of_the_servers_key_update` and the
   OpenSSL case "lost key update ack").
-- **Not done (later)**: the DTLS 1.2 client (HelloVerifyRequest,
-  extended master secret required, the downgrade sentinel check of RFC
-  8446 §4.1.3, the webrtc-rs servers), resumption and 0-RTT (§2),
+- **Not done (later)**: resumption and 0-RTT (§2),
   post-handshake authentication (§2), connection IDs. Recorded vectors
   of the client against OpenSSL (as `recorded.rs` does for the server)
   are not made: the client's side would need a deterministic provider
   for its key shares and random, and its candidates make every datagram
   of OpenSSL's depend on them; the interop cases run live in CI instead.
+
+**As implemented (M13): the DTLS 1.2 client.** The rules were checked
+against the RFC texts (RFC 6347 §4.1, §4.2.1, §4.2.2, §4.2.4, §4.2.6;
+RFC 5246 §7.2, §7.3, §7.4.1.1, §7.4.1.3, §7.4.1.4, §7.4.2, §7.4.4 to
+§7.4.9; RFC 7627 §3, §5.1, §5.3; RFC 5746 §3.4, §3.6; RFC 8422 §5.1,
+§5.2, §5.4, §5.5, §5.7, §5.10; RFC 8446 §4.1.3, §4.2.1; fetched
+2026-12-11). With the `dtls12` feature (on by default) the client offers
+both versions; `with_versions` and `with_dtls12_cipher_suites`
+(advanced: `DEFAULT_VERSIONS`, `DEFAULT_DTLS12_CIPHER_SUITES`, the
+ECDHE_ECDSA AEAD suites, §2) choose. `ClientConnection::version()` says
+DTLS 1.3 until a DTLS 1.2 server's first flight is taken; `key_update` is
+`Error::Unsupported` on a DTLS 1.2 connection.
+
+- **One ClientHello for both** (RFC 8446 §4.2.1, RFC 6347 §4.2.1):
+  supported_versions lists DTLS 1.3 and 1.2, the cipher suites of both
+  and TLS_EMPTY_RENEGOTIATION_INFO_SCSV (RFC 5746 §3.6: the client never
+  renegotiates), ec_point_formats (uncompressed, RFC 8422 §5.1.2) and
+  extended_master_secret are added. A client with DTLS 1.2 only sends no
+  supported_versions and no key_share, and no hybrid group (TLS 1.3
+  only, §7.4). RFC 8422 §5.1: a server's ECDSA certificate must be on a
+  curve among the client's groups, so a DTLS 1.2 server with a P-256
+  certificate refuses a client whose groups are X25519 alone (ours and
+  OpenSSL do; the defaults have P-256 and P-384).
+- **The hello phase of `Client13` takes the DTLS 1.2 answers**, so the
+  rules for unprotected input above hold for them too (and a ServerHello
+  of either version is a candidate):
+  - a **HelloVerifyRequest** (server_version DTLS 1.0 or 1.2) makes
+    ClientHello2 with its cookie, message_seq 1 (RFC 6347 §4.2.1,
+    §4.2.2). The first is taken at once. Another cookie is taken only
+    after the current ClientHello2 went out twice more on the timer
+    unanswered (three times with a client certificate, below): the
+    ServerHello does not say which ClientHello2 it answers, yet the
+    transcript holds it (§4.2.6), and a server that took the first and
+    lost its flight would see a client switched to a forged cookie fail
+    its Finished. A server that refuses a cookie answers each
+    ClientHello2 with a new HelloVerifyRequest, so its own comes again
+    after the retransmissions. The cookies of our server change with
+    time, so "the same cookie twice" cannot tell the genuine one (tried).
+    A HelloVerifyRequest is refused after a HelloRetryRequest was
+    answered (a DTLS 1.3 server), unless that ClientHello2 went out
+    twice more unanswered: a forged HelloRetryRequest answered before the
+    server's HelloVerifyRequest stalled the handshake otherwise (the
+    simulator's find). A ServerHello does not restart the count (it may
+    be forged: one forged ServerHello per retransmission kept the
+    server's HelloVerifyRequest out, the final re-review);
+  - a **DTLS 1.2 ServerHello** (no supported_versions): legacy_version
+    DTLS 1.2, a DTLS 1.2 suite offered, null compression. **The downgrade
+    sentinel** (RFC 8446 §4.1.3: a TLS 1.3 client "MUST check that the
+    last 8 bytes are not equal" to `DOWNGRD\x01` and abort with
+    illegal_parameter) is checked when the client offered DTLS 1.3 too;
+    the ServerHello is unprotected, so it is refused (the error at the
+    deadline) rather than fatal, and a client with DTLS 1.2 only takes
+    it (our server, and OpenSSL, set it for such a client). The
+    extensions: those the client offered (unsupported_extension
+    otherwise), extended_master_secret **required** (RFC 7627 §5.3:
+    handshake_failure), renegotiation_info empty (RFC 5746 §3.4),
+    ec_point_formats with uncompressed, ALPN one offered name, and
+    supported_groups ignored (not defined there, but webrtc-rs `dtls`
+    sends it);
+  - **the rest of flight 4** (Certificate, ServerKeyExchange,
+    CertificateRequest, ServerHelloDone) is reassembled like the
+    ServerHellos, one copy per message_seq, type and length, in a table
+    of its own (32 copies, 64 KiB; so that a trickle of forged
+    ServerHello pieces cannot push out a Certificate that needs several
+    retransmissions under loss: 22 of 10,000 simulated seeds stalled
+    with a shared table), into whole messages (at most 16 and 64 KiB,
+    one past the acknowledgement delay gives way at random; all counted
+    in `memory_usage`, which did not count them before the review).
+    Each new ServerHello or message tries the flights it completes,
+    newest first, and each retransmission of the server (a copy of a
+    message taken) the flights not tried yet, oldest first, at most once
+    per acknowledgement delay, first those all of whose messages came
+    again (the server resends its whole flight; a forger's copies come
+    again only if it replays them), then the others; 8 signature checks
+    per call (cheap refusals, a message that does not decode, do not
+    count; 64 flights looked at at most), a flight refused is never
+    checked again (1024 remembered). The final re-review starved the
+    server's flight with forged ServerHello, ServerKeyExchange and
+    Certificate triples sent with every datagram of the server's: the
+    oldest-first sweep ranked the server's flight about 40th, at 8 checks
+    per retransmission (3 of 40 probe cases failed); all 40 complete
+    now, with up to 40 triples per datagram. The review had 15 forged
+    ServerHellos and a forged Certificate next to the genuine ServerHello
+    take every check of the newest-first pass, with retransmissions
+    ignored as known copies: the handshake failed at its deadline. Now
+    a forger who does not replay its own forgeries delays the server's
+    flight by one retransmission at most; one who does, by one
+    retransmission per 8 replayed forged flights (each refused once and
+    never again), and a forged message costs at most 8 signature checks (about 40 µs a forged ServerKeyExchange measured). The
+    flights are: a ServerHello at message_seq n, a
+    Certificate at n+1, a ServerKeyExchange at n+2, a
+    CertificateRequest perhaps, a ServerHelloDone. The ServerKeyExchange
+    must use a classical group the client offered, and its signature
+    (`verify_signature` with DTLS 1.2, over both randoms and the
+    parameters, RFC 8422 §5.4) under the Certificate's key picks the
+    server's flight: a blind forger knows neither random. That flight
+    then has its chain verified for the name: past the signature it is
+    not a blind forgery, so a refusal (a wrong name, say) is fatal with
+    its alert, at once rather than at the deadline. A CertificateRequest
+    without `ecdsa_sign(64)` gets an empty Certificate (RFC 8422 §5.5).
+    The first version took the newest ServerHello and one reassembly of
+    the rest; the simulator showed that forged ServerHellos in the gap
+    and forged pieces of another length stalled it;
+  - the taken flight becomes a `Handoff12` and `ClientConnection`
+    swaps in `Client12` (`client12.rs`), which sends **flight 5**
+    (Certificate when asked, ClientKeyExchange, CertificateVerify signing
+    the handshake messages with a key, ChangeCipherSpec, Finished in
+    epoch 1; RFC 7627 §3: the master secret from the session hash
+    through the ClientKeyExchange; `MasterSecret12::extended`) and waits
+    for the server's Finished in epoch 1 (its ChangeCipherSpec is
+    unprotected and ignored), retransmitting the whole flight on the
+    timer or when the server's flight 4 comes again (rate-limited, RFC
+    6347 §4.2.4). `negotiated` and `alpn` are known once the server's
+    Finished verified (the ServerHello's choices are authenticated only
+    by it). Then application data, close_notify, the exporter (RFC
+    5705), a HelloRequest answered with a no_renegotiation warning, and
+    near the AEAD limit a close (no KeyUpdate in DTLS 1.2, §5.8).
+    Application data that comes before the server's Finished is dropped
+    (not taken unauthenticated by the Finished; a server that sends data
+    right after a lost Finished loses it, as with any DTLS 1.2 stack).
+- **Other transcripts.** When the client switched cookies, the earlier
+  ClientHello2s (up to 3) stay possible answers of the ServerHello. Each
+  gives another session hash, master secret and keys (RFC 7627), so
+  flight 5 carries a Finished for each, sealed under its own keys and
+  sealed again at every transmission (a server that took one opens it;
+  the others fail to deprotect and are dropped, RFC 6347 §4.1.2.7). The
+  server's Finished then opens under the keys of its transcript, which
+  becomes the connection's (`Stats::transcript_switches`), and flight 5
+  is made again with its Finished (the review: a retransmission after
+  the switch sealed the other transcript's verify_data). Not with a
+  client certificate: the CertificateVerify is unprotected and signs one
+  transcript, so the client waits longer before it switches cookies.
+- *Residual risk* (the simulator, 10,000 seeds, a third of them DTLS 1.2
+  servers, half of those with forgeries: forged HelloVerifyRequests,
+  DTLS 1.2 ServerHellos and pieces of the rest of flight 4, random or
+  timed behind the server's ServerHello datagrams, and half of the
+  forging ones the trickle of ServerHello pieces): after the reviews'
+  changes none of about 3,300 DTLS 1.2 seeds fails (before them 5, all
+  with forgeries and 50 % loss). What could remain is a forged
+  HelloVerifyRequest under heavy loss:
+  the client switches to the forged cookie after its retransmissions
+  went unanswered, the server refuses it with a new HelloVerifyRequest,
+  the client takes that one too, and our server, which had taken an
+  earlier ClientHello2 of this random, starts a new association for the
+  new cookie (§7 "As implemented (M10)") whose flight the client, past
+  its handoff, no longer takes. Without forgeries none fails. A DTLS 1.2
+  server answers a hello in fragments (the hybrid share of the default
+  client) only from a retransmission that arrives whole
+  (`DropReason::RetryBuffered`): at an MTU of 300 and 30 % loss that
+  rarely happens, so the simulator caps the loss of those cases at 10 %
+  (the default MTU of 1200 needs two fragments). OpenSSL's `s_server
+  -listen` takes a ClientHello in one datagram only: a client for such
+  a server sets `with_key_shares(&[X25519])` (the hybrid share then
+  comes after a HelloRetryRequest from a DTLS 1.3 server) or DTLS 1.2
+  alone.
+- **Interoperability**: OpenSSL 4.1.1 `s_server -dtls1_2` (with
+  `-listen` for its HelloVerifyRequest, each suite, P-256, P-384 and
+  Ed25519 keys, ALPN, a client certificate, MTU 300, lost datagrams, the
+  name check) and `-dtls` (both versions: the client with both gets DTLS
+  1.3, the client with DTLS 1.2 only gets DTLS 1.2 and the sentinel);
+  dimpl 0.9 `Dtls::new_12` and `new_auto`; webrtc-rs `dtls` 0.17 as the
+  server (P-256 and Ed25519 keys, client certificates, lost datagrams,
+  the exporter). OpenSSL signs with ECDSA-SHA256 under its P-384 key in
+  DTLS 1.2 (TLS 1.2 does not tie the hash to the curve). webrtc-rs sends
+  supported_groups in its ServerHello (found here, tolerated).
 
 ### 3.13 `dtls13` (facade)
 
@@ -2511,7 +2674,7 @@ crate directly.
 | Feature | Default | Turns on |
 |---|---|---|
 | `server` | yes | `dtls13::server` (Acceptor, ServerConfig, ServerConnection) |
-| `client` | no | `dtls13::client` (M13: the DTLS 1.3 client) |
+| `client` | no | `dtls13::client` (M13: the DTLS 1.3 client, and with `dtls12` the DTLS 1.2 client) |
 | `dtls12` | yes | DTLS 1.2 support in the state machines |
 | `mlkem` | yes | the hybrid groups (X25519MLKEM768 first) |
 | `aws-lc-rs` | yes | the default crypto provider |
@@ -3029,6 +3192,7 @@ and `memory_usage()` reports the sum. Defaults (to tune with measurements):
 | Outgoing flight | Shared `Arc` for the Certificate message; per-connection bytes only for ServerHello, EncryptedExtensions, CertificateVerify, Finished (about 1.5 KB with a hybrid share) | |
 | ACK tracker | 64 record numbers | ACKs are best effort (RFC 9147 §7) |
 | Epochs kept for reading | 3 (previous, in use, next; M5, §3.7) | RFC 9147 §8 requires keeping pre-update keys until the new ones are used; the next epoch's keys are installed when the peer's KeyUpdate arrives |
+| Client before the server's keys are confirmed (M13) | `ClientConnection::memory_usage` counts all of it: the server's epoch-0 messages in reassembly (32, 64 KiB in all), 16 ServerHello candidates (a trial read layer each), 16 HelloRetryRequests with their ClientHello2s, 16 KiB of kept protected records; with DTLS 1.2 also 16 ServerHello candidates and 16 whole messages of flight 4 (64 KiB in all), the flights already ruled out (1024) and the earlier ClientHello2s (3). The fuzz target checks under 256 KiB | Unprotected input is never fatal, so what it may leave is bounded instead (§3.12, "As implemented (M13)") |
 
 Targets: under 32 KiB per connection at the peak of a handshake with default
 limits, under 4 KiB once established (keys, two replay windows, counters). A
@@ -4038,7 +4202,7 @@ Uses:
   (1 - loss)^k per transmission).
 
 - As done in M13: `client_simulation.rs`, 300 seeds (`SIM_CLIENT_SEEDS`;
-  10,000 run locally, 5 fail, all of the residual risk of §3.12 "As
+  10,000 run locally, 4 or 5 fail (runs differ: the client draws real random), all DTLS 1.3, all of the residual risk of §3.12 "As
   implemented (M13)"): the library's client against the library's server
   with the losses, duplication, jitter, MTUs and path MTU changes above,
   hybrid and classical hellos, KeyUpdates both ways in a third of the
@@ -4046,7 +4210,10 @@ Uses:
   and HelloRetryRequests of the forger's own, whole or in pieces; half
   the forging seeds with the adaptive forger (added after the review of
   the M13 pull request), and half of them with a steady trickle of
-  ServerHello pieces of new lengths (after the re-review).
+  ServerHello pieces of new lengths (after the re-review). A third of
+  the seeds have a DTLS 1.2-only server, whose forger also sends
+  HelloVerifyRequests, DTLS 1.2 ServerHellos and pieces of the rest of
+  flight 4 (§3.12 "As implemented (M13): the DTLS 1.2 client").
 
 ### 9.3 Fuzzing (cargo-fuzz)
 
@@ -4069,7 +4236,7 @@ captures:
 | `acceptor_pool` | M10: sequences of ClientHello fragments (pieces of the test client's genuine hybrid ClientHello1 and ClientHello2 cut anywhere, arbitrary fragments, arbitrary records after a ClientHello header) from four addresses with time passing, into a small pool: the byte bound and the per-address count after every step, the replies to an address within three times all it sent, one unprotected record each, a connection only for the genuine address, an empty pool after the lifetime |
 | `server_handshake` | A structured sequence of datagrams and timer events into a `ServerConnection`, starting from a valid validated ClientHello, with the client side's keys known so the fuzzer can produce encrypted records. M8: the test client's genuine, replayed and masked datagrams, protected records of any handshake payload and content type, arbitrary bytes, KeyUpdates on either side, time and application data; datagrams within the MTU, memory bounded, an alert sent at most once |
 | `server12_handshake` | M11: the same for a DTLS 1.2 connection, from a genuine validated ClientHello2 of the DTLS 1.2 test client: its genuine flights, forged unprotected records of every kind (handshake fragments of any type, message_seq, length and offset; ChangeCipherSpec; alerts), the genuine flights with chosen fragments withheld (lost, or replayed later), changed and replayed datagrams, protected records of any content type, application data and time; half the runs with a client certificate. Also checked: a failure only ever follows a protected record the fuzzer made, the passing of time or a client that failed itself (nothing unprotected ends the connection, review of PR #17). 1,000,000 runs locally (without ASan) |
-| `client_handshake` | M13: a `ClientConnection` against the library's server, from the start: the server's genuine datagrams delivered, lost, replayed or changed, forged unprotected records of every kind (ServerHello and HelloRetryRequest pieces with the fuzzer's bytes at message_seq 0 and 1, fragments of any type, alerts, ACKs), arbitrary datagrams, data, KeyUpdates on both sides, close and time. Checked: datagrams within the MTU, memory bounded, and the client fails only when time passes or after the server failed (nothing unprotected ends it); nothing is taken after a failure. 2.5 million runs locally (without ASan), no failure |
+| `client_handshake` | M13: a `ClientConnection` against the library's server, from the start: the server's genuine datagrams delivered, lost, replayed or changed, forged unprotected records of every kind (ServerHello and HelloRetryRequest pieces with the fuzzer's bytes at message_seq 0 and 1, fragments of any type, alerts, ACKs), arbitrary datagrams, data, KeyUpdates on both sides, close and time. Checked: datagrams within the MTU, memory bounded, and the client fails only when time passes or after the server failed (nothing unprotected ends it); nothing is taken after a failure. With the input prefix `12` the server has DTLS 1.2 only (the client's DTLS 1.2 path; forged fragments may then be any message of flight 4 up to message_seq 5, and a changed genuine flight may end the handshake with a certificate error, a flight whose ServerKeyExchange verifies not being a blind forgery). 2.5 million runs locally for DTLS 1.3, then 1 million with the DTLS 1.2 seeds (without ASan), no failure |
 | `cert_parse` | Arbitrary bytes into dtls13-cert's DER reader and, as a one-certificate chain, into `CertifiedKey::new` with a fixed key: what is read lies inside the input, only the key's own certificate is accepted (M7) |
 | `cert_verify` | Arbitrary client chains and CertificateVerify signatures into `WebPkiClientVerifier` with the test PKI: only the valid fixtures are accepted, a signature only under a scheme that fits the key (M7) |
 
@@ -4349,6 +4516,31 @@ candidates of §3.12 "As implemented (M13)"; the review of the pull
 request found their eviction steerable and the reordered flight lost,
 which led to the rules there now.
 
+**As done in M13 (the DTLS 1.2 client).** OpenSSL 4.1.1's `s_server
+-dtls1_2` and `-dtls` (`tests/openssl_client.rs`, 8 more tests, 20
+cases): the default client (both versions, its hybrid ClientHello in two
+fragments) and a DTLS 1.2-only one, `-listen` (DTLSv1_listen's
+HelloVerifyRequest; it takes a ClientHello in one datagram only, so the
+client there has a classical first share or DTLS 1.2 only), the three
+suites, P-256, P-384 (OpenSSL signs with ECDSA-SHA256) and Ed25519 keys,
+ALPN, a client certificate required, MTUs of 300, lost datagrams both
+ways, the name check, and a server with both versions (DTLS 1.3 for the
+client with both, DTLS 1.2 and the downgrade sentinel, taken, for the
+client with DTLS 1.2 only). dimpl 0.9 `Dtls::new_12` and `new_auto`
+(`interop/tests/dimpl_server12.rs`, 8 tests): its HelloVerifyRequest,
+the three suites, a P-384 key, a client certificate, MTU 300, the first
+ClientHello, the first ServerHello, flight 5 and flight 6 lost, 20 %
+random loss over 30 seeds, the version choice of `new_auto`. webrtc-rs
+`dtls` 0.17 as the server (`interop/tests/webrtc_server.rs`, 4 tests,
+over UDP): the default and a DTLS 1.2-only client, P-256 and Ed25519
+keys, P-256 and Ed25519 client certificates it requires, six single
+lost datagrams, the DTLS-SRTP exporter compared. Found: webrtc-rs sends
+supported_groups in its DTLS 1.2 ServerHello (not defined there, RFC
+8422 §5.2); the client ignores it now. dimpl's server sends application
+data right after its last flight, which a DTLS 1.2 client drops when
+that flight is lost (the harness sends its greeting again on the
+client's first data). Nothing else of ours failed against the peers.
+
 ### 9.6 State-machine learning and protocol fuzzers (later)
 
 DTLS-Fuzzer and model learning (as in the published DTLS state machine
@@ -4409,8 +4601,8 @@ Each step is one pull request (or a few small ones), with its tests.
 12. **M12 rproxy integration.** Replace `dtls` 0.17 in rproxy-api's DTLS
     termination (in rproxy's repository); close rproxy #383.
 13. **M13 client side** (1.3 then 1.2) for re-encryption towards backends;
-    rproxy's upstream DTLS. (DTLS 1.3 done: §3.12, "As implemented
-    (M13)"; §3.11; §9.5. DTLS 1.2 next.)
+    rproxy's upstream DTLS. (DTLS 1.3 and DTLS 1.2 done: §3.12, "As
+    implemented (M13)"; §3.11; §9.5.)
 14. **M14 hardening.** Coverage threshold, long fuzzing, wolfSSL interop,
     state-machine learning tools, first crates.io release.
 15. **Later.** Connection IDs; SecP256r1MLKEM768 and SecP384r1MLKEM1024;

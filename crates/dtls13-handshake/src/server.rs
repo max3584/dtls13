@@ -147,6 +147,12 @@ pub struct Stats {
     pub flight_restarts: u64,
     /// Client: HelloRetryRequests taken (RFC 8446 §4.1.4).
     pub hello_retry_requests: u64,
+    /// Client: HelloVerifyRequests taken (RFC 6347 §4.2.1).
+    pub hello_verify_requests: u64,
+    /// DTLS 1.2 client: the server's Finished opened under the transcript
+    /// of an earlier ClientHello2 (docs/DESIGN.md §3.12, "As implemented
+    /// (M13)").
+    pub transcript_switches: u64,
 }
 
 /// Decrypted application data of one datagram, in place in the caller's
