@@ -1102,13 +1102,250 @@ fn a_flood_of_forged_hellos_stays_bounded() {
         peak = peak.max(r.client.conn.memory_usage());
         assert!(!r.client.is_failed());
     }
-    // 4 HelloRetryRequests and 4 ServerHellos with their states, 8
+    // 4 HelloRetryRequests, 16 candidates (a trial layer each), 8
     // messages in reassembly (each at most the 4 KiB ServerHello limit)
+    // and 16 KiB of kept records
     assert!(peak < 96 * 1024, "{peak}");
-    // the genuine ServerHello still wins: a forged HelloRetryRequest was
-    // answered, so the server's ServerHello to ClientHello1 is only a
-    // candidate; its flight deprotects under its keys and picks it
+    // the genuine ServerHello still wins once the burst is older than a
+    // quarter of the retransmission timer (entries that young are never
+    // evicted, so at the burst's own instant the table refuses newcomers):
+    // a forged HelloRetryRequest was answered, so the server's ServerHello
+    // to ClientHello1 is only a candidate; its flight deprotects under its
+    // keys and picks it
+    r.now += Duration::from_millis(300);
     let d = r.server.answer(&ch, &mut |_| {});
     r.deliver(d);
     assert!(r.client.complete(), "{}", r.client.describe());
+}
+
+// ---------------------------------------------- the review's probes (#20)
+
+/// Splits the unprotected handshake message of a datagram into two
+/// fragments, each in a datagram of its own.
+fn split_in_two(d: &[u8], record_seq: u64) -> (Vec<u8>, Vec<u8>) {
+    let (_, _, _, frag) = plain_records(d)
+        .into_iter()
+        .find(|(ct, ..)| *ct == ContentType::HANDSHAKE)
+        .unwrap();
+    let f = dtls13_codec::handshake_fragments(&frag)
+        .next()
+        .unwrap()
+        .unwrap();
+    let cut = f.fragment.len() / 2;
+    let piece = |off: usize, bytes: &[u8], rseq: u64| {
+        let p = HandshakeFragment {
+            msg_type: f.msg_type,
+            length: f.length,
+            message_seq: f.message_seq,
+            fragment_offset: off as u32,
+            fragment: bytes,
+        }
+        .encode_to_vec()
+        .unwrap();
+        let mut out = vec![0u8; p.len() + 32];
+        let n = plaintext(ContentType::HANDSHAKE, rseq, &p, &mut out);
+        out.truncate(n);
+        out
+    };
+    (
+        piece(0, &f.fragment[..cut], record_seq),
+        piece(cut, &f.fragment[cut..], record_seq + 1),
+    )
+}
+
+fn forged_sh_datagram(seq: u16, rseq: u64) -> Vec<u8> {
+    plain_message(
+        HandshakeType::SERVER_HELLO,
+        seq,
+        rseq,
+        &forged_server_hello(),
+    )
+}
+
+#[test]
+fn replayed_forgeries_do_not_buy_a_place() {
+    // four forged ServerHellos, each sent three times (copies counted as
+    // sightings once steered the eviction), then the genuine ServerHello,
+    // one fresh forgery in the gap, then the rest of the flight
+    let mut r = Run::new(script());
+    let ch = r.hello();
+    let forged: Vec<Vec<u8>> = (0..4).map(|i| forged_sh_datagram(0, 100 + i)).collect();
+    for _ in 0..3 {
+        r.deliver(forged.clone());
+    }
+    r.now += Duration::from_millis(300);
+    let d = r.server.answer(&ch, &mut |_| {});
+    r.deliver(vec![d[0].clone()]);
+    r.deliver(vec![forged_sh_datagram(0, 200)]);
+    r.deliver(d[1..].to_vec());
+    assert!(r.client.complete(), "{}", r.client.describe());
+}
+
+#[test]
+fn a_burst_of_forgeries_in_the_gap() {
+    // the genuine ServerHello, then four (and forty) forgeries before its
+    // next record: four never remove it (the table holds sixteen)
+    for n in [4u64, 40] {
+        let mut r = Run::new(script());
+        let ch = r.hello();
+        let d = r.server.answer(&ch, &mut |_| {});
+        r.deliver(vec![d[0].clone()]);
+        for i in 0..n {
+            r.deliver(vec![forged_sh_datagram(0, 300 + i)]);
+        }
+        r.deliver(d[1..].to_vec());
+        if n >= 16 {
+            // a burst longer than the table may have removed the genuine
+            // ServerHello (each forgery removes one candidate at random);
+            // its records are kept, so the server's retransmitted
+            // ServerHello completes the handshake at once
+            if !r.client.complete() {
+                r.deliver(vec![d[0].clone()]);
+            }
+        }
+        assert!(r.client.complete(), "{n}: {}", r.client.describe());
+    }
+}
+
+#[test]
+fn the_genuine_server_hello_after_an_answered_forged_hello_retry_request() {
+    // a forged HelloRetryRequest is answered (the flight is its
+    // ClientHello2), so the genuine ServerHello to ClientHello1 does not
+    // answer the flight; forgeries in the gap must not push it out
+    let mut r = Run::new(script());
+    let ch = r.hello();
+    let hrr = server_hello(
+        ProtocolVersion::DTLS1_2,
+        CipherSuite::TLS_AES_128_GCM_SHA256,
+        dtls13_codec::HELLO_RETRY_REQUEST_RANDOM,
+        &[
+            Extension::SelectedVersion(ProtocolVersion::DTLS1_3),
+            Extension::Cookie(&[0xee; 16]),
+        ],
+    );
+    r.deliver(vec![plain_message(HandshakeType::SERVER_HELLO, 0, 0, &hrr)]);
+    r.client_out();
+    for i in 0..3 {
+        r.deliver(vec![forged_sh_datagram(1, 10 + i)]);
+    }
+    r.now += Duration::from_millis(300);
+    let d = r.server.answer(&ch, &mut |_| {});
+    r.deliver(vec![d[0].clone()]);
+    for i in 0..8 {
+        r.deliver(vec![forged_sh_datagram(i % 2, 20 + u64::from(i))]);
+    }
+    r.deliver(d[1..].to_vec());
+    assert!(r.client.complete(), "{}", r.client.describe());
+}
+
+#[test]
+fn large_forged_pieces_do_not_push_out_a_genuine_reassembly() {
+    // the genuine ServerHello in two pieces; between them eight forged
+    // pieces of other (larger) lengths, which once evicted the genuine
+    // reassembly (the fewest bytes gave way)
+    let mut r = Run::new(script());
+    let ch = r.hello();
+    let d = r.server.answer(&ch, &mut |_| {});
+    let (first, second) = split_in_two(&d[0], 40);
+    r.deliver(vec![first]);
+    for i in 0..8u32 {
+        let body = vec![0x5a; 200];
+        let f = HandshakeFragment {
+            msg_type: HandshakeType::SERVER_HELLO,
+            length: 3000 + i,
+            message_seq: 0,
+            fragment_offset: 0,
+            fragment: &body,
+        }
+        .encode_to_vec()
+        .unwrap();
+        let mut out = vec![0u8; f.len() + 32];
+        let n = plaintext(ContentType::HANDSHAKE, 50 + u64::from(i), &f, &mut out);
+        out.truncate(n);
+        r.deliver(vec![out]);
+    }
+    r.deliver(vec![second]);
+    r.deliver(d[1..].to_vec());
+    assert!(r.client.complete(), "{}", r.client.describe());
+}
+
+#[test]
+fn records_before_their_server_hello_are_kept() {
+    // the server's flight reordered: its protected records arrive before
+    // the ServerHello; they are kept and taken once it comes (before, they
+    // were dropped and only the server's retransmission completed it)
+    let mut r = Run::new(script());
+    let ch = r.hello();
+    let d = r.server.answer(&ch, &mut |_| {});
+    r.deliver(d[1..].to_vec());
+    assert!(!r.client.complete());
+    r.deliver(vec![d[0].clone()]);
+    assert!(r.client.complete(), "{}", r.client.describe());
+    // the same with the ServerHello in two pieces around them
+    let mut r = Run::new(script());
+    let ch = r.hello();
+    let d = r.server.answer(&ch, &mut |_| {});
+    let (first, second) = split_in_two(&d[0], 40);
+    r.deliver(vec![first]);
+    r.deliver(d[1..].to_vec());
+    r.deliver(vec![second]);
+    assert!(r.client.complete(), "{}", r.client.describe());
+}
+
+#[test]
+fn certificate_entry_extensions_not_offered() {
+    // RFC 8446 §4.4.2: a CertificateEntry extension must answer one of the
+    // client's (it offers none)
+    expect_fatal(
+        script(),
+        &mut |o| {
+            if o.msg_type == HandshakeType::CERTIFICATE {
+                // the first entry's extensions: an unknown one
+                let mut c = dtls13_codec::Certificate::decode_exact(&o.body)
+                    .unwrap()
+                    .certificate_list
+                    .iter()
+                    .map(|e| e.cert_data.to_vec())
+                    .collect::<Vec<_>>();
+                let first = c.remove(0);
+                let mut list = Vec::new();
+                list.extend(&(first.len() as u32).to_be_bytes()[1..]);
+                list.extend(&first);
+                list.extend([0, 4, 0x12, 0x34, 0, 0]);
+                for rest in c {
+                    list.extend(&(rest.len() as u32).to_be_bytes()[1..]);
+                    list.extend(&rest);
+                    list.extend([0, 0]);
+                }
+                let mut body = vec![0];
+                body.extend(&(list.len() as u32).to_be_bytes()[1..]);
+                body.extend(list);
+                o.body = body;
+            }
+        },
+        AlertDescription::UNSUPPORTED_EXTENSION,
+    );
+}
+
+#[test]
+fn a_failed_handshake_agreed_on_nothing() {
+    let mut s = script();
+    s.ee = vec![(16, vec![0, 2, 1, b'a'])];
+    let config = Arc::new(
+        real_builder()
+            .with_mtu(4000)
+            .with_groups(&[NamedGroup::X25519])
+            .with_alpn_protocols(vec![b"a".to_vec()])
+            .build()
+            .unwrap(),
+    );
+    let mut r = Run::with_config(s, config);
+    r.answer(&mut |o| {
+        if o.msg_type == HandshakeType::FINISHED {
+            o.body[0] ^= 1;
+        }
+    });
+    assert!(r.client.is_failed());
+    assert_eq!(r.client.conn.negotiated(), None);
+    assert_eq!(r.client.conn.alpn(), None);
 }

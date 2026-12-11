@@ -20,8 +20,11 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   record_size_limit; KeyUpdates both ways; the exporter; close. What the
   server sends before its keys are in use is never fatal: alerts and
   ACKs are ignored, every HelloRetryRequest and ServerHello is a
-  candidate until a protected record picks one (docs/DESIGN.md §3.12, "As
-  implemented (M13)"). The final flight is retransmitted until an ACK or
+  candidate (16 at most, cheap: a trial read layer each; one key
+  agreement per ServerHello) until a protected record picks one;
+  records that no candidate opens yet are kept and tried again when one
+  is added; a full table gives way at random, not by anything the peer
+  can count up (docs/DESIGN.md §3.12, "As implemented (M13)"). The final flight is retransmitted until an ACK or
   a post-handshake message of the server acknowledges it; data may go
   from `Event::HandshakeComplete` on.
 - `Stats::hello_retry_requests`; `Stats::flight_restarts` also counts the

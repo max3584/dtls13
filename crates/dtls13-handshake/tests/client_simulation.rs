@@ -6,8 +6,10 @@
 //! HelloRetryRequests of its own (whole or in fragments), handshake
 //! fragments of every type, alerts, ACKs and garbage. None of them may end
 //! or stall the handshake (docs/DESIGN.md §3.12, "As implemented (M13)").
-//! Every run completes and echoes data; a share of them also updates keys
-//! both ways under loss.
+//! Half the forging seeds have an adaptive forger, which times its forged
+//! ServerHellos and HelloRetryRequests around each genuine one (racing it
+//! and filling the gap before its next records). Every run completes and
+//! echoes data; a share of them also updates keys both ways under loss.
 //!
 //! `SIM_SEED=<n>` runs one seed, `SIM_CLIENT_SEEDS=<n>` sets how many
 //! (default 300).
@@ -37,6 +39,8 @@ struct Scenario {
     jitter: Duration,
     mtu_changes: bool,
     forge: bool,
+    /// The forger reacts to the timing of the genuine datagrams.
+    adaptive: bool,
     mtu: usize,
     hybrid: bool,
     key_updates: bool,
@@ -59,6 +63,7 @@ impl Scenario {
             jitter: Duration::from_millis([0, 20, 300][r.below(3) as usize]),
             mtu_changes: r.chance(0.3),
             forge: r.chance(0.5),
+            adaptive: r.chance(0.5),
             mtu,
             hybrid,
             key_updates: r.chance(0.3),
@@ -272,6 +277,63 @@ fn forgeries(
     out
 }
 
+/// Whether an epoch-0 handshake datagram carries a ClientHello piece, and
+/// a ServerHello or HelloRetryRequest piece.
+fn hello_kinds(d: &[u8]) -> (bool, bool) {
+    let mut kinds = (false, false);
+    for (ct, epoch, _, frag) in plain_records(d) {
+        if ct != ContentType::HANDSHAKE || epoch != 0 {
+            continue;
+        }
+        for f in dtls13_codec::handshake_fragments(&frag).flatten() {
+            if f.msg_type == HandshakeType::CLIENT_HELLO {
+                kinds.0 = true;
+            }
+            if f.msg_type == HandshakeType::SERVER_HELLO {
+                kinds.1 = true;
+            }
+        }
+    }
+    kinds
+}
+
+/// A forger that sees when the genuine datagrams go (not what they hold:
+/// it knows neither the key shares nor any key) and answers at once.
+/// Behind every datagram of the server's that carries a ServerHello or
+/// HelloRetryRequest piece it sends one to six forged ServerHellos and
+/// HelloRetryRequests (whole, at message_seq 0 and 1, of the hybrid and
+/// classical groups) timed from just before it to just after it: they
+/// skip the link's 10 ms, so some race ahead of the genuine message and
+/// some fall into the gap before its next records. On top, the random
+/// forgeries of [`forgeries`].
+fn adaptive_forgeries(
+    rng: &mut Rng,
+    at: Duration,
+    from: usize,
+    to: usize,
+    d: &[u8],
+) -> Vec<(Duration, Vec<u8>)> {
+    let mut out = forgeries(rng, at, from, to, d);
+    if to == CLIENT && hello_kinds(d).1 {
+        for _ in 0..rng.range_inclusive(1, 6) {
+            let hello = forged_hello(rng);
+            let seq = rng.below(2) as u16;
+            out.push((
+                Duration::from_micros(rng.below(12_000)),
+                record(
+                    HandshakeType::SERVER_HELLO,
+                    seq,
+                    hello.len() as u32,
+                    0,
+                    &hello,
+                    rng.below(50),
+                ),
+            ));
+        }
+    }
+    out
+}
+
 fn run_seed(seed: u64) -> Result<Duration, String> {
     let sc = Scenario::from_seed(seed);
     let mut sim = Sim::with_unix_start(seed, 2, NOW_UNIX);
@@ -287,7 +349,9 @@ fn run_seed(seed: u64) -> Result<Duration, String> {
             .with_mtu_change(Duration::from_secs(3), Some(900));
     }
     sim.set_links(SERVER, CLIENT, link);
-    if sc.forge {
+    if sc.forge && sc.adaptive {
+        sim.set_interceptor(Box::new(adaptive_forgeries));
+    } else if sc.forge {
         sim.set_interceptor(Box::new(forgeries));
     }
     let mut server = server(&sim, sc.mtu);

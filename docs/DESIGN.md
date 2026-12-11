@@ -2297,25 +2297,34 @@ comes in a second pull request.
   - **every HelloRetryRequest and ServerHello is a candidate.** The
     server's epoch-0 messages are reassembled apart (up to 8 at once, by
     `message_seq`, type and length; a whole message is taken as it is,
-    so a forged whole copy cannot spoil the pieces of a genuine one; the
-    one with the fewest bytes gives way, as in the pool). Each distinct
-    HelloRetryRequest (at message_seq 0) is kept with its ClientHello2,
-    and each distinct ServerHello (at message_seq 0, answering
-    ClientHello1, or at 1, answering any ClientHello2 it is consistent
-    with: the suite and the requested group, RFC 8446 §4.1.4, §4.2.8)
-    becomes a candidate with its own key exchange (the key pairs are
-    kept: `KxPending::agree` does not consume them), transcript, key
-    schedule and record layer; at most 4 of each. A candidate that
+    so a forged whole copy cannot spoil the pieces of a genuine one).
+    Each distinct HelloRetryRequest (at message_seq 0) is kept with its
+    ClientHello2 (at most 4), and each distinct ServerHello (at
+    message_seq 0, answering ClientHello1, or at 1, answering any
+    ClientHello2 it is consistent with: the suite and the requested
+    group, RFC 8446 §4.1.4, §4.2.8) becomes a candidate (at most 16). Its
+    share is completed once (`KxPending::agree`, which keeps the key
+    pair; one ML-KEM decapsulation per hybrid ServerHello), its key
+    schedule run, and only a record layer with the server's handshake
+    read keys kept (a few hundred bytes); the candidate that wins is
+    derived again in full from its ServerHello and a copy of the
+    HelloRetryRequest it answers. A candidate that
     breaks a rule is **refused**: no alert, the client waits for
     another copy (RFC 9147 §4.5.2 drops invalid input; a refusal is the
     error if the handshake gives up). A copy with the bytes of one taken
     is a retransmission (a rate-limited resend of our flight);
   - **the first protected record that deprotects picks the candidate.**
-    Before then the record layer has no keys, so a record of epoch 2 is
-    tried with each candidate's server handshake keys on a copy; the
-    first whose keys open it is the server's (its sender knew our key
+    Before then the record layer has no keys, so a record of epoch 2
+    (by the low epoch bits of its unified header) is tried with each
+    candidate's trial layer on a copy; the first whose keys open it is
+    the server's (its sender knew our key
     share, so it saw our ClientHello: beyond a blind forger), and its
-    state becomes the connection's. The ClientHello flight is
+    state becomes the connection's. A record that no candidate opens is
+    kept (16 records, 16 KiB at most, the oldest give way) and tried
+    again whenever a candidate is added, so a flight whose records come
+    before its ServerHello (reordering, or a ServerHello still in
+    pieces) is not lost (review of the M13 pull request: it was dropped
+    until the server's retransmission). The ClientHello flight is
     acknowledged then (RFC 9147 §7.2), not at the ServerHello: a forged
     ServerHello must not stop our retransmissions. From then on nothing
     unprotected is looked at but as a hint that the server retransmitted
@@ -2342,11 +2351,26 @@ comes in a second pull request.
     fallback to ClientHello1 after a few unanswered ClientHello2
     retransmissions, without an alert, was tried and made things worse
     (the same churn with our server); it is not done.
-  - Eviction under a flood: a candidate that does not answer the
-    ClientHello in the flight goes first, then the least seen (a genuine
-    message comes again with every retransmission of the server, a blind
-    forger's do not), then the oldest; among HelloRetryRequests, never
-    the one answered.
+  - **Eviction is not steerable by what the peer can count up.** The
+    first version evicted the candidate that did not answer the flight,
+    then the least seen, then the oldest, and the reassembly with the
+    fewest bytes: the review showed that a blind forger steered all of
+    it (copies sent three times raised their sightings; after an
+    answered forged HelloRetryRequest the genuine ServerHello to
+    ClientHello1 went first; eight large forged pieces pushed out a
+    genuine ServerHello in pieces), and probes stalled the handshake in
+    WaitServerHello. Now, in a full table, one entry older than a
+    quarter of the retransmission timer (250 ms at first) gives way, at
+    random; when all are younger, among candidates and
+    HelloRetryRequests (never the one answered) one at random as well,
+    so forgeries that race ahead of the genuine ServerHello cannot keep
+    it out and a burst behind it removes it only by chance (one in
+    sixteen per forgery); among reassemblies the newcomer is not taken,
+    so a message in pieces in progress is kept.
+  - A handshake that ends before it completed reports no `negotiated`
+    and no `alpn` (they are set as the server's messages come). A
+    CertificateEntry extension of the server is unsupported_extension:
+    the client offers none (RFC 8446 §4.4.2, §4.2).
   - *Residual risk*, as for every unprotected flight (§3.8 "As
     implemented (M6)", §7 "As implemented (M10)"): a forged piece of the
     exact length of a genuine fragmented ServerHello that fills a missing
@@ -2355,14 +2379,30 @@ comes in a second pull request.
     wins the race against the genuine one, when every genuine reply to
     ClientHello1 is lost and the server's refusal of the forged cookie
     never arrives, stalls the handshake until its deadline. A forger who
-    floods HelloRetryRequests fast enough to win the race after every
-    ClientHello1 does too. The simulator measures it: with its forger
-    (40 % of datagrams trigger one to three forgeries, a third of them
-    ServerHellos and HelloRetryRequests towards the client) 10,000 seeds
-    fail 9 times, all with hybrid hellos in up to six fragments and 30 %
-    loss or more; without forgeries none fails. Everything such a forger
-    can do it can also do by forging the server's alerts or flooding the
-    path; an on-path attacker can always drop datagrams.
+    sends forgeries without pause can keep the tables full: each forgery
+    behind the genuine ServerHello removes it with probability 1/16, so
+    a burst long enough between the ServerHello and its next records
+    removes it, and then only a retransmission of the server brings it
+    back (its records are kept and confirm it at once). The simulator
+    measures it, 10,000 seeds, half of them with forgeries: with the
+    random forger (40 % of datagrams trigger one to three forgeries,
+    a third of them ServerHellos and HelloRetryRequests towards the
+    client) 1 of about 2,500 seeds fails (hybrid, 50 % loss); with the
+    adaptive forger (it sees when the server's datagrams with a
+    ServerHello go, not what they hold, and sends one to six forged
+    ServerHellos and HelloRetryRequests timed from just before each to
+    12 ms after it, on top of the random ones) 15 of about 2,500 fail,
+    all with hybrid hellos at an MTU of 300 (the ServerHello in about
+    five datagrams, each followed by a burst) and 10 % loss or more;
+    without forgeries none fails. Before the review's changes the
+    adaptive forger stalled about 40 % of its seeds. This client ignores
+    unprotected alerts, so forged alerts change nothing; what such a
+    forger achieves is a delay up to the handshake deadline, never a
+    failed handshake with an alert. An on-path attacker that can read
+    the ClientHello knows our key share and can make a ServerHello and
+    records that pick its candidate; the handshake then fails at the
+    server's CertificateVerify (it cannot sign with the server's key):
+    as with any TLS, an attacker on the path can always disrupt.
 - **The rest of the handshake** (RFC 8446 §4.3, §4.4): EncryptedExtensions
   may carry only server_name (empty), ALPN (exactly one name the client
   offered, RFC 7301 §3.1), record_size_limit (then the server's limit
@@ -3959,12 +3999,14 @@ Uses:
   (1 - loss)^k per transmission).
 
 - As done in M13: `client_simulation.rs`, 300 seeds (`SIM_CLIENT_SEEDS`;
-  10,000 run locally, 9 fail, all of the residual risk of §3.12 "As
+  10,000 run locally, 16 fail, all of the residual risk of §3.12 "As
   implemented (M13)"): the library's client against the library's server
   with the losses, duplication, jitter, MTUs and path MTU changes above,
   hybrid and classical hellos, KeyUpdates both ways in a third of the
   seeds, and forgeries both ways in half of them, among them ServerHellos
-  and HelloRetryRequests of the forger's own, whole or in pieces.
+  and HelloRetryRequests of the forger's own, whole or in pieces; half
+  the forging seeds with the adaptive forger (added after the review of
+  the M13 pull request).
 
 ### 9.3 Fuzzing (cargo-fuzz)
 
@@ -4263,7 +4305,9 @@ after the final flight (a test's mistake, now documented on `send`); no
 new issue of either peer was found. Our simulator found the weaknesses
 of the first designs of the provisional epoch-0 handling ("newest copy
 wins", then "answer every HelloRetryRequest"), which led to the
-candidates of §3.12 "As implemented (M13)".
+candidates of §3.12 "As implemented (M13)"; the review of the pull
+request found their eviction steerable and the reordered flight lost,
+which led to the rules there now.
 
 ### 9.6 State-machine learning and protocol fuzzers (later)
 

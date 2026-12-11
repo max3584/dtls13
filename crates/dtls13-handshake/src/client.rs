@@ -87,9 +87,6 @@ struct Taken {
     msg_type: HandshakeType,
     message_seq: u16,
     body: Vec<u8>,
-    /// Times a copy came: the server retransmits its messages, a forger
-    /// that does not see them sends new ones.
-    seen: u32,
 }
 
 impl Taken {
@@ -109,16 +106,57 @@ impl Taken {
     }
 }
 
-/// The most HelloRetryRequests the client answers, and the most
-/// ServerHellos it keeps keys for, before the server's keys are confirmed
+/// The most HelloRetryRequests the client keeps, and the most ServerHellos
+/// it keeps trial keys for, before the server's keys are confirmed
 /// (docs/DESIGN.md §3.12, "As implemented (M13)").
-const MAX_CANDIDATES: usize = 4;
+const MAX_CANDIDATES: usize = 16;
 
 /// The most epoch-0 messages of the server reassembled at once (each up to
 /// the ServerHello limit of `ReassemblyLimits`, 4 KiB by default).
 const MAX_COPIES: usize = 8;
 
+/// The most protected records kept while no candidate's keys open them
+/// (records of the server's flight that came before their ServerHello, or
+/// while it was being reassembled), and their bytes in all.
+const MAX_EARLY_RECORDS: usize = 16;
+const MAX_EARLY_BYTES: usize = 16 * 1024;
+
+/// Which entry of a full table gives way to a new one: one picked at
+/// random among those older than `min_age`; when every entry is younger,
+/// one at random among all (`refuse_when_fresh` false) or none, the
+/// newcomer not being taken (true). Nothing the peer can count up decides
+/// it (the review of the M13 pull request steered the earlier rule, the
+/// least seen first, with replayed copies, and the fewest bytes first with
+/// large forged pieces).
+fn evictable(
+    ages: impl Iterator<Item = Instant>,
+    now: Instant,
+    min_age: core::time::Duration,
+    random: u8,
+    refuse_when_fresh: bool,
+) -> Option<usize> {
+    let ages: Vec<Instant> = ages.collect();
+    let count = ages.len();
+    let old: Vec<usize> = ages
+        .into_iter()
+        .enumerate()
+        .filter(|(_, t)| now.saturating_duration_since(*t) >= min_age)
+        .map(|(i, _)| i)
+        .collect();
+    let n = old.len();
+    if n > 0 {
+        return Some(old[usize::from(random) % n]);
+    }
+    // every entry is fresh
+    if refuse_when_fresh {
+        return None;
+    }
+    let all = count;
+    (all > 0).then(|| usize::from(random) % all)
+}
+
 /// A HelloRetryRequest taken, with the ClientHello2 that answers it.
+#[derive(Clone)]
 struct Retry {
     msg: Taken,
     /// ClientHello2's body.
@@ -130,6 +168,8 @@ struct Retry {
     group: Option<NamedGroup>,
     /// Its ClientHello2 is the flight.
     answered: bool,
+    /// When it was taken.
+    added: Instant,
 }
 
 /// The handshake state that follows from one ServerHello.
@@ -137,15 +177,32 @@ struct Keyed {
     sh: Taken,
     /// The `message_seq` of the ClientHello it answers (0 or 1).
     answers: u16,
-    /// The HelloRetryRequest whose ClientHello2 it answers, if any.
-    retry_body: Option<Vec<u8>>,
     suite: &'static Tls13Suite,
     group: NamedGroup,
     record: RecordLayer13,
+    /// A layer with the server's handshake read keys alone, on which
+    /// records are tried before the candidate is picked.
+    trial: RecordLayer13,
     transcript: Transcript,
     schedule: HandshakeSchedule,
     client_hs: TrafficSecret,
     server_hs: TrafficSecret,
+}
+
+/// A ServerHello taken as a candidate: what is needed to try records
+/// with its keys. Its whole state ([`Keyed`]) is derived again when it is
+/// picked (the key pairs are kept), so a candidate costs a few hundred
+/// bytes and many fit.
+struct Candidate {
+    sh: Taken,
+    /// The HelloRetryRequest whose ClientHello2 it answers, if any (a
+    /// copy: the table of HelloRetryRequests may drop it meanwhile).
+    retry: Option<Retry>,
+    suite: &'static Tls13Suite,
+    group: NamedGroup,
+    trial: RecordLayer13,
+    /// When it was taken.
+    added: Instant,
 }
 
 /// What the CertificateRequest asked for (RFC 8446 §4.3.2).
@@ -168,50 +225,54 @@ struct HelloPhase {
     /// The groups ClientHello1 has shares for.
     ch1_groups: Vec<NamedGroup>,
     retries: Vec<Retry>,
-    candidates: Vec<Keyed>,
+    candidates: Vec<Candidate>,
     /// Epoch-0 messages being reassembled, by message_seq, type and length
     /// (unprotected: last writer wins on conflicting bytes).
-    copies: Vec<(u16, HandshakeType, u32, Reassembler)>,
+    copies: Vec<Copy>,
+    /// Protected records that no candidate's keys opened yet, in arrival
+    /// order, tried again when a candidate is added.
+    early: VecDeque<Vec<u8>>,
+    early_bytes: usize,
+}
+
+/// An epoch-0 message of the server being reassembled.
+struct Copy {
+    message_seq: u16,
+    msg_type: HandshakeType,
+    length: u32,
+    added: Instant,
+    reassembler: Reassembler,
 }
 
 impl HelloPhase {
     /// Whether `frag` belongs to a message already taken, with its bytes.
-    /// Whether `frag` belongs to a message already taken, with its bytes;
-    /// a whole copy counts as one more sighting.
-    fn known(&mut self, frag: &HandshakeFragment<'_>) -> bool {
-        let whole = frag.fragment_offset == 0 && frag.fragment.len() == frag.length as usize;
-        let mut found = false;
-        let msgs = self
-            .retries
-            .iter_mut()
-            .map(|r| &mut r.msg)
-            .chain(self.candidates.iter_mut().map(|k| &mut k.sh));
-        for t in msgs {
-            if t.matches(frag) {
-                found = true;
-                if whole || frag.fragment_offset == 0 {
-                    t.seen = t.seen.saturating_add(1);
-                }
-            }
-        }
-        found
+    fn known(&self, frag: &HandshakeFragment<'_>) -> bool {
+        self.retries.iter().any(|r| r.msg.matches(frag))
+            || self.candidates.iter().any(|k| k.sh.matches(frag))
     }
 
-    fn known_message(&mut self, msg: &Message) -> bool {
-        let mut found = false;
-        let msgs = self
-            .retries
-            .iter_mut()
-            .map(|r| &mut r.msg)
-            .chain(self.candidates.iter_mut().map(|k| &mut k.sh));
-        for t in msgs {
-            if t.msg_type == msg.msg_type && t.message_seq == msg.message_seq && t.body == *msg.body
-            {
-                t.seen = t.seen.saturating_add(1);
-                found = true;
+    fn known_message(&self, msg: &Message) -> bool {
+        let same = |t: &Taken| {
+            t.msg_type == msg.msg_type && t.message_seq == msg.message_seq && t.body == *msg.body
+        };
+        self.retries.iter().any(|r| same(&r.msg)) || self.candidates.iter().any(|k| same(&k.sh))
+    }
+
+    /// Keeps a protected record no candidate opened (the oldest give way).
+    fn keep_early(&mut self, record: &[u8]) {
+        if record.len() > MAX_EARLY_BYTES {
+            return;
+        }
+        while self.early.len() >= MAX_EARLY_RECORDS
+            || self.early_bytes + record.len() > MAX_EARLY_BYTES
+        {
+            match self.early.pop_front() {
+                Some(r) => self.early_bytes -= r.len(),
+                None => break,
             }
         }
-        found
+        self.early_bytes += record.len();
+        self.early.push_back(record.to_vec());
     }
 
     /// Whether a message was taken at `seq` already.
@@ -238,13 +299,21 @@ impl HelloPhase {
             + self
                 .candidates
                 .iter()
-                .map(|k| k.sh.body.len() + core::mem::size_of::<Keyed>())
+                .map(|k| {
+                    k.sh.body.len()
+                        + core::mem::size_of::<Candidate>()
+                        + 512
+                        + k.retry
+                            .as_ref()
+                            .map_or(0, |r| r.msg.body.len() + r.ch2.len())
+                })
                 .sum::<usize>()
             + self
                 .copies
                 .iter()
-                .map(|(.., r)| r.buffered_bytes())
+                .map(|c| c.reassembler.buffered_bytes())
                 .sum::<usize>()
+            + self.early_bytes
     }
 }
 
@@ -272,6 +341,8 @@ pub(crate) struct Client13 {
     hello_flight: bool,
     /// The flight holds ClientHello1 (not a ClientHello2).
     flight_holds_ch1: bool,
+    /// A candidate was added: the early records are tried again.
+    early_retry: bool,
 
     timer: RetransmitTimer,
     flight_needs_arm: bool,
@@ -490,11 +561,14 @@ impl Client13 {
                 retries: Vec::new(),
                 candidates: Vec::new(),
                 copies: Vec::new(),
+                early: VecDeque::new(),
+                early_bytes: 0,
             }),
             reassembler: None,
             flight,
             hello_flight: true,
             flight_holds_ch1: true,
+            early_retry: false,
             timer: RetransmitTimer::new(config.timer).map_err(|_| Error::Internal("timer"))?,
             flight_needs_arm: true,
             final_pending: false,
@@ -653,12 +727,23 @@ impl Client13 {
         if self.is_terminal() {
             return;
         }
+        self.forget_unfinished();
         self.state = State::Failed;
         if let Some(a) = error.alert() {
             self.alert = Some(PendingAlert { description: a });
         }
         self.hello = None;
         self.events.push_back(Event::Failed(error));
+    }
+
+    /// A handshake that ends before it completed agreed on nothing:
+    /// `negotiated` and `alpn` (set as the server's messages came) are
+    /// cleared.
+    fn forget_unfinished(&mut self) {
+        if self.is_handshaking() {
+            self.negotiated = None;
+            self.alpn = None;
+        }
     }
 
     /// Ends a handshake that did not complete in time, without an alert:
@@ -673,6 +758,7 @@ impl Client13 {
             .clone()
             .or(self.unprotected_alert.map(Error::AlertReceived))
             .unwrap_or(Error::HandshakeTimeout);
+        self.forget_unfinished();
         self.state = State::Failed;
         self.hello = None;
         self.events.push_back(Event::Failed(error));
@@ -681,14 +767,55 @@ impl Client13 {
     // ------------------------------------------------------------ input
 
     pub fn handle_datagram<'d>(&mut self, now: Instant, datagram: &'d mut [u8]) -> Incoming<'d> {
+        if !self.is_terminal() {
+            self.stats.datagrams_received += 1;
+            self.stats.bytes_received += datagram.len() as u64;
+        }
+        let incoming = self.process(now, datagram);
+        // a candidate was added: the records that came before its keys
+        // were known (reordered, or while its ServerHello was being
+        // reassembled) may be its
+        if self.early_retry {
+            self.early_retry = false;
+            self.retry_early(now);
+        }
+        incoming
+    }
+
+    /// Tries the kept protected records with the candidates; once one
+    /// opens under a candidate's keys, that candidate is the server's and
+    /// they are all processed, in the order they came.
+    fn retry_early(&mut self, now: Instant) {
+        let Some(hello) = self.hello.as_mut() else {
+            return;
+        };
+        let early = core::mem::take(&mut hello.early);
+        hello.early_bytes = 0;
+        let picked = early
+            .iter()
+            .any(|rec| self.hello.is_some() && self.try_candidates(now, rec, false));
+        if picked {
+            for mut rec in early {
+                if self.is_terminal() {
+                    break;
+                }
+                let _ = self.process(now, &mut rec);
+            }
+        } else if let Some(hello) = self.hello.as_mut() {
+            for rec in early {
+                hello.keep_early(&rec);
+            }
+        }
+    }
+
+    /// The records of a datagram (or of a kept record).
+    fn process<'d>(&mut self, now: Instant, datagram: &'d mut [u8]) -> Incoming<'d> {
         let mut items = [(0usize, 0usize); MAX_INCOMING_RECORDS];
         let mut numbers = [(0u64, 0u64); MAX_INCOMING_RECORDS];
         let mut len = 0usize;
         if self.is_terminal() {
             return Incoming::new(datagram, items, 0);
         }
-        self.stats.datagrams_received += 1;
-        self.stats.bytes_received += datagram.len() as u64;
         let mut close_at: Option<(u64, u64)> = None;
         let mut cursor = DatagramCursor::new();
         let mut start = cursor.offset();
@@ -707,12 +834,18 @@ impl Client13 {
                     // before the server's keys are confirmed the layer has
                     // none: a protected record may be the first under the
                     // keys of one of the ServerHellos taken
-                    let unknown = e == RecordError::Discarded(Discard::UnknownEpoch);
+                    // (only a unified header of epoch 2's low bits can be
+                    // a candidate's: RFC 9147 §4, the first byte is
+                    // 001CSLEE)
+                    let unknown = e == RecordError::Discarded(Discard::UnknownEpoch)
+                        && datagram
+                            .get(record_start)
+                            .is_some_and(|b| b & 0xe0 == 0x20 && b & 0x03 == 0x02);
                     let confirmed = unknown
                         && self.hello.is_some()
                         && datagram
                             .get(record_start..record_end)
-                            .is_some_and(|rec| self.try_candidates(now, rec));
+                            .is_some_and(|rec| self.try_candidates(now, rec, true));
                     if !confirmed {
                         self.stats.records_discarded += 1;
                         continue;
@@ -817,44 +950,62 @@ impl Client13 {
     /// handshake keys of every ServerHello taken, on a copy. The first
     /// whose keys deprotect it is the server's (its sender saw our key
     /// share): its state becomes the connection's.
-    fn try_candidates(&mut self, now: Instant, record: &[u8]) -> bool {
-        let Some(hello) = self.hello.as_ref() else {
+    fn try_candidates(&mut self, now: Instant, record: &[u8], keep: bool) -> bool {
+        let Some(hello) = self.hello.as_mut() else {
             return false;
         };
         let mut winner = None;
-        for (i, k) in hello.candidates.iter().enumerate().rev() {
-            let Ok(mut trial) = RecordLayer13::new(k.suite, self.config.record.clone()) else {
-                continue;
-            };
-            let Ok(keys) = k.server_hs.read_keys() else {
-                continue;
-            };
-            if trial.install_read(keys).is_err() {
-                continue;
-            }
-            let mut copy = record.to_vec();
+        let mut copy = Vec::with_capacity(record.len());
+        for (i, k) in hello.candidates.iter_mut().enumerate().rev() {
+            copy.clear();
+            copy.extend_from_slice(record);
             let mut cursor = DatagramCursor::new();
-            if let Some(Ok(o)) = trial.open_next(&mut copy, &mut cursor)
+            if let Some(Ok(o)) = k.trial.open_next(&mut copy, &mut cursor)
                 && o.is_protected()
             {
                 winner = Some(i);
                 break;
             }
         }
+        if winner.is_none() && keep {
+            // its candidate may come later (a reordered flight, or a
+            // ServerHello still being reassembled)
+            hello.keep_early(record);
+        }
         let Some(i) = winner else {
             return false;
         };
-        let Some(mut hello) = self.hello.take() else {
-            return false;
-        };
-        let k = hello.candidates.swap_remove(i);
-        if self.activate(now, k) {
+        let full = self.promote(i);
+        self.hello = None;
+        if let Some(k) = full
+            && self.activate(now, k)
+        {
             return true;
         }
         // only a broken invariant gets here (a message_seq at its end, a
         // reassembler or record layer that refuses its own settings)
         self.fail(Error::Internal("taking the server's keys"));
         false
+    }
+
+    /// The whole state of candidate `i`, derived again from its ServerHello
+    /// with the key pair kept for its group.
+    fn promote(&self, i: usize) -> Option<Keyed> {
+        let hello = self.hello.as_ref()?;
+        let c = hello.candidates.get(i)?;
+        let sh = ServerHello::decode_exact_with(&c.sh.body, self.config.limits.codec).ok()?;
+        let Some(Extension::KeyShareServer(share)) = sh.extensions().get(ExtensionType::KEY_SHARE)
+        else {
+            return None;
+        };
+        let shared = hello.share(share.group)?.agree(share.key_exchange).ok()?;
+        let msg = Message {
+            msg_type: c.sh.msg_type,
+            message_seq: c.sh.message_seq,
+            body: c.sh.body.clone(),
+        };
+        self.derive(&msg, c.suite, c.retry.as_ref(), c.group, &shared)
+            .ok()
     }
 
     /// The ServerHello `k` is the server's: its keys and transcript become
@@ -953,11 +1104,14 @@ impl Client13 {
             self.peer_retransmitted(now);
             return;
         }
+        let min_age = self.timer.ack_delay();
+        let mut random = [0u8; 1];
+        let _ = self.config.provider.fill_random(&mut random);
         let key = (frag.message_seq, frag.msg_type, frag.length);
         let slot = match hello
             .copies
             .iter()
-            .position(|(s, t, l, _)| (*s, *t, *l) == key)
+            .position(|c| (c.message_seq, c.msg_type, c.length) == key)
         {
             Some(i) => i,
             None => {
@@ -965,31 +1119,43 @@ impl Client13 {
                     return;
                 };
                 if hello.copies.len() >= MAX_COPIES {
-                    // the one with the fewest bytes gives way, the oldest
-                    // of those: a genuine message gathers its bytes from
-                    // every retransmission, forged pieces of other lengths
-                    // do not add up (as in the acceptor's pool)
-                    let evict = hello
-                        .copies
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(i, (.., r))| (r.received_bytes(), *i))
-                        .map(|(i, _)| i)
-                        .unwrap_or(0);
-                    hello.copies.remove(evict);
+                    // a message in pieces in progress is kept: the
+                    // newcomer is not taken while every one is fresh
+                    match evictable(
+                        hello.copies.iter().map(|c| c.added),
+                        now,
+                        min_age,
+                        random[0],
+                        true,
+                    ) {
+                        Some(i) => {
+                            hello.copies.remove(i);
+                        }
+                        None => {
+                            // every one is fresh: this one is not taken
+                            self.stats.fragments_dropped += 1;
+                            return;
+                        }
+                    }
                 }
-                hello.copies.push((key.0, key.1, key.2, r));
+                hello.copies.push(Copy {
+                    message_seq: key.0,
+                    msg_type: key.1,
+                    length: key.2,
+                    added: now,
+                    reassembler: r,
+                });
                 hello.copies.len() - 1
             }
         };
-        let Some((.., r)) = hello.copies.get_mut(slot) else {
+        let Some(c) = hello.copies.get_mut(slot) else {
             return;
         };
-        if r.push(frag, Protection::Unprotected).is_err() {
+        if c.reassembler.push(frag, Protection::Unprotected).is_err() {
             self.stats.fragments_dropped += 1;
             return;
         }
-        let Some(msg) = r.pop() else {
+        let Some(msg) = c.reassembler.pop() else {
             return;
         };
         hello.copies.remove(slot);
@@ -1078,57 +1244,93 @@ impl Client13 {
         // RFC 9147 §5.2: the ServerHello is the server's first message
         // (message_seq 0), or follows a HelloRetryRequest (1)
         let hello = self.hello.as_ref().ok_or(Error::Internal("no hello"))?;
+        if msg.message_seq != 0 && hello.retries.is_empty() {
+            return Err(Error::unexpected(
+                "ServerHello with an unexpected message_seq",
+            ));
+        }
+        // the share is completed once, whatever HelloRetryRequests it may
+        // answer (one ML-KEM decapsulation per ServerHello with the hybrid
+        // group)
+        let ext = sh.extensions();
+        check_extensions(
+            ext,
+            &self.offered,
+            &[ExtensionType::SUPPORTED_VERSIONS, ExtensionType::KEY_SHARE],
+        )?;
+        let Some(Extension::KeyShareServer(share)) = ext.get(ExtensionType::KEY_SHARE) else {
+            // no PSK: the key share is mandatory (RFC 8446 §9.2)
+            return Err(Error::peer(
+                AlertDescription::MISSING_EXTENSION,
+                "ServerHello without key_share",
+            ));
+        };
+        let kx = hello
+            .share(share.group)
+            .ok_or(Error::illegal("ServerHello key share of another group"))?;
+        let shared = kx
+            .agree(share.key_exchange)
+            .map_err(|e| Error::peer(e.alert(), "invalid server key share"))?;
         let mut made = Vec::new();
         let mut first_error = None;
-        if msg.message_seq == 0 {
-            match self.derive(msg, &sh, suite, None) {
-                Ok(k) => made.push(k),
-                Err(e) => first_error = Some(e),
-            }
+        let answers: Vec<Option<usize>> = if msg.message_seq == 0 {
+            vec![None]
         } else {
-            if hello.retries.is_empty() {
-                return Err(Error::unexpected(
-                    "ServerHello with an unexpected message_seq",
-                ));
-            }
-            for i in 0..hello.retries.len() {
-                match self.derive(msg, &sh, suite, Some(i)) {
-                    Ok(k) => made.push(k),
-                    Err(e) => {
-                        first_error.get_or_insert(e);
-                    }
+            (0..hello.retries.len()).map(Some).collect()
+        };
+        for retry in answers {
+            let retry = retry.and_then(|i| hello.retries.get(i));
+            match self.derive(msg, suite, retry, share.group, &shared) {
+                Ok(k) => made.push((k, retry.cloned())),
+                Err(e) => {
+                    first_error.get_or_insert(e);
                 }
             }
         }
+        drop(shared);
         if made.is_empty() {
             return Err(first_error.unwrap_or(Error::Internal("no candidate")));
         }
+        let min_age = self.timer.ack_delay();
         let hello = self.hello.as_mut().ok_or(Error::Internal("no hello"))?;
         if hello.taken_at(msg.message_seq) {
             self.stats.flight_restarts += 1;
         }
-        for k in made {
+        for (k, retry) in made {
+            let k = Candidate {
+                sh: k.sh,
+                retry,
+                suite: k.suite,
+                group: k.group,
+                trial: k.trial,
+                added: now,
+            };
             if hello.candidates.len() >= MAX_CANDIDATES {
-                // one gives way: first one that does not answer the
-                // ClientHello in the flight, then the least seen (a genuine
-                // ServerHello comes again with every retransmission of the
-                // server's flight, a blind forger's do not), then the oldest
-                let holds_ch1 = self.flight_holds_ch1;
-                let retries = &hello.retries;
-                let answers_flight = |k: &Keyed| match &k.retry_body {
-                    None => holds_ch1,
-                    Some(b) => retries.iter().any(|r| r.answered && r.msg.body == *b),
-                };
-                let evict = hello
-                    .candidates
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(i, k)| (answers_flight(k), k.sh.seen, *i))
-                    .map(|(i, _)| i)
-                    .unwrap_or(0);
-                hello.candidates.remove(evict);
+                let mut random = [0u8; 1];
+                self.config.provider.fill_random(&mut random)?;
+                // a candidate is cheap and is picked by the first record
+                // its keys open, so the table is large and the one that
+                // gives way is random, also among fresh ones: forgeries
+                // that race ahead of the genuine ServerHello cannot keep it
+                // out, and a burst behind it removes it only by chance
+                // (a sixteenth per forgery while the table is full)
+                match evictable(
+                    hello.candidates.iter().map(|c| c.added),
+                    now,
+                    min_age,
+                    random[0],
+                    false,
+                ) {
+                    Some(i) => {
+                        hello.candidates.remove(i);
+                    }
+                    // every candidate is fresh: this one is not taken (a
+                    // copy of it can come again)
+                    None => continue,
+                }
             }
             hello.candidates.push(k);
+            self.early_retry = true;
         }
         Ok(())
     }
@@ -1222,16 +1424,33 @@ impl Client13 {
         if hello.taken_at(msg.message_seq) {
             self.stats.flight_restarts += 1;
         }
-        if hello.retries.len() >= MAX_CANDIDATES
-            && let Some((i, _)) = hello
+        if hello.retries.len() >= MAX_CANDIDATES {
+            // one not answered gives way, as for the candidates; when all
+            // are fresh (or answered) the new one is not taken
+            let mut random = [0u8; 1];
+            self.config.provider.fill_random(&mut random)?;
+            let min_age = self.timer.ack_delay();
+            let unanswered: Vec<(usize, Instant)> = hello
                 .retries
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| !r.answered)
-                .min_by_key(|(i, r)| (r.msg.seen, *i))
-        {
-            // the oldest one not answered gives way
-            hello.retries.remove(i);
+                .map(|(i, r)| (i, r.added))
+                .collect();
+            match evictable(
+                unanswered.iter().map(|(_, t)| *t),
+                now,
+                min_age,
+                random[0],
+                false,
+            ) {
+                Some(j) => {
+                    if let Some(&(i, _)) = unanswered.get(j) {
+                        hello.retries.remove(i);
+                    }
+                }
+                None => return Err(Error::unexpected("too many HelloRetryRequests")),
+            }
         }
         // the first HelloRetryRequest after ClientHello1 went out is
         // answered; later ones only while the flight is ClientHello1 again
@@ -1243,13 +1462,13 @@ impl Client13 {
                 msg_type: msg.msg_type,
                 message_seq: msg.message_seq,
                 body: msg.body.to_vec(),
-                seen: 1,
             },
             ch2,
             groups,
             suite: suite.suite(),
             group,
             answered: false,
+            added: now,
         });
         self.stats.hello_retry_requests += 1;
         if answer {
@@ -1282,15 +1501,12 @@ impl Client13 {
     fn derive(
         &self,
         msg: &Message,
-        sh: &ServerHello<'_>,
         suite: &'static Tls13Suite,
-        retry: Option<usize>,
+        retry: Option<&Retry>,
+        group: NamedGroup,
+        shared: &dtls13_crypto::SharedSecret,
     ) -> Result<Keyed, Error> {
         let hello = self.hello.as_ref().ok_or(Error::Internal("no hello"))?;
-        let retry = match retry {
-            Some(i) => Some(hello.retries.get(i).ok_or(Error::Internal("retry"))?),
-            None => None,
-        };
         let groups = match retry {
             Some(r) => {
                 // RFC 8446 §4.1.4: "the client MUST check that the
@@ -1305,34 +1521,11 @@ impl Client13 {
             }
             None => &hello.ch1_groups,
         };
-        let ext = sh.extensions();
-        check_extensions(
-            ext,
-            &self.offered,
-            &[ExtensionType::SUPPORTED_VERSIONS, ExtensionType::KEY_SHARE],
-        )?;
-        let Some(Extension::KeyShareServer(share)) = ext.get(ExtensionType::KEY_SHARE) else {
-            // no PSK: the key share is mandatory (RFC 8446 §9.2)
-            return Err(Error::peer(
-                AlertDescription::MISSING_EXTENSION,
-                "ServerHello without key_share",
-            ));
-        };
         // RFC 8446 §4.2.8: the share is of a group the client sent a share
         // for, the one the HelloRetryRequest asked for if it did
-        if !groups.contains(&share.group)
-            || retry
-                .and_then(|r| r.group)
-                .is_some_and(|g| g != share.group)
-        {
+        if !groups.contains(&group) || retry.and_then(|r| r.group).is_some_and(|g| g != group) {
             return Err(Error::illegal("ServerHello key share of another group"));
         }
-        let kx = hello
-            .share(share.group)
-            .ok_or(Error::Internal("no key pair"))?;
-        let shared = kx
-            .agree(share.key_exchange)
-            .map_err(|e| Error::peer(e.alert(), "invalid server key share"))?;
         let mut transcript = Transcript::new(suite);
         transcript
             .add(HandshakeType::CLIENT_HELLO, &hello.ch1)
@@ -1349,10 +1542,14 @@ impl Client13 {
             .add(HandshakeType::SERVER_HELLO, &msg.body)
             .map_err(key_error)?;
         let (schedule, secrets) = KeySchedule::new(suite, LabelPrefix::DTLS13)
-            .and_then(|k| k.into_handshake(&shared, &transcript.current()))
+            .and_then(|k| k.into_handshake(shared, &transcript.current()))
             .map_err(key_error)?;
-        drop(shared);
         let (mut client_hs, server_hs) = secrets.into_write_read(Side::Client);
+        let mut trial =
+            RecordLayer13::new(suite, self.config.record.clone()).map_err(record_error)?;
+        trial
+            .install_read(server_hs.read_keys().map_err(key_error)?)
+            .map_err(record_error)?;
         let mut record =
             RecordLayer13::new(suite, self.config.record.clone()).map_err(record_error)?;
         record
@@ -1373,13 +1570,12 @@ impl Client13 {
                 msg_type: msg.msg_type,
                 message_seq: msg.message_seq,
                 body: msg.body.to_vec(),
-                seen: 1,
             },
             answers: u16::from(retry.is_some()),
-            retry_body: retry.map(|r| r.msg.body.clone()),
             suite,
-            group: share.group,
+            group,
             record,
+            trial,
             transcript,
             schedule,
             client_hs,
@@ -1636,6 +1832,21 @@ impl Client13 {
         // length."
         if !cert.certificate_request_context.is_empty() {
             return Err(Error::illegal("certificate_request_context is not empty"));
+        }
+        // RFC 8446 §4.4.2: CertificateEntry extensions "MUST correspond to
+        // ones from the client's ClientHello message"; the client offers
+        // none of status_request, signed_certificate_timestamp and the like
+        // ("an endpoint MUST abort the handshake with an
+        // "unsupported_extension" alert" otherwise, §4.2)
+        if cert
+            .certificate_list
+            .iter()
+            .any(|e| e.extensions.iter().next().is_some())
+        {
+            return Err(Error::peer(
+                AlertDescription::UNSUPPORTED_EXTENSION,
+                "a CertificateEntry extension the client did not offer",
+            ));
         }
         let chain: Vec<CertificateDer<'static>> = cert
             .certificate_list
@@ -2200,6 +2411,7 @@ impl Client13 {
             AlertDescription::USER_CANCELED => false,
             other => {
                 if !self.is_terminal() {
+                    self.forget_unfinished();
                     self.state = State::Failed;
                     self.hello = None;
                     self.events
