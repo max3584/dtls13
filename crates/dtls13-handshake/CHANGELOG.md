@@ -41,7 +41,8 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   close. `ClientConnection::version` reports DTLS 1.2 once its first
   flight is taken; `key_update` is `Error::Unsupported` there. After a
   change of cookie the client sends a Finished for each ClientHello2 the
-  server may have taken, and the server's Finished tells which
+  server may have taken, and the server's Finished tells which (flight 5
+  is then made again with that transcript's Finished)
   (docs/DESIGN.md §3.12, "As implemented (M13): the DTLS 1.2 client").
 - `Stats::hello_retry_requests`, `Stats::hello_verify_requests`,
   `Stats::transcript_switches`; `Stats::flight_restarts` also counts the

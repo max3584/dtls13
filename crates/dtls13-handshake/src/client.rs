@@ -147,8 +147,12 @@ const HVR_SWITCH_AFTER_SIGNED: u32 = 3;
 const FLIGHT4_LAST_SEQ: u16 = 5;
 /// DTLS 1.2: whole messages of flight 4 kept.
 const MAX_FLIGHT4_MESSAGES: usize = 16;
+/// DTLS 1.2: their bytes in all.
+const MAX_FLIGHT4_BYTES: usize = 64 * 1024;
+/// DTLS 1.2: the flights checked and ruled out that are remembered.
+const MAX_FLIGHT4_TRIED: usize = 1024;
 /// DTLS 1.2: the flights checked when a message comes.
-const MAX_FLIGHT4_CHECKS: usize = 16;
+const MAX_FLIGHT4_CHECKS: usize = 8;
 /// DTLS 1.2: the earlier ClientHello2s kept.
 const MAX_PREVIOUS_HELLOS: usize = 3;
 const MAX_EARLY_BYTES: usize = 16 * 1024;
@@ -184,10 +188,15 @@ fn evictable(
 
 /// Removes the copy least recently added to (not the one of `keep`);
 /// false when there is none.
-fn evict_least_recent(copies: &mut Vec<Copy>, keep: Option<(u16, HandshakeType, u32)>) -> bool {
+fn evict_least_recent(
+    copies: &mut Vec<Copy>,
+    class: bool,
+    keep: Option<(u16, HandshakeType, u32)>,
+) -> bool {
     let i = copies
         .iter()
         .enumerate()
+        .filter(|(_, c)| is_flight4_rest(c.msg_type) == class)
         .filter(|(_, c)| Some((c.message_seq, c.msg_type, c.length)) != keep)
         .min_by_key(|(_, c)| c.updated)
         .map(|(i, _)| i);
@@ -293,8 +302,8 @@ struct HelloPhase {
     /// DTLS 1.2: the ClientHello2 answering the HelloVerifyRequest taken
     /// (RFC 6347 §4.2.1), with its message_seq.
     hvr: Option<(u16, Vec<u8>)>,
-    /// How many times the flight went out again on the timer since that
-    /// ClientHello2 was made (see `take_hello_verify_request`).
+    /// How many times the flight went out again on the timer since it was
+    /// made, or since a ServerHello came (see `take_hello_verify_request`).
     hvr_retransmissions: u32,
     /// The ClientHello2s of earlier cookies, newest first (a few): the
     /// server may have taken one of them (see `Client12`'s alternatives).
@@ -315,6 +324,41 @@ struct HelloPhase {
 struct Flight4 {
     hellos: Vec<Hello12>,
     msgs: Vec<Msg12>,
+    /// The serial of the next ServerHello or message taken.
+    next_serial: u64,
+    /// The flights checked and refused, by the serials of their
+    /// ServerHello and messages (u64::MAX for no CertificateRequest):
+    /// never checked again.
+    tried: VecDeque<[u64; 5]>,
+    /// When all the flights not tried yet were last swept, on a
+    /// retransmission of the server (`try_flight4`).
+    last_sweep: Option<Instant>,
+}
+
+impl Flight4 {
+    fn bytes(&self) -> usize {
+        self.hellos
+            .iter()
+            .map(|h| h.sh.body.len() + h.answers.1.len())
+            .sum::<usize>()
+            + self.msg_bytes()
+            + self.tried.len() * 40
+    }
+
+    fn msg_bytes(&self) -> usize {
+        self.msgs.iter().map(|m| m.msg.body.len() + 64).sum()
+    }
+}
+
+/// Which flights `try_flight4` checks.
+#[derive(Clone, Copy)]
+enum Sweep {
+    /// Those with this ServerHello (an index into `hellos`), newest first.
+    Hello(usize),
+    /// Those with this message (an index into `msgs`), newest first.
+    Msg(usize),
+    /// All not tried yet, oldest first: on a retransmission of the server.
+    Retransmission,
 }
 
 /// A DTLS 1.2 ServerHello taken.
@@ -323,12 +367,14 @@ struct Hello12 {
     /// The ClientHello it answers: message_seq and body.
     answers: (u16, Vec<u8>),
     added: Instant,
+    serial: u64,
 }
 
 /// A whole message of flight 4 after the ServerHello.
 struct Msg12 {
     msg: Message,
     added: Instant,
+    serial: u64,
 }
 
 /// An epoch-0 message of the server being reassembled.
@@ -438,6 +484,9 @@ impl HelloPhase {
                 .map(|c| c.reassembler.buffered_bytes())
                 .sum::<usize>()
             + self.early_bytes
+            + self.flight4.as_ref().map_or(0, Flight4::bytes)
+            + self.hvr.as_ref().map_or(0, |(_, b)| b.len())
+            + self.hvr_previous.iter().map(Vec::len).sum::<usize>()
     }
 }
 
@@ -1391,11 +1440,22 @@ impl Client13 {
         // a piece of a message already taken, with its bytes: the server
         // retransmitted (or anyone replayed it)
         if hello.known(frag) {
+            let flight4 = hello.flight4.is_some();
             self.peer_retransmitted(now);
+            if flight4 {
+                // DTLS 1.2: flight 4 again (see `on_hello_message`)
+                self.try_flight4(now, Sweep::Retransmission);
+            }
             return;
         }
         let key = (frag.message_seq, frag.msg_type, frag.length);
         let same = |c: &Copy| (c.message_seq, c.msg_type, c.length) == key;
+        // DTLS 1.2: the rest of flight 4 has a table of its own (the same
+        // size), so that forged ServerHello pieces cannot push out a
+        // Certificate in pieces that takes several retransmissions to
+        // complete under loss, nor the other way round
+        let class = is_flight4_rest(frag.msg_type);
+        let in_class = |c: &&Copy| is_flight4_rest(c.msg_type) == class;
         if !hello.copies.iter().any(same) {
             if hello.new_copies >= MAX_NEW_COPIES {
                 self.stats.fragments_dropped += 1;
@@ -1412,8 +1472,8 @@ impl Client13 {
             // them to push it out. Refusing a newcomer while
             // the table was fresh let a slow trickle of forged pieces keep
             // the genuine message out (review of the M13 pull request).
-            if hello.copies.len() >= MAX_COPIES {
-                evict_least_recent(&mut hello.copies, None);
+            if hello.copies.iter().filter(in_class).count() >= MAX_COPIES {
+                evict_least_recent(&mut hello.copies, class, None);
             }
             hello.copies.push(Copy {
                 message_seq: key.0,
@@ -1428,11 +1488,12 @@ impl Client13 {
         while hello
             .copies
             .iter()
+            .filter(in_class)
             .map(|c| c.reassembler.buffered_bytes())
             .sum::<usize>()
             .saturating_add(frag.fragment.len())
             > MAX_COPY_BYTES
-            && evict_least_recent(&mut hello.copies, Some(key))
+            && evict_least_recent(&mut hello.copies, class, Some(key))
         {}
         let Some(slot) = hello.copies.iter().position(same) else {
             return;
@@ -1472,6 +1533,8 @@ impl Client13 {
                     })
                 })
                 .flatten();
+            let flight4 = hello.flight4.is_some()
+                && (is_flight4_rest(msg.msg_type) || msg.msg_type == HandshakeType::SERVER_HELLO);
             match again {
                 Some(i) => {
                     if let Err(e) = self.answer_retry(now, i) {
@@ -1479,6 +1542,11 @@ impl Client13 {
                     }
                 }
                 None => self.peer_retransmitted(now),
+            }
+            // DTLS 1.2: the server sent its flight 4 again; the flights not
+            // checked yet are
+            if flight4 {
+                self.try_flight4(now, Sweep::Retransmission);
             }
             return;
         }
@@ -1857,8 +1925,14 @@ impl Client13 {
         // the ServerHellos taken may be forged: they do not stop a
         // HelloVerifyRequest. A ClientHello2 answering a HelloRetryRequest
         // does (the server is a DTLS 1.3 one), unless the flight is
-        // ClientHello1 again
-        if !self.flight_holds_ch1 && hello.retries.iter().any(|r| r.answered) {
+        // ClientHello1 again, or that ClientHello2 went out twice more on
+        // the timer unanswered (the HelloRetryRequest may have been forged
+        // and the server is a DTLS 1.2 one: refusing then stalled the
+        // handshake, found by the simulator)
+        if !self.flight_holds_ch1
+            && hello.retries.iter().any(|r| r.answered)
+            && hello.hvr_retransmissions < HVR_SWITCH_AFTER
+        {
             return Err(refuse(
                 AlertDescription::UNEXPECTED_MESSAGE,
                 "a HelloVerifyRequest after a HelloRetryRequest",
@@ -1971,19 +2045,21 @@ impl Client13 {
         self.config.provider.fill_random(&mut random)?;
         let min_age = self.timer.ack_delay();
         let hello = self.hello.as_mut().ok_or(Error::Internal("no hello"))?;
+        // a ServerHello answers the ClientHello2 that went out: the
+        // count of its retransmissions starts again (a forged cookie is
+        // then taken only after two more unanswered ones)
+        hello.hvr_retransmissions = 0;
         let f4 = hello.flight4.get_or_insert_with(|| Flight4 {
             hellos: Vec::new(),
             msgs: Vec::new(),
+            next_serial: 0,
+            tried: VecDeque::new(),
+            last_sweep: None,
         });
         if f4.hellos.len() >= MAX_CANDIDATES {
             // as for the DTLS 1.3 candidates: one taken before the last
             // acknowledgement delay gives way, at random
-            if let Some(i) = evictable(
-                f4.hellos.iter().map(|h| h.added),
-                now,
-                min_age,
-                random[0],
-            ) {
+            if let Some(i) = evictable(f4.hellos.iter().map(|h| h.added), now, min_age, random[0]) {
                 f4.hellos.remove(i);
             }
         }
@@ -1995,49 +2071,84 @@ impl Client13 {
             },
             answers,
             added: now,
+            serial: f4.next_serial,
         });
+        f4.next_serial += 1;
         let new = f4.hellos.len() - 1;
-        self.try_flight4(Some(new), None);
+        self.try_flight4(now, Sweep::Hello(new));
         Ok(())
     }
 
-    /// A whole message of flight 4 after a ServerHello: kept (the
-    /// oldest, past the acknowledgement delay, give way at random), and the
-    /// flights it completes are checked.
+    /// A whole message of flight 4 after a ServerHello: kept (when the
+    /// count or the bytes are full, one past the acknowledgement delay
+    /// gives way at random, else any at random), and the flights it
+    /// completes are checked.
     fn on_flight4_message(&mut self, now: Instant, msg: Message) {
         let min_age = self.timer.ack_delay();
         let mut random = [0u8; 1];
-        let _ = self.config.provider.fill_random(&mut random);
+        if let Err(e) = self.config.provider.fill_random(&mut random) {
+            self.fail(e.into());
+            return;
+        }
         let Some(f4) = self.hello.as_mut().and_then(|h| h.flight4.as_mut()) else {
             return;
         };
-        if f4.msgs.len() >= MAX_FLIGHT4_MESSAGES {
-            match evictable(
-                f4.msgs.iter().map(|m| m.added),
-                now,
-                min_age,
-                random[0],
-            ) {
+        let size = msg.body.len() + 64;
+        if size > MAX_FLIGHT4_BYTES {
+            return;
+        }
+        let mut r = random[0];
+        while f4.msgs.len() >= MAX_FLIGHT4_MESSAGES || f4.msg_bytes() + size > MAX_FLIGHT4_BYTES {
+            match evictable(f4.msgs.iter().map(|m| m.added), now, min_age, r) {
                 Some(i) => {
                     f4.msgs.remove(i);
                 }
                 None => return,
             }
+            r = r.wrapping_mul(31).wrapping_add(7);
         }
-        f4.msgs.push(Msg12 { msg, added: now });
+        f4.msgs.push(Msg12 {
+            msg,
+            added: now,
+            serial: f4.next_serial,
+        });
+        f4.next_serial += 1;
         let new = f4.msgs.len() - 1;
-        self.try_flight4(None, Some(new));
+        self.try_flight4(now, Sweep::Msg(new));
     }
 
-    /// Checks the flights that ServerHello `hello` or message `msg` (an
-    /// index into the flight's lists) completes: a ServerHello, then a
-    /// Certificate, a ServerKeyExchange, a CertificateRequest perhaps and
-    /// a ServerHelloDone at the message_seqs that follow it. The newest
-    /// first, at most `MAX_FLIGHT4_CHECKS`; the first that passes is taken.
-    fn try_flight4(&mut self, hello: Option<usize>, msg: Option<usize>) {
+    /// Checks flights of a ServerHello, then a Certificate, a
+    /// ServerKeyExchange, a CertificateRequest perhaps and a
+    /// ServerHelloDone at the message_seqs that follow it: those with a
+    /// new ServerHello or message (`Sweep::Hello`, `Sweep::Msg`), newest
+    /// first, or on a retransmission of the server all of them, oldest
+    /// first (at most once per acknowledgement delay). Never one checked
+    /// before; at most `MAX_FLIGHT4_CHECKS` per call, the rest at the
+    /// next retransmission. The first that passes is taken. Forged
+    /// ServerHellos and messages taken with the server's cannot keep its
+    /// flight from being checked: each server retransmission checks more
+    /// of the flights not tried yet, from the oldest (the re-review of
+    /// the DTLS 1.2 pull request had sixteen forgeries fill the only
+    /// checks of a newest-first pass, and retransmissions were ignored as
+    /// known copies).
+    fn try_flight4(&mut self, now: Instant, sweep: Sweep) {
+        let ack_delay = self.timer.ack_delay();
+        if let Sweep::Retransmission = sweep {
+            let Some(f4) = self.hello.as_mut().and_then(|h| h.flight4.as_mut()) else {
+                return;
+            };
+            if f4
+                .last_sweep
+                .is_some_and(|t| now.saturating_duration_since(t) < ack_delay)
+            {
+                return;
+            }
+            f4.last_sweep = Some(now);
+        }
         let Some(f4) = self.hello.as_ref().and_then(|h| h.flight4.as_ref()) else {
             return;
         };
+        let newest_first = !matches!(sweep, Sweep::Retransmission);
         let at = |seq: u16, t: HandshakeType| -> Vec<usize> {
             let mut v: Vec<usize> = f4
                 .msgs
@@ -2046,12 +2157,24 @@ impl Client13 {
                 .filter(|(_, m)| m.msg.message_seq == seq && m.msg.msg_type == t)
                 .map(|(i, _)| i)
                 .collect();
-            v.reverse();
+            if newest_first {
+                v.reverse();
+            }
             v
         };
-        let mut flights: Vec<(usize, Vec<usize>)> = Vec::new();
-        'outer: for (hi, h) in f4.hellos.iter().enumerate().rev() {
-            if hello.is_some_and(|n| n != hi) {
+        let serial = |i: usize| f4.msgs.get(i).map_or(u64::MAX, |m| m.serial);
+        let mut order: Vec<usize> = (0..f4.hellos.len()).collect();
+        if newest_first {
+            order.reverse();
+        }
+        let mut flights: Vec<(usize, Vec<usize>, [u64; 5])> = Vec::new();
+        'outer: for hi in order {
+            let Some(h) = f4.hellos.get(hi) else {
+                continue;
+            };
+            if let Sweep::Hello(n) = sweep
+                && n != hi
+            {
                 continue;
             }
             let s = h.sh.message_seq;
@@ -2077,10 +2200,22 @@ impl Client13 {
                     for tail in tails {
                         let mut set = vec![c, k];
                         set.extend(tail);
-                        if msg.is_some_and(|n| !set.contains(&n)) {
+                        if let Sweep::Msg(n) = sweep
+                            && !set.contains(&n)
+                        {
                             continue;
                         }
-                        flights.push((hi, set));
+                        let key = match set.as_slice() {
+                            [c, k, d] => [h.serial, serial(*c), serial(*k), u64::MAX, serial(*d)],
+                            [c, k, r, d] => {
+                                [h.serial, serial(*c), serial(*k), serial(*r), serial(*d)]
+                            }
+                            _ => continue,
+                        };
+                        if f4.tried.contains(&key) {
+                            continue;
+                        }
+                        flights.push((hi, set, key));
                         if flights.len() >= MAX_FLIGHT4_CHECKS {
                             break 'outer;
                         }
@@ -2089,7 +2224,8 @@ impl Client13 {
             }
         }
         let mut result = None;
-        for (hi, set) in flights {
+        let mut refused = Vec::new();
+        for (hi, set, key) in flights {
             let (Some(h), Some(msgs)) = (
                 f4.hellos.get(hi),
                 set.iter()
@@ -2103,7 +2239,18 @@ impl Client13 {
                     result = Some(Ok(handoff));
                     break;
                 }
-                Err(e) => result = Some(Err(e)),
+                Err(e) => {
+                    refused.push(key);
+                    result = Some(Err(e));
+                }
+            }
+        }
+        if let Some(f4) = self.hello.as_mut().and_then(|h| h.flight4.as_mut()) {
+            for key in refused {
+                if f4.tried.len() >= MAX_FLIGHT4_TRIED {
+                    f4.tried.pop_front();
+                }
+                f4.tried.push_back(key);
             }
         }
         match result {
@@ -3180,6 +3327,10 @@ impl Client13 {
 
     /// Makes the flight the ClientHello `body` (message_seq `seq`).
     fn set_hello_flight(&mut self, now: Instant, seq: u16, body: Vec<u8>) -> Result<(), Error> {
+        if let Some(h) = self.hello.as_mut() {
+            // the count of the new flight's retransmissions
+            h.hvr_retransmissions = 0;
+        }
         self.flight.clear();
         self.flight
             .push(0, HandshakeType::CLIENT_HELLO, seq, body.into())

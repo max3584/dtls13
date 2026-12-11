@@ -1073,3 +1073,288 @@ fn supported_groups_in_the_server_hello() {
         p.client.describe()
     );
 }
+
+// ------------------------------------------------ the review's probes (#21)
+
+fn hs_seqs(d: &[u8]) -> Vec<(u8, u16)> {
+    let mut v = Vec::new();
+    let mut pos = 0;
+    while pos + 13 <= d.len() {
+        let len = usize::from(u16::from_be_bytes([d[pos + 11], d[pos + 12]]));
+        if d[pos] == ContentType::HANDSHAKE.0 && pos + 13 + 12 <= d.len() {
+            v.push((d[pos + 13], u16::from_be_bytes([d[pos + 17], d[pos + 18]])));
+        }
+        pos += 13 + len;
+    }
+    v
+}
+
+#[test]
+fn forged_flight4_messages_are_counted_and_bounded() {
+    // a forged ServerHello in place of the server's, then sixteen forged
+    // Certificates of 16,000 bytes: they are counted in memory_usage and
+    // held to 64 KiB (the review: 256,000 bytes held, 3,593 counted)
+    let mut p = pair(server12("server-p256"), config12(), "localhost");
+    let mut done = false;
+    drive_tampered(&mut p, Duration::from_secs(5), |_, d| {
+        if done {
+            return None;
+        }
+        if !has_server_hello(&d) {
+            return Some(d);
+        }
+        let seq = hs_seqs(&d)
+            .into_iter()
+            .find(|(t, _)| *t == HandshakeType::SERVER_HELLO.0)
+            .unwrap()
+            .1;
+        let mut sh = Vec::new();
+        map_handshake(&d, |t, b| {
+            if t == HandshakeType::SERVER_HELLO {
+                sh = b.clone();
+            }
+        });
+        rewrite_sh(&mut sh, |h, _| h.random[0] ^= 1);
+        done = true;
+        let first = record(HandshakeType::SERVER_HELLO, seq, &sh);
+        FORGED.with(|f| *f.borrow_mut() = Some((seq, first)));
+        None
+    });
+    let (seq, first) = FORGED.with(|f| f.borrow_mut().take()).unwrap();
+    let before = p.client.conn.memory_usage();
+    p.client.conn.handle_datagram(p.now, &mut first.clone());
+    for i in 0..16u8 {
+        let body = vec![i; 16000];
+        let mut r = record(HandshakeType::CERTIFICATE, seq + 1, &body);
+        p.client.conn.handle_datagram(p.now, &mut r);
+    }
+    let after = p.client.conn.memory_usage();
+    // the forged messages are counted, and their bytes bounded (64 KiB)
+    assert!(after >= before + 48_000, "before {before} after {after}");
+    assert!(after < before + 80_000, "before {before} after {after}");
+}
+
+thread_local! {
+    static FORGED: std::cell::RefCell<Option<(u16, Vec<u8>)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[test]
+fn forged_server_key_exchanges_are_bounded() {
+    let mut p = pair(server12("server-p256"), config12(), "localhost");
+    let mut done = false;
+    drive_tampered(&mut p, Duration::from_secs(5), |_, d| {
+        if done {
+            return None;
+        }
+        if !has_server_hello(&d) {
+            return Some(d);
+        }
+        let seq = hs_seqs(&d)
+            .into_iter()
+            .find(|(t, _)| *t == HandshakeType::SERVER_HELLO.0)
+            .unwrap()
+            .1;
+        let mut sh = Vec::new();
+        let mut cert = Vec::new();
+        map_handshake(&d, |t, b| {
+            if t == HandshakeType::SERVER_HELLO {
+                sh = b.clone();
+            }
+            if t == HandshakeType::CERTIFICATE {
+                cert = b.clone();
+            }
+        });
+        assert!(!cert.is_empty(), "certificate not whole in the datagram");
+        let mut out = Vec::new();
+        for i in 0..16u8 {
+            let mut f = sh.clone();
+            rewrite_sh(&mut f, |h, _| h.random[1] = i);
+            out.extend(record(HandshakeType::SERVER_HELLO, seq, &f));
+        }
+        out.extend(record(HandshakeType::CERTIFICATE, seq + 1, &cert));
+        out.extend(record(HandshakeType::SERVER_HELLO_DONE, seq + 3, &[]));
+        done = true;
+        FORGED.with(|f| *f.borrow_mut() = Some((seq, out)));
+        None
+    });
+    let (seq, mut first) = FORGED.with(|f| f.borrow_mut().take()).unwrap();
+    p.client.conn.handle_datagram(p.now, &mut first);
+    let n = 300u32;
+    let mut now = p.now;
+    let t = Instant::now();
+    for i in 0..n {
+        let mut ske = vec![3, 0, 23, 65, 4];
+        // a point on P-256: the generator
+        ske.extend_from_slice(&[
+            0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
+            0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
+            0xd8, 0x98, 0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7,
+            0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce,
+            0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+        ]);
+        ske.extend_from_slice(&[4, 3, 0, 70, 0x30, 68, 2, 32]);
+        let mut r = [0u8; 32];
+        r[1..5].copy_from_slice(&i.to_be_bytes());
+        r[0] = 0x11;
+        r[4] = 1;
+        ske.extend_from_slice(&r);
+        ske.extend_from_slice(&[2, 32]);
+        ske.extend_from_slice(&r);
+        let mut rec = record(HandshakeType::SERVER_KEY_EXCHANGE, seq + 2, &ske);
+        now += Duration::from_millis(60);
+        p.client.conn.handle_datagram(now, &mut rec);
+    }
+    let el = t.elapsed();
+    eprintln!("{n} forged ServerKeyExchanges: {:?} per datagram", el / n);
+    assert!(!p.client.conn.is_closed());
+}
+
+#[test]
+fn forged_server_hellos_and_a_certificate_do_not_stall_flight4() {
+    for mtu in [300usize, 1200] {
+        let mut p = pair(
+            server12("server-p256"),
+            Arc::new(builder12().with_mtu(mtu).build().unwrap()),
+            "localhost",
+        );
+        let mut injected = false;
+        let mut layout = Vec::new();
+        drive_tampered(&mut p, Duration::from_secs(70), |_, d| {
+            layout.push(hs_seqs(&d));
+            if injected || !has_server_hello(&d) {
+                return Some(d);
+            }
+            injected = true;
+            let seq = hs_seqs(&d)
+                .into_iter()
+                .find(|(t, _)| *t == HandshakeType::SERVER_HELLO.0)
+                .unwrap()
+                .1;
+            let mut sh = Vec::new();
+            map_handshake(&d, |t, b| {
+                if t == HandshakeType::SERVER_HELLO {
+                    sh = b.clone();
+                }
+            });
+            // the server's datagram, then 15 forged ServerHellos and one
+            // forged Certificate (garbage) at the next message_seq
+            let mut msgs: Vec<(HandshakeType, Vec<u8>)> = Vec::new();
+            map_handshake(&d, |t, b| msgs.push((t, b.clone())));
+            let mut out = record(msgs[0].0, seq, &msgs[0].1);
+            for i in 0..15u8 {
+                let mut f = sh.clone();
+                rewrite_sh(&mut f, |h, _| h.random[2] = h.random[2].wrapping_add(i + 1));
+                out.extend(record(HandshakeType::SERVER_HELLO, seq, &f));
+            }
+            out.extend(record(HandshakeType::CERTIFICATE, seq + 1, &[0xAA; 33]));
+            for (k, (t, b)) in msgs.iter().enumerate().skip(1) {
+                out.extend(record(*t, seq + k as u16, b));
+            }
+            Some(out)
+        });
+        assert!(
+            p.client.complete(),
+            "mtu {mtu}: {} {:?} first server datagrams {:?}",
+            p.client.describe(),
+            p.client.conn.stats(),
+            &layout[..layout.len().min(6)]
+        );
+    }
+}
+
+#[test]
+fn a_forged_server_hello_after_a_hello_verify_request() {
+    // the simulator's find: after the HelloVerifyRequest the flight is
+    // ClientHello2, so a forged HelloRetryRequest is not answered; a forged
+    // DTLS 1.3 ServerHello at message_seq 1 then answers no ClientHello2
+    // sent, and was an internal error (fatal): it is refused now
+    // (a classical share: ClientHello1 in one datagram, answered at once)
+    let client = Arc::new(
+        real_builder()
+            .with_groups(&[NamedGroup::X25519, NamedGroup::SECP256R1])
+            .build()
+            .unwrap(),
+    );
+    let mut p = pair(server12("server-p256"), client, "localhost");
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    for mut d in p.server_output() {
+        p.client.handle_datagram(p.now, &mut d);
+    }
+    assert_eq!(p.client.conn.stats().hello_verify_requests, 1);
+    let _ = p.client_output();
+    let hrr = ServerHello {
+        legacy_version: ProtocolVersion::DTLS1_2,
+        random: dtls13_codec::HELLO_RETRY_REQUEST_RANDOM,
+        legacy_session_id_echo: &[],
+        cipher_suite: CipherSuite::TLS_AES_128_GCM_SHA256,
+        legacy_compression_method: 0,
+        extensions: Some(Extensions::new(&[
+            Extension::SelectedVersion(ProtocolVersion::DTLS1_3),
+            Extension::Cookie(&[9; 16]),
+        ])),
+    }
+    .encode_to_vec()
+    .unwrap();
+    p.client
+        .handle_datagram(p.now, &mut record(HandshakeType::SERVER_HELLO, 0, &hrr));
+    let share = [5u8; 32];
+    let sh = ServerHello {
+        legacy_version: ProtocolVersion::DTLS1_2,
+        random: [3; 32],
+        legacy_session_id_echo: &[],
+        cipher_suite: CipherSuite::TLS_AES_128_GCM_SHA256,
+        legacy_compression_method: 0,
+        extensions: Some(Extensions::new(&[
+            Extension::SelectedVersion(ProtocolVersion::DTLS1_3),
+            Extension::KeyShareServer(dtls13_codec::KeyShareEntry {
+                group: NamedGroup::X25519,
+                key_exchange: &share,
+            }),
+        ])),
+    }
+    .encode_to_vec()
+    .unwrap();
+    p.client
+        .handle_datagram(p.now, &mut record(HandshakeType::SERVER_HELLO, 1, &sh));
+    assert!(!p.client.conn.is_closed(), "{}", p.client.describe());
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    drive(&mut p);
+    assert!(p.client.complete(), "{}", p.client.describe());
+}
+
+#[test]
+fn a_forged_hello_retry_request_before_the_hello_verify_request() {
+    // the default client's ClientHello1 is in two datagrams, which our
+    // DTLS 1.2 server answers only from a retransmission: a forged
+    // HelloRetryRequest before then is answered (a DTLS 1.3 ClientHello2),
+    // and the server's HelloVerifyRequests were refused after it, which
+    // stalled the handshake; they are taken once that ClientHello2 went
+    // out twice more unanswered
+    let mut p = pair(server12("server-p256"), real_config(), "localhost");
+    let hrr = ServerHello {
+        legacy_version: ProtocolVersion::DTLS1_2,
+        random: dtls13_codec::HELLO_RETRY_REQUEST_RANDOM,
+        legacy_session_id_echo: &[],
+        cipher_suite: CipherSuite::TLS_AES_128_GCM_SHA256,
+        legacy_compression_method: 0,
+        extensions: Some(Extensions::new(&[
+            Extension::SelectedVersion(ProtocolVersion::DTLS1_3),
+            Extension::Cookie(&[9; 16]),
+        ])),
+    }
+    .encode_to_vec()
+    .unwrap();
+    for d in p.client_output() {
+        p.deliver(d);
+    }
+    p.client
+        .handle_datagram(p.now, &mut record(HandshakeType::SERVER_HELLO, 0, &hrr));
+    assert_eq!(p.client.conn.stats().hello_retry_requests, 1);
+    drive(&mut p);
+    assert!(p.client.complete(), "{}", p.client.describe());
+    assert_eq!(p.client.conn.version(), DtlsVersion::Dtls12);
+}

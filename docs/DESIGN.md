@@ -2538,7 +2538,10 @@ DTLS 1.3 until a DTLS 1.2 server's first flight is taken; `key_update` is
     after the retransmissions. The cookies of our server change with
     time, so "the same cookie twice" cannot tell the genuine one (tried).
     A HelloVerifyRequest is refused after a HelloRetryRequest was
-    answered (a DTLS 1.3 server);
+    answered (a DTLS 1.3 server), unless that ClientHello2 went out
+    twice more unanswered: a forged HelloRetryRequest answered before the
+    server's HelloVerifyRequest stalled the handshake otherwise (the
+    simulator's find). A ServerHello restarts the count;
   - a **DTLS 1.2 ServerHello** (no supported_versions): legacy_version
     DTLS 1.2, a DTLS 1.2 suite offered, null compression. **The downgrade
     sentinel** (RFC 8446 §4.1.3: a TLS 1.3 client "MUST check that the
@@ -2555,10 +2558,25 @@ DTLS 1.3 until a DTLS 1.2 server's first flight is taken; `key_update` is
     sends it);
   - **the rest of flight 4** (Certificate, ServerKeyExchange,
     CertificateRequest, ServerHelloDone) is reassembled like the
-    ServerHellos, one copy per message_seq, type and length, into whole
-    messages (at most 16, the oldest past the acknowledgement delay give
-    way at random). Each new ServerHello or message tries the flights it
-    completes (at most 16 checks): a ServerHello at message_seq n, a
+    ServerHellos, one copy per message_seq, type and length, in a table
+    of its own (32 copies, 64 KiB; so that a trickle of forged
+    ServerHello pieces cannot push out a Certificate that needs several
+    retransmissions under loss: 22 of 10,000 simulated seeds stalled
+    with a shared table), into whole messages (at most 16 and 64 KiB,
+    one past the acknowledgement delay gives way at random; all counted
+    in `memory_usage`, which did not count them before the review).
+    Each new ServerHello or message tries the flights it completes,
+    newest first, and each retransmission of the server (a copy of a
+    message taken) the flights not tried yet, oldest first, at most once
+    per acknowledgement delay; 8 checks per call, a flight refused is
+    never checked again (1024 remembered). The review had 15 forged
+    ServerHellos and a forged Certificate next to the genuine ServerHello
+    take every check of the newest-first pass, with retransmissions
+    ignored as known copies: the handshake failed at its deadline. Now
+    forgeries delay the server's flight by at most one retransmission
+    per 8 forged flights in front of it, and a forged message costs at
+    most 8 checks (about 40 µs a forged ServerKeyExchange measured). The
+    flights are: a ServerHello at message_seq n, a
     Certificate at n+1, a ServerKeyExchange at n+2, a
     CertificateRequest perhaps, a ServerHelloDone. The ServerKeyExchange
     must use a classical group the client offered, and its signature
@@ -2596,15 +2614,19 @@ DTLS 1.3 until a DTLS 1.2 server's first flight is taken; `key_update` is
   sealed again at every transmission (a server that took one opens it;
   the others fail to deprotect and are dropped, RFC 6347 §4.1.2.7). The
   server's Finished then opens under the keys of its transcript, which
-  becomes the connection's (`Stats::transcript_switches`). Not with a
+  becomes the connection's (`Stats::transcript_switches`), and flight 5
+  is made again with its Finished (the review: a retransmission after
+  the switch sealed the other transcript's verify_data). Not with a
   client certificate: the CertificateVerify is unprotected and signs one
   transcript, so the client waits longer before it switches cookies.
 - *Residual risk* (the simulator, 10,000 seeds, a third of them DTLS 1.2
   servers, half of those with forgeries: forged HelloVerifyRequests,
   DTLS 1.2 ServerHellos and pieces of the rest of flight 4, random or
-  timed behind the server's ServerHello datagrams): 5 of about 3,300
-  DTLS 1.2 seeds fail, all with forgeries and 50 % loss, most at an MTU
-  of 300. What remains is a forged HelloVerifyRequest under heavy loss:
+  timed behind the server's ServerHello datagrams, and half of the
+  forging ones the trickle of ServerHello pieces): after the reviews'
+  changes none of about 3,300 DTLS 1.2 seeds fails (before them 5, all
+  with forgeries and 50 % loss). What could remain is a forged
+  HelloVerifyRequest under heavy loss:
   the client switches to the forged cookie after its retransmissions
   went unanswered, the server refuses it with a new HelloVerifyRequest,
   the client takes that one too, and our server, which had taken an
@@ -3158,6 +3180,7 @@ and `memory_usage()` reports the sum. Defaults (to tune with measurements):
 | Outgoing flight | Shared `Arc` for the Certificate message; per-connection bytes only for ServerHello, EncryptedExtensions, CertificateVerify, Finished (about 1.5 KB with a hybrid share) | |
 | ACK tracker | 64 record numbers | ACKs are best effort (RFC 9147 §7) |
 | Epochs kept for reading | 3 (previous, in use, next; M5, §3.7) | RFC 9147 §8 requires keeping pre-update keys until the new ones are used; the next epoch's keys are installed when the peer's KeyUpdate arrives |
+| Client before the server's keys are confirmed (M13) | `ClientConnection::memory_usage` counts all of it: the server's epoch-0 messages in reassembly (32, 64 KiB in all), 16 ServerHello candidates (a trial read layer each), 16 HelloRetryRequests with their ClientHello2s, 16 KiB of kept protected records; with DTLS 1.2 also 16 ServerHello candidates and 16 whole messages of flight 4 (64 KiB in all), the flights already ruled out (1024) and the earlier ClientHello2s (3). The fuzz target checks under 256 KiB | Unprotected input is never fatal, so what it may leave is bounded instead (§3.12, "As implemented (M13)") |
 
 Targets: under 32 KiB per connection at the peak of a handshake with default
 limits, under 4 KiB once established (keys, two replay windows, counters). A
@@ -4167,7 +4190,7 @@ Uses:
   (1 - loss)^k per transmission).
 
 - As done in M13: `client_simulation.rs`, 300 seeds (`SIM_CLIENT_SEEDS`;
-  10,000 run locally, 5 fail, all of the residual risk of §3.12 "As
+  10,000 run locally, 4 fail, all of the residual risk of §3.12 "As
   implemented (M13)"): the library's client against the library's server
   with the losses, duplication, jitter, MTUs and path MTU changes above,
   hybrid and classical hellos, KeyUpdates both ways in a third of the

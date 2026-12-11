@@ -124,6 +124,12 @@ pub(crate) struct Client12 {
     alts: Vec<Alt12>,
     /// Their Finished records go out after the flight's next transmission.
     alts_pending: bool,
+    /// Flight 5 but its Finished (Certificate and ClientKeyExchange; no
+    /// CertificateVerify with alternatives) and the Finished's
+    /// message_seq: the flight is made again with another transcript's
+    /// Finished when that transcript is the server's.
+    flight5: Vec<(HandshakeType, u16, Vec<u8>)>,
+    finished_seq: u16,
 }
 
 /// At most this many other transcripts.
@@ -422,6 +428,7 @@ impl Client12 {
             }
         }
         drop(shared);
+        let alts_empty = alts.is_empty();
         let mut reassembler =
             Reassembler::starting_at(config.limits.reassembly.clone(), h.server_next_seq)
                 .map_err(|_| Error::Internal("reassembler"))?;
@@ -460,6 +467,8 @@ impl Client12 {
             stats: h.stats,
             alts,
             alts_pending: true,
+            flight5: if alts_empty { Vec::new() } else { client_msgs },
+            finished_seq,
             config,
         })
     }
@@ -733,6 +742,12 @@ impl Client12 {
             core::mem::swap(&mut self.record, &mut alt.record);
             core::mem::swap(&mut self.master, &mut alt.master);
             self.transcript = Some(alt.transcript);
+            // the flight with this transcript's Finished: a retransmission
+            // must not seal the other one's verify_data under these keys
+            if let Err(e) = self.remake_flight(&alt.finished) {
+                self.fail(e);
+                return;
+            }
             self.stats.transcript_switches += 1;
             for (ct, body) in opened {
                 match ct {
@@ -748,6 +763,34 @@ impl Client12 {
             }
             return;
         }
+    }
+
+    /// Flight 5 again with `finished` (a Finished with its handshake
+    /// header), not sent until the next retransmission.
+    fn remake_flight(&mut self, finished: &[u8]) -> Result<(), Error> {
+        let mut flight =
+            Flight::new(FlightConfig::dtls12()).map_err(|_| Error::Internal("flight"))?;
+        for (ty, seq, body) in &self.flight5 {
+            flight
+                .push(0, *ty, *seq, body.clone().into())
+                .map_err(|_| Error::Internal("flight"))?;
+        }
+        flight
+            .push_change_cipher_spec(0)
+            .map_err(|_| Error::Internal("flight"))?;
+        let body = finished
+            .get(dtls13_fragment::HANDSHAKE_HEADER_LEN..)
+            .ok_or(Error::Internal("finished"))?;
+        flight
+            .push(
+                1,
+                HandshakeType::FINISHED,
+                self.finished_seq,
+                body.to_vec().into(),
+            )
+            .map_err(|_| Error::Internal("flight"))?;
+        self.flight = flight;
+        Ok(())
     }
 
     fn on_handshake_record(&mut self, now: Instant, body: &[u8]) {

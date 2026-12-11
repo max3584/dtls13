@@ -315,7 +315,7 @@ fuzz_target!(|data: &[u8]| {
                 );
             }
         }
-        assert!(c.memory_usage() < 160 * 1024, "{}", c.memory_usage());
+        assert!(c.memory_usage() < 256 * 1024, "{}", c.memory_usage());
         if failed {
             // nothing more is taken
             let _ = c.handle_datagram(now, &mut vec![0x16; 20]).count();
