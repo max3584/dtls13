@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod dimpl_peer;
+pub mod dimpl_server;
 pub mod udp;
 pub mod webrtc_peer;
 

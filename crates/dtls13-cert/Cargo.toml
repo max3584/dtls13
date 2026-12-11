@@ -46,3 +46,7 @@ required-features = ["webpki"]
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[[test]]
+name = "server_verify"
+required-features = ["webpki"]

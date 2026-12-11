@@ -155,3 +155,10 @@ path = "fuzz_targets/server12_handshake.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "client_handshake"
+path = "fuzz_targets/client_handshake.rs"
+test = false
+doc = false
+bench = false

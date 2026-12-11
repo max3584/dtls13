@@ -39,7 +39,7 @@ use crate::wire;
 /// The longest DTLSInnerPlaintext sent to a client that announced no
 /// record_size_limit: 2^14 (2^14 - 1 bytes of data), see
 /// `Connection13::accept`.
-const NO_LIMIT_INNER_PLAINTEXT: u16 = dtls13_record::MAX_PLAINTEXT_LEN as u16;
+pub(crate) const NO_LIMIT_INNER_PLAINTEXT: u16 = dtls13_record::MAX_PLAINTEXT_LEN as u16;
 
 /// Sequence numbers at the end of an epoch that `send` leaves for the
 /// KeyUpdate's retransmissions and ACKs (see `ServerConnection::send`).
@@ -137,11 +137,16 @@ pub struct Stats {
     pub retransmissions: u64,
     /// ACK records sent.
     pub acks_sent: u64,
-    /// DTLS 1.2: times the client's flight was taken again from the start
-    /// because one of its unprotected messages was refused or a
+    /// DTLS 1.2 server: times the client's flight was taken again from the
+    /// start because one of its unprotected messages was refused or a
     /// retransmission differed from what was taken (it may have been
-    /// forged; docs/DESIGN.md §3.12, "As implemented (M11)").
+    /// forged; docs/DESIGN.md §3.12, "As implemented (M11)"). Client: a
+    /// HelloRetryRequest or ServerHello taken besides an earlier one (one
+    /// of them was forged, or the server answered twice; "As implemented
+    /// (M13)").
     pub flight_restarts: u64,
+    /// Client: HelloRetryRequests taken (RFC 8446 §4.1.4).
+    pub hello_retry_requests: u64,
 }
 
 /// Decrypted application data of one datagram, in place in the caller's
@@ -320,7 +325,7 @@ impl fmt::Debug for Connection13 {
     }
 }
 
-fn key_error(e: KeyError) -> Error {
+pub(crate) fn key_error(e: KeyError) -> Error {
     match e {
         KeyError::BadFinished => {
             Error::peer(AlertDescription::DECRYPT_ERROR, "Finished does not verify")
@@ -329,7 +334,7 @@ fn key_error(e: KeyError) -> Error {
     }
 }
 
-fn record_error(e: dtls13_record::RecordError) -> Error {
+pub(crate) fn record_error(e: dtls13_record::RecordError) -> Error {
     if e.is_fatal() {
         match e {
             dtls13_record::RecordError::InvalidRecordSizeLimit(_) => {
@@ -471,7 +476,7 @@ pub(crate) fn first_flight_bound(
     Ok(bytes.saturating_add(fragments.saturating_mul(FRAGMENT_OVERHEAD)))
 }
 
-fn encode(msg: &impl Encode) -> Result<Vec<u8>, Error> {
+pub(crate) fn encode(msg: &impl Encode) -> Result<Vec<u8>, Error> {
     msg.encode_to_vec().map_err(|_| Error::Internal("encoding"))
 }
 
@@ -2156,7 +2161,7 @@ impl Connection13 {
 /// Appends records of `flight`'s current transmission to `out` from `pos`
 /// (at most `budget` bytes in all, when the address is not validated):
 /// the new end and whether anything was sealed.
-fn seal_flight(
+pub(crate) fn seal_flight(
     flight: &mut Flight,
     record: &mut RecordLayer13,
     scratch: &mut [u8],
@@ -2222,11 +2227,11 @@ fn seal_flight(
     Ok((pos, sealed_any))
 }
 
-fn chain_bytes(chain: &[CertificateDer<'static>]) -> usize {
+pub(crate) fn chain_bytes(chain: &[CertificateDer<'static>]) -> usize {
     chain.iter().map(|c| c.as_ref().len()).sum()
 }
 
-fn fragment_reason(e: &FragmentError) -> &'static str {
+pub(crate) fn fragment_reason(e: &FragmentError) -> &'static str {
     match e {
         FragmentError::MessageTooLarge { .. } => "handshake message too large",
         FragmentError::InconsistentLength { .. } => "fragments disagree on the length",

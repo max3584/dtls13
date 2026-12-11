@@ -1,5 +1,6 @@
-# Interoperability of the dtls13 server with other Rust DTLS implementations
-# (docs/DESIGN.md §9.5): dimpl and webrtc-rs `dtls` as DTLS 1.2 clients.
+# Interoperability of the dtls13 server and client with other Rust DTLS
+# implementations (docs/DESIGN.md §9.5): dimpl and webrtc-rs `dtls` as DTLS
+# 1.2 clients, dimpl as a DTLS 1.3 server.
 #
 # A workspace of its own, excluded from the main one (the root Cargo.toml):
 # dimpl's MSRV (1.89) is above ours (1.88), and the peers' dependencies
@@ -19,7 +20,8 @@ publish = false
 
 [dependencies]
 # the facade with its default features (server, DTLS 1.2, aws-lc-rs, webpki)
-dtls13 = { path = "../crates/dtls13" }
+# and the client (M13)
+dtls13 = { path = "../crates/dtls13", features = ["client"] }
 # sans-I/O DTLS 1.2/1.3 (MIT OR Apache-2.0)
 dimpl = "0.9"
 # webrtc-rs DTLS 1.2, the one rproxy-api uses (MIT OR Apache-2.0)

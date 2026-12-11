@@ -1,5 +1,5 @@
 //! The sans-I/O DTLS 1.3 ([RFC 9147]) and DTLS 1.2 ([RFC 6347], feature
-//! `dtls12`) server: a stateless [`Acceptor`] that validates the client's
+//! `dtls12`) server, and the DTLS 1.3 client: a stateless [`Acceptor`] that validates the client's
 //! address with a HelloRetryRequest or HelloVerifyRequest cookie before it
 //! allocates anything, and the [`ServerConnection`] state machine that runs
 //! the rest of the handshake and carries application data, the same type
@@ -38,6 +38,15 @@
 //!   ChangeCipherSpec and Finished), ECDHE_ECDSA with AEAD suites only and
 //!   the extended master secret (RFC 7627) required. A server that also
 //!   speaks DTLS 1.3 sets the downgrade sentinel (RFC 8446 §4.1.3).
+//!
+//! - [`ClientConnection`] (milestone M13) is the DTLS 1.3 client: it sends
+//!   the ClientHello (and ClientHello2 after a HelloRetryRequest), checks
+//!   the server's certificate for the name it connects to with a
+//!   `ServerCertVerifier` of `dtls13-cert`, answers a CertificateRequest,
+//!   and then carries application data and KeyUpdates like the server's
+//!   connection. Nothing the server sends unprotected (the
+//!   HelloRetryRequest, the ServerHello, alerts) can end its handshake
+//!   ([`ClientConfig`], docs/DESIGN.md §3.12 "As implemented (M13)").
 //!
 //! The pieces come from the other crates of this project: records from
 //! `dtls13-record`, fragments, flights, timers and ACKs from
@@ -92,6 +101,9 @@
 )]
 
 mod acceptor;
+mod client;
+mod client_config;
+mod client_connection;
 mod config;
 mod connection;
 mod error;
@@ -108,6 +120,8 @@ pub use acceptor::{
     Accept, AcceptedHello, Acceptor, ChooseConfig, CookiePolicy, DropReason, MAX_CLIENT_HELLO_LEN,
     Route, ValidatedHello,
 };
+pub use client_config::{ClientConfig, ClientConfigBuilder};
+pub use client_connection::ClientConnection;
 pub use config::{
     DEFAULT_CIPHER_SUITES, DEFAULT_DTLS12_CIPHER_SUITES, DEFAULT_FINAL_FLIGHT_LINGER,
     DEFAULT_GROUPS, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_KEY_UPDATE_ANSWER_INTERVAL, DEFAULT_MTU,
