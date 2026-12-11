@@ -1102,16 +1102,12 @@ fn a_flood_of_forged_hellos_stays_bounded() {
         peak = peak.max(r.client.conn.memory_usage());
         assert!(!r.client.is_failed());
     }
-    // 4 HelloRetryRequests, 16 candidates (a trial layer each), 8
-    // messages in reassembly (each at most the 4 KiB ServerHello limit)
-    // and 16 KiB of kept records
-    assert!(peak < 96 * 1024, "{peak}");
-    // the genuine ServerHello still wins once the burst is older than a
-    // quarter of the retransmission timer (entries that young are never
-    // evicted, so at the burst's own instant the table refuses newcomers):
-    // a forged HelloRetryRequest was answered, so the server's ServerHello
-    // to ClientHello1 is only a candidate; its flight deprotects under its
-    // keys and picks it
+    // 4 HelloRetryRequests, 16 candidates (a trial layer each), messages
+    // in reassembly (64 KiB in all) and 16 KiB of kept records
+    assert!(peak < 160 * 1024, "{peak}");
+    // the genuine ServerHello still wins: a forged HelloRetryRequest was
+    // answered, so the server's ServerHello to ClientHello1 is only a
+    // candidate; its flight deprotects under its keys and picks it
     r.now += Duration::from_millis(300);
     let d = r.server.answer(&ch, &mut |_| {});
     r.deliver(d);
@@ -1348,4 +1344,109 @@ fn a_failed_handshake_agreed_on_nothing() {
     assert!(r.client.is_failed());
     assert_eq!(r.client.conn.negotiated(), None);
     assert_eq!(r.client.conn.alpn(), None);
+}
+
+// ---------------------------------------------- the re-review's probes (#20)
+
+/// An unprotected record with one piece of a forged ServerHello claiming
+/// `length` bytes.
+fn forged_piece(length: u32, rseq: u64) -> Vec<u8> {
+    let body = vec![0x5a; 100];
+    let f = HandshakeFragment {
+        msg_type: HandshakeType::SERVER_HELLO,
+        length,
+        message_seq: 0,
+        fragment_offset: 0,
+        fragment: &body,
+    }
+    .encode_to_vec()
+    .unwrap();
+    let mut out = vec![0u8; f.len() + 32];
+    let n = plaintext(ContentType::HANDSHAKE, rseq, &f, &mut out);
+    out.truncate(n);
+    out
+}
+
+#[test]
+fn a_trickle_of_forged_pieces() {
+    // a blind forger sends one ServerHello piece of a new length every
+    // 10 ms (and at 1 ms), before, between and after the two pieces of the
+    // genuine ServerHello (5 ms apart): a refusing table kept the genuine
+    // message out (re-review: 0 of 200 taken at 100 pieces a second); the
+    // copy least recently added to gives way now
+    for step in [10u64, 1] {
+        for trial in 0..100u32 {
+            let mut r = Run::new(script());
+            let ch = r.hello();
+            let d = r.server.answer(&ch, &mut |_| {});
+            let (first, second) = split_in_two(&d[0], 40);
+            let mut n = 0u32;
+            let mut trickle = |r: &mut Run, ms: u64| {
+                let mut t = 0;
+                while t < ms {
+                    n += 1;
+                    r.deliver(vec![forged_piece(400 + trial * 1000 + n, u64::from(n))]);
+                    r.now += Duration::from_millis(step);
+                    t += step;
+                }
+            };
+            trickle(&mut r, 200);
+            r.deliver(vec![first]);
+            trickle(&mut r, 5);
+            r.deliver(vec![second]);
+            trickle(&mut r, 5);
+            r.deliver(d[1..].to_vec());
+            assert!(
+                r.client.complete(),
+                "step {step} trial {trial}: {}",
+                r.client.describe()
+            );
+        }
+    }
+}
+
+#[test]
+fn planted_hello_retry_requests_do_not_multiply_a_forged_server_hello() {
+    // sixteen forged HelloRetryRequests with cookies of their own (the
+    // first is answered), the genuine ServerHello to ClientHello1, then
+    // one, two or four forged ServerHellos at message_seq 1 before the
+    // rest of its flight: each forged ServerHello was derived once per
+    // stored HelloRetryRequest, each with an eviction (re-review: 284,
+    // 86 and 14 of 300 complete); now only the sent ClientHello2's
+    // answer is made, and one ServerHello evicts at most one candidate
+    for k in [1u64, 2, 4] {
+        for trial in 0..50u64 {
+            let mut r = Run::new(script());
+            let ch = r.hello();
+            for i in 0..16u32 {
+                let hrr = server_hello(
+                    ProtocolVersion::DTLS1_2,
+                    CipherSuite::TLS_AES_128_GCM_SHA256,
+                    dtls13_codec::HELLO_RETRY_REQUEST_RANDOM,
+                    &[
+                        Extension::SelectedVersion(ProtocolVersion::DTLS1_3),
+                        Extension::Cookie(&(i + 1000 * trial as u32).to_be_bytes()),
+                    ],
+                );
+                r.deliver(vec![plain_message(
+                    HandshakeType::SERVER_HELLO,
+                    0,
+                    u64::from(i),
+                    &hrr,
+                )]);
+            }
+            r.client_out();
+            let d = r.server.answer(&ch, &mut |_| {});
+            r.deliver(vec![d[0].clone()]);
+            for i in 0..k {
+                r.deliver(vec![forged_sh_datagram(1, 100 + i)]);
+            }
+            r.deliver(d[1..].to_vec());
+            assert!(
+                r.client.complete(),
+                "k {k} trial {trial}: {}",
+                r.client.describe()
+            );
+        }
+    }
 }

@@ -2295,14 +2295,27 @@ comes in a second pull request.
     a (rate-limited) hint to resend it (the server's pool may ask for
     missing fragments, §7 "As implemented (streaming)");
   - **every HelloRetryRequest and ServerHello is a candidate.** The
-    server's epoch-0 messages are reassembled apart (up to 8 at once, by
-    `message_seq`, type and length; a whole message is taken as it is,
+    server's epoch-0 messages are reassembled apart (up to 32 at once
+    and 64 KiB in all, by `message_seq`, type and length; a whole message is taken as it is,
     so a forged whole copy cannot spoil the pieces of a genuine one).
     Each distinct HelloRetryRequest (at message_seq 0) is kept with its
-    ClientHello2 (at most 4), and each distinct ServerHello (at
-    message_seq 0, answering ClientHello1, or at 1, answering any
-    ClientHello2 it is consistent with: the suite and the requested
-    group, RFC 8446 §4.1.4, §4.2.8) becomes a candidate (at most 16). Its
+    ClientHello2 (at most 16), and each distinct ServerHello (at
+    message_seq 0, answering ClientHello1, or at 1, answering a
+    ClientHello2 **that went out** and it is consistent with: the suite
+    and the requested group, RFC 8446 §4.1.4, §4.2.8) becomes a
+    candidate (at most 16). Only the ClientHello2s sent count: the
+    re-review of the pull request planted 16 forged HelloRetryRequests
+    (never answered) and made each forged ServerHello at message_seq 1
+    one candidate per HelloRetryRequest, each with an eviction, so that
+    one to four forged datagrams flushed the table (284, 86, 14 of 300
+    handshakes completed); now a ServerHello makes one candidate per
+    ClientHello it can answer, one or two in practice. The table of
+    HelloRetryRequests stays at 16: a genuine one not answered yet (a
+    forged one came first) is answered when its copy comes while the
+    flight is ClientHello1 again, and with four entries forged ones
+    pushed it out first (34 of 10,000 simulated seeds stalled instead of
+    2). Limiting a ServerHello to one eviction was tried too and did
+    worse (its second candidate, the genuine one, was dropped). Its
     share is completed once (`KxPending::agree`, which keeps the key
     pair; one ML-KEM decapsulation per hybrid ServerHello), its key
     schedule run, and only a record layer with the server's handshake
@@ -2320,8 +2333,12 @@ comes in a second pull request.
     the server's (its sender knew our key
     share, so it saw our ClientHello: beyond a blind forger), and its
     state becomes the connection's. A record that no candidate opens is
-    kept (16 records, 16 KiB at most, the oldest give way) and tried
-    again whenever a candidate is added, so a flight whose records come
+    kept (16 records, 16 KiB at most; when full, one at random gives way,
+    so junk records behind a genuine reordered one push it out only by
+    chance) and tried again whenever a candidate is added, with the
+    candidates added since it was last tried only (re-review: trying all
+    kept records with all candidates cost 1.1 ms per forged ServerHello
+    with full tables; now 0.13 ms, most of it the key agreement), so a flight whose records come
     before its ServerHello (reordering, or a ServerHello still in
     pieces) is not lost (review of the M13 pull request: it was dropped
     until the server's retransmission). The ClientHello flight is
@@ -2362,11 +2379,24 @@ comes in a second pull request.
     WaitServerHello. Now, in a full table, one entry older than a
     quarter of the retransmission timer (250 ms at first) gives way, at
     random; when all are younger, among candidates and
-    HelloRetryRequests (never the one answered) one at random as well,
-    so forgeries that race ahead of the genuine ServerHello cannot keep
-    it out and a burst behind it removes it only by chance (one in
-    sixteen per forgery); among reassemblies the newcomer is not taken,
-    so a message in pieces in progress is kept.
+    HelloRetryRequests (never the one answered, and first those whose
+    ClientHello2 never went out) one at random as well, so forgeries
+    that race ahead of the genuine ServerHello cannot keep it out and a
+    burst behind it removes it only by chance (one in sixteen per
+    forgery). Among reassemblies the newcomer is always taken and the
+    one **least recently added to** gives way. The first fix refused the
+    newcomer while every entry was fresh; the re-review showed that a
+    slow blind trickle of pieces, each claiming a new length, kept all
+    eight entries fresh, so the genuine ServerHello's first piece was
+    refused on every retransmission (33 pieces a second: 113 of 200
+    taken; 100 a second, about 12 KB/s: none). The pieces of a genuine
+    message come within one flight, so a forger now has to add 32
+    pieces between two of them (32 / g pieces a second for a gap g
+    between them, 3,200 a second for 10 ms), and a retransmission adds
+    to the same copy again. *Bound*: no policy keeps a fragmented
+    unprotected message safe from a blind forger fast enough to
+    replace the whole table between two of its pieces; this one makes
+    that rate the table size over the gap, rather than a trickle.
   - A handshake that ends before it completed reports no `negotiated`
     and no `alpn` (they are set as the server's messages come). A
     CertificateEntry extension of the server is unsupported_extension:
@@ -2379,8 +2409,8 @@ comes in a second pull request.
     wins the race against the genuine one, when every genuine reply to
     ClientHello1 is lost and the server's refusal of the forged cookie
     never arrives, stalls the handshake until its deadline. A forger who
-    sends forgeries without pause can keep the tables full: each forgery
-    behind the genuine ServerHello removes it with probability 1/16, so
+    sends forgeries without pause can keep the tables full: each forged
+    ServerHello behind the genuine one removes it with probability 1/16, so
     a burst long enough between the ServerHello and its next records
     removes it, and then only a retransmission of the server brings it
     back (its records are kept and confirm it at once). The simulator
@@ -2395,7 +2425,13 @@ comes in a second pull request.
     all with hybrid hellos at an MTU of 300 (the ServerHello in about
     five datagrams, each followed by a burst) and 10 % loss or more;
     without forgeries none fails. Before the review's changes the
-    adaptive forger stalled about 40 % of its seeds. This client ignores
+    adaptive forger stalled about 40 % of its seeds. After the
+    re-review's changes, with half of the forging seeds also sending the
+    trickle (five ServerHello pieces of new lengths 10 ms apart behind
+    every datagram, about 100 a second): 5 of 10,000 seeds fail, all
+    hybrid, all but one adaptive at an MTU of 300; without the trickle
+    2. The code of the first fix stalled about 770 of 10,000 with the
+    trickle. This client ignores
     unprotected alerts, so forged alerts change nothing; what such a
     forger achieves is a delay up to the handshake deadline, never a
     failed handshake with an alert. An on-path attacker that can read
@@ -3999,14 +4035,15 @@ Uses:
   (1 - loss)^k per transmission).
 
 - As done in M13: `client_simulation.rs`, 300 seeds (`SIM_CLIENT_SEEDS`;
-  10,000 run locally, 16 fail, all of the residual risk of §3.12 "As
+  10,000 run locally, 5 fail, all of the residual risk of §3.12 "As
   implemented (M13)"): the library's client against the library's server
   with the losses, duplication, jitter, MTUs and path MTU changes above,
   hybrid and classical hellos, KeyUpdates both ways in a third of the
   seeds, and forgeries both ways in half of them, among them ServerHellos
   and HelloRetryRequests of the forger's own, whole or in pieces; half
   the forging seeds with the adaptive forger (added after the review of
-  the M13 pull request).
+  the M13 pull request), and half of them with a steady trickle of
+  ServerHello pieces of new lengths (after the re-review).
 
 ### 9.3 Fuzzing (cargo-fuzz)
 

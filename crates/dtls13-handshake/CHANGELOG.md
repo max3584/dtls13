@@ -23,8 +23,10 @@ follow the rules in docs/DESIGN.md ("Library hygiene").
   candidate (16 at most, cheap: a trial read layer each; one key
   agreement per ServerHello) until a protected record picks one;
   records that no candidate opens yet are kept and tried again when one
-  is added; a full table gives way at random, not by anything the peer
-  can count up (docs/DESIGN.md §3.12, "As implemented (M13)"). The final flight is retransmitted until an ACK or
+  is added (with the new candidates only); a full table gives way at
+  random, not by anything the peer can count up, and a ServerHello in
+  pieces is reassembled apart from forged pieces (32 copies, the least
+  recently added to gives way) (docs/DESIGN.md §3.12, "As implemented (M13)"). The final flight is retransmitted until an ACK or
   a post-handshake message of the server acknowledges it; data may go
   from `Event::HandshakeComplete` on.
 - `Stats::hello_retry_requests`; `Stats::flight_restarts` also counts the

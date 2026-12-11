@@ -11,6 +11,9 @@
 //! and filling the gap before its next records). Every run completes and
 //! echoes data; a share of them also updates keys both ways under loss.
 //!
+//! Half the forging seeds add a steady trickle of ServerHello pieces of
+//! new lengths (about 100 a second).
+//!
 //! `SIM_SEED=<n>` runs one seed, `SIM_CLIENT_SEEDS=<n>` sets how many
 //! (default 300).
 
@@ -44,6 +47,9 @@ struct Scenario {
     mtu: usize,
     hybrid: bool,
     key_updates: bool,
+    /// On top of the forgeries, a steady trickle of ServerHello pieces,
+    /// each claiming a new length (the re-review of the M13 pull request).
+    trickle: bool,
 }
 
 impl Scenario {
@@ -67,6 +73,7 @@ impl Scenario {
             mtu,
             hybrid,
             key_updates: r.chance(0.3),
+            trickle: r.chance(0.5),
         }
     }
 }
@@ -277,6 +284,36 @@ fn forgeries(
     out
 }
 
+/// A steady trickle towards the client: behind every datagram, five
+/// ServerHello pieces 10 ms apart, each at message_seq 0 or 1 and claiming
+/// a length of its own (about 100 pieces a second while the handshake
+/// runs): with a table that refused newcomers while it was fresh, the
+/// genuine ServerHello in pieces never found a place.
+fn trickle_of_pieces(rng: &mut Rng, to: usize) -> Vec<(Duration, Vec<u8>)> {
+    if to != CLIENT {
+        return Vec::new();
+    }
+    (0..5u64)
+        .map(|i| {
+            let mut body = vec![0u8; 100];
+            rng.fill(&mut body);
+            let length = 200 + rng.below(3000) as u32;
+            let seq = rng.below(2) as u16;
+            (
+                Duration::from_millis(10 * i),
+                record(
+                    HandshakeType::SERVER_HELLO,
+                    seq,
+                    length,
+                    0,
+                    &body,
+                    rng.below(50),
+                ),
+            )
+        })
+        .collect()
+}
+
 /// Whether an epoch-0 handshake datagram carries a ClientHello piece, and
 /// a ServerHello or HelloRetryRequest piece.
 fn hello_kinds(d: &[u8]) -> (bool, bool) {
@@ -349,10 +386,19 @@ fn run_seed(seed: u64) -> Result<Duration, String> {
             .with_mtu_change(Duration::from_secs(3), Some(900));
     }
     sim.set_links(SERVER, CLIENT, link);
-    if sc.forge && sc.adaptive {
-        sim.set_interceptor(Box::new(adaptive_forgeries));
-    } else if sc.forge {
-        sim.set_interceptor(Box::new(forgeries));
+    let (adaptive, trickle) = (sc.adaptive, sc.trickle);
+    if sc.forge {
+        sim.set_interceptor(Box::new(move |r, at, f, t, d| {
+            let mut out = if adaptive {
+                adaptive_forgeries(r, at, f, t, d)
+            } else {
+                forgeries(r, at, f, t, d)
+            };
+            if trickle {
+                out.extend(trickle_of_pieces(r, t));
+            }
+            out
+        }));
     }
     let mut server = server(&sim, sc.mtu);
     let mut client = client(&sim, &sc, sim.now());
