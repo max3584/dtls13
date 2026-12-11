@@ -2541,7 +2541,9 @@ DTLS 1.3 until a DTLS 1.2 server's first flight is taken; `key_update` is
     answered (a DTLS 1.3 server), unless that ClientHello2 went out
     twice more unanswered: a forged HelloRetryRequest answered before the
     server's HelloVerifyRequest stalled the handshake otherwise (the
-    simulator's find). A ServerHello restarts the count;
+    simulator's find). A ServerHello does not restart the count (it may
+    be forged: one forged ServerHello per retransmission kept the
+    server's HelloVerifyRequest out, the final re-review);
   - a **DTLS 1.2 ServerHello** (no supported_versions): legacy_version
     DTLS 1.2, a DTLS 1.2 suite offered, null compression. **The downgrade
     sentinel** (RFC 8446 §4.1.3: a TLS 1.3 client "MUST check that the
@@ -2568,14 +2570,24 @@ DTLS 1.3 until a DTLS 1.2 server's first flight is taken; `key_update` is
     Each new ServerHello or message tries the flights it completes,
     newest first, and each retransmission of the server (a copy of a
     message taken) the flights not tried yet, oldest first, at most once
-    per acknowledgement delay; 8 checks per call, a flight refused is
-    never checked again (1024 remembered). The review had 15 forged
+    per acknowledgement delay, first those all of whose messages came
+    again (the server resends its whole flight; a forger's copies come
+    again only if it replays them), then the others; 8 signature checks
+    per call (cheap refusals, a message that does not decode, do not
+    count; 64 flights looked at at most), a flight refused is never
+    checked again (1024 remembered). The final re-review starved the
+    server's flight with forged ServerHello, ServerKeyExchange and
+    Certificate triples sent with every datagram of the server's: the
+    oldest-first sweep ranked the server's flight about 40th, at 8 checks
+    per retransmission (3 of 40 probe cases failed); all 40 complete
+    now, with up to 40 triples per datagram. The review had 15 forged
     ServerHellos and a forged Certificate next to the genuine ServerHello
     take every check of the newest-first pass, with retransmissions
     ignored as known copies: the handshake failed at its deadline. Now
-    forgeries delay the server's flight by at most one retransmission
-    per 8 forged flights in front of it, and a forged message costs at
-    most 8 checks (about 40 µs a forged ServerKeyExchange measured). The
+    a forger who does not replay its own forgeries delays the server's
+    flight by one retransmission at most; one who does, by one
+    retransmission per 8 replayed forged flights (each refused once and
+    never again), and a forged message costs at most 8 signature checks (about 40 µs a forged ServerKeyExchange measured). The
     flights are: a ServerHello at message_seq n, a
     Certificate at n+1, a ServerKeyExchange at n+2, a
     CertificateRequest perhaps, a ServerHelloDone. The ServerKeyExchange
@@ -4190,7 +4202,7 @@ Uses:
   (1 - loss)^k per transmission).
 
 - As done in M13: `client_simulation.rs`, 300 seeds (`SIM_CLIENT_SEEDS`;
-  10,000 run locally, 4 fail, all of the residual risk of §3.12 "As
+  10,000 run locally, 4 or 5 fail (runs differ: the client draws real random), all DTLS 1.3, all of the residual risk of §3.12 "As
   implemented (M13)"): the library's client against the library's server
   with the losses, duplication, jitter, MTUs and path MTU changes above,
   hybrid and classical hellos, KeyUpdates both ways in a third of the

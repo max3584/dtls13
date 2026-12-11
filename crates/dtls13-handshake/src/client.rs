@@ -153,6 +153,9 @@ const MAX_FLIGHT4_BYTES: usize = 64 * 1024;
 const MAX_FLIGHT4_TRIED: usize = 1024;
 /// DTLS 1.2: the flights checked when a message comes.
 const MAX_FLIGHT4_CHECKS: usize = 8;
+/// DTLS 1.2: the flights looked at per call (decoded; the signature only
+/// counts towards `MAX_FLIGHT4_CHECKS`).
+const MAX_FLIGHT4_SCAN: usize = 64;
 /// DTLS 1.2: the earlier ClientHello2s kept.
 const MAX_PREVIOUS_HELLOS: usize = 3;
 const MAX_EARLY_BYTES: usize = 16 * 1024;
@@ -298,12 +301,13 @@ struct HelloPhase {
     next_serial: u64,
     early_tried: u64,
     /// New reassembly copies started by the datagram being processed.
-    new_copies: usize,
+    /// (per table: the ServerHellos', DTLS 1.2's rest of flight 4).
+    new_copies: [usize; 2],
     /// DTLS 1.2: the ClientHello2 answering the HelloVerifyRequest taken
     /// (RFC 6347 §4.2.1), with its message_seq.
     hvr: Option<(u16, Vec<u8>)>,
     /// How many times the flight went out again on the timer since it was
-    /// made, or since a ServerHello came (see `take_hello_verify_request`).
+    /// made (see `take_hello_verify_request`).
     hvr_retransmissions: u32,
     /// The ClientHello2s of earlier cookies, newest first (a few): the
     /// server may have taken one of them (see `Client12`'s alternatives).
@@ -368,6 +372,8 @@ struct Hello12 {
     answers: (u16, Vec<u8>),
     added: Instant,
     serial: u64,
+    /// A copy came again (the server's retransmission, or a replay).
+    resent: bool,
 }
 
 /// A whole message of flight 4 after the ServerHello.
@@ -375,6 +381,8 @@ struct Msg12 {
     msg: Message,
     added: Instant,
     serial: u64,
+    /// A copy came again (the server's retransmission, or a replay).
+    resent: bool,
 }
 
 /// An epoch-0 message of the server being reassembled.
@@ -403,6 +411,36 @@ impl HelloPhase {
                         .matches(frag)
                     })
             })
+    }
+
+    /// DTLS 1.2: marks the flight-4 entries that `frag` is a piece of, or
+    /// `msg` a copy of, as sent again.
+    fn mark_resent(&mut self, frag: Option<&HandshakeFragment<'_>>, msg: Option<&Message>) {
+        let Some(f) = self.flight4.as_mut() else {
+            return;
+        };
+        let hit = |t: &Taken| {
+            frag.is_some_and(|fr| t.matches(fr))
+                || msg.is_some_and(|m| {
+                    t.msg_type == m.msg_type && t.message_seq == m.message_seq && t.body == m.body
+                })
+        };
+        for h in &mut f.hellos {
+            if hit(&h.sh) {
+                h.resent = true;
+            }
+        }
+        for m in &mut f.msgs {
+            let t = Taken {
+                msg_type: m.msg.msg_type,
+                message_seq: m.msg.message_seq,
+                body: core::mem::take(&mut m.msg.body),
+            };
+            if hit(&t) {
+                m.resent = true;
+            }
+            m.msg.body = t.body;
+        }
     }
 
     fn known_message(&self, msg: &Message) -> bool {
@@ -869,7 +907,7 @@ impl Client13 {
                 early_bytes: 0,
                 next_serial: 0,
                 early_tried: 0,
-                new_copies: 0,
+                new_copies: [0; 2],
                 hvr: None,
                 hvr_retransmissions: 0,
                 hvr_previous: Vec::new(),
@@ -1089,7 +1127,7 @@ impl Client13 {
             self.stats.bytes_received += datagram.len() as u64;
         }
         if let Some(h) = self.hello.as_mut() {
-            h.new_copies = 0;
+            h.new_copies = [0; 2];
         }
         let incoming = self.process(now, datagram);
         // a candidate was added: the records that came before its keys
@@ -1441,6 +1479,7 @@ impl Client13 {
         // retransmitted (or anyone replayed it)
         if hello.known(frag) {
             let flight4 = hello.flight4.is_some();
+            hello.mark_resent(Some(frag), None);
             self.peer_retransmitted(now);
             if flight4 {
                 // DTLS 1.2: flight 4 again (see `on_hello_message`)
@@ -1457,11 +1496,11 @@ impl Client13 {
         let class = is_flight4_rest(frag.msg_type);
         let in_class = |c: &&Copy| is_flight4_rest(c.msg_type) == class;
         if !hello.copies.iter().any(same) {
-            if hello.new_copies >= MAX_NEW_COPIES {
+            if hello.new_copies[usize::from(class)] >= MAX_NEW_COPIES {
                 self.stats.fragments_dropped += 1;
                 return;
             }
-            hello.new_copies += 1;
+            hello.new_copies[usize::from(class)] += 1;
             let Ok(r) = Reassembler::starting_at(limits, frag.message_seq) else {
                 return;
             };
@@ -1535,6 +1574,7 @@ impl Client13 {
                 .flatten();
             let flight4 = hello.flight4.is_some()
                 && (is_flight4_rest(msg.msg_type) || msg.msg_type == HandshakeType::SERVER_HELLO);
+            hello.mark_resent(None, Some(&msg));
             match again {
                 Some(i) => {
                     if let Err(e) = self.answer_retry(now, i) {
@@ -2045,10 +2085,10 @@ impl Client13 {
         self.config.provider.fill_random(&mut random)?;
         let min_age = self.timer.ack_delay();
         let hello = self.hello.as_mut().ok_or(Error::Internal("no hello"))?;
-        // a ServerHello answers the ClientHello2 that went out: the
-        // count of its retransmissions starts again (a forged cookie is
-        // then taken only after two more unanswered ones)
-        hello.hvr_retransmissions = 0;
+        // (the count of the flight's retransmissions is not reset here:
+        // the ServerHello may be forged, and a forger that sent one per
+        // retransmission kept the server's HelloVerifyRequest out, the
+        // final re-review)
         let f4 = hello.flight4.get_or_insert_with(|| Flight4 {
             hellos: Vec::new(),
             msgs: Vec::new(),
@@ -2072,6 +2112,7 @@ impl Client13 {
             answers,
             added: now,
             serial: f4.next_serial,
+            resent: false,
         });
         f4.next_serial += 1;
         let new = f4.hellos.len() - 1;
@@ -2111,6 +2152,7 @@ impl Client13 {
             msg,
             added: now,
             serial: f4.next_serial,
+            resent: false,
         });
         f4.next_serial += 1;
         let new = f4.msgs.len() - 1;
@@ -2149,75 +2191,92 @@ impl Client13 {
             return;
         };
         let newest_first = !matches!(sweep, Sweep::Retransmission);
-        let at = |seq: u16, t: HandshakeType| -> Vec<usize> {
-            let mut v: Vec<usize> = f4
-                .msgs
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| m.msg.message_seq == seq && m.msg.msg_type == t)
-                .map(|(i, _)| i)
-                .collect();
-            if newest_first {
-                v.reverse();
-            }
-            v
-        };
         let serial = |i: usize| f4.msgs.get(i).map_or(u64::MAX, |m| m.serial);
         let mut order: Vec<usize> = (0..f4.hellos.len()).collect();
         if newest_first {
             order.reverse();
         }
         let mut flights: Vec<(usize, Vec<usize>, [u64; 5])> = Vec::new();
-        'outer: for hi in order {
-            let Some(h) = f4.hellos.get(hi) else {
-                continue;
+        // on a retransmission, first the flights all of whose messages came
+        // again: the server's retransmission sends its whole flight, a
+        // forger's copies come again only if it replays them (the final
+        // re-review starved the server's flight behind older forged ones)
+        let passes: &[bool] = if newest_first {
+            &[false]
+        } else {
+            &[true, false]
+        };
+        for &only_resent in passes {
+            let at = |seq: u16, t: HandshakeType| -> Vec<usize> {
+                let mut v: Vec<usize> = f4
+                    .msgs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.msg.message_seq == seq && m.msg.msg_type == t)
+                    .filter(|(_, m)| !only_resent || m.resent)
+                    .map(|(i, _)| i)
+                    .collect();
+                if newest_first {
+                    v.reverse();
+                }
+                v
             };
-            if let Sweep::Hello(n) = sweep
-                && n != hi
-            {
-                continue;
-            }
-            let s = h.sh.message_seq;
-            let (Some(s1), Some(s2), Some(s3), Some(s4)) = (
-                s.checked_add(1),
-                s.checked_add(2),
-                s.checked_add(3),
-                s.checked_add(4),
-            ) else {
-                continue;
-            };
-            for c in at(s1, HandshakeType::CERTIFICATE) {
-                for k in at(s2, HandshakeType::SERVER_KEY_EXCHANGE) {
-                    let mut tails: Vec<Vec<usize>> = at(s3, HandshakeType::SERVER_HELLO_DONE)
-                        .into_iter()
-                        .map(|d| vec![d])
-                        .collect();
-                    for r in at(s3, HandshakeType::CERTIFICATE_REQUEST) {
-                        for d in at(s4, HandshakeType::SERVER_HELLO_DONE) {
-                            tails.push(vec![r, d]);
-                        }
-                    }
-                    for tail in tails {
-                        let mut set = vec![c, k];
-                        set.extend(tail);
-                        if let Sweep::Msg(n) = sweep
-                            && !set.contains(&n)
-                        {
-                            continue;
-                        }
-                        let key = match set.as_slice() {
-                            [c, k, d] => [h.serial, serial(*c), serial(*k), u64::MAX, serial(*d)],
-                            [c, k, r, d] => {
-                                [h.serial, serial(*c), serial(*k), serial(*r), serial(*d)]
+            'outer: for &hi in &order {
+                let Some(h) = f4.hellos.get(hi) else {
+                    continue;
+                };
+                if only_resent && !h.resent {
+                    continue;
+                }
+                if let Sweep::Hello(n) = sweep
+                    && n != hi
+                {
+                    continue;
+                }
+                let s = h.sh.message_seq;
+                let (Some(s1), Some(s2), Some(s3), Some(s4)) = (
+                    s.checked_add(1),
+                    s.checked_add(2),
+                    s.checked_add(3),
+                    s.checked_add(4),
+                ) else {
+                    continue;
+                };
+                for c in at(s1, HandshakeType::CERTIFICATE) {
+                    for k in at(s2, HandshakeType::SERVER_KEY_EXCHANGE) {
+                        let mut tails: Vec<Vec<usize>> = at(s3, HandshakeType::SERVER_HELLO_DONE)
+                            .into_iter()
+                            .map(|d| vec![d])
+                            .collect();
+                        for r in at(s3, HandshakeType::CERTIFICATE_REQUEST) {
+                            for d in at(s4, HandshakeType::SERVER_HELLO_DONE) {
+                                tails.push(vec![r, d]);
                             }
-                            _ => continue,
-                        };
-                        if f4.tried.contains(&key) {
-                            continue;
                         }
-                        flights.push((hi, set, key));
-                        if flights.len() >= MAX_FLIGHT4_CHECKS {
-                            break 'outer;
+                        for tail in tails {
+                            let mut set = vec![c, k];
+                            set.extend(tail);
+                            if let Sweep::Msg(n) = sweep
+                                && !set.contains(&n)
+                            {
+                                continue;
+                            }
+                            let key = match set.as_slice() {
+                                [c, k, d] => {
+                                    [h.serial, serial(*c), serial(*k), u64::MAX, serial(*d)]
+                                }
+                                [c, k, r, d] => {
+                                    [h.serial, serial(*c), serial(*k), serial(*r), serial(*d)]
+                                }
+                                _ => continue,
+                            };
+                            if f4.tried.contains(&key) || flights.iter().any(|f| f.2 == key) {
+                                continue;
+                            }
+                            flights.push((hi, set, key));
+                            if flights.len() >= MAX_FLIGHT4_SCAN {
+                                break 'outer;
+                            }
                         }
                     }
                 }
@@ -2225,7 +2284,11 @@ impl Client13 {
         }
         let mut result = None;
         let mut refused = Vec::new();
+        let mut verifies = 0usize;
         for (hi, set, key) in flights {
+            if verifies >= MAX_FLIGHT4_CHECKS {
+                break;
+            }
             let (Some(h), Some(msgs)) = (
                 f4.hellos.get(hi),
                 set.iter()
@@ -2234,7 +2297,7 @@ impl Client13 {
             ) else {
                 continue;
             };
-            match self.check_flight4(h, &msgs) {
+            match self.check_flight4(h, &msgs, &mut verifies) {
                 Ok(handoff) => {
                     result = Some(Ok(handoff));
                     break;
@@ -2297,6 +2360,7 @@ impl Client13 {
         &self,
         f4: &Hello12,
         msgs: &[Message],
+        verifies: &mut usize,
     ) -> Result<crate::client12::Handoff12, Error> {
         let codec = self.config.limits.codec;
         let sh = ServerHello::decode_exact_with(&f4.sh.body, codec)
@@ -2344,6 +2408,7 @@ impl Client13 {
             &sh.random,
             &params_bytes,
         );
+        *verifies += 1;
         self.config
             .verifier
             .verify_signature(

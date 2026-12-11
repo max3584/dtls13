@@ -1358,3 +1358,174 @@ fn a_forged_hello_retry_request_before_the_hello_verify_request() {
     assert!(p.client.complete(), "{}", p.client.describe());
     assert_eq!(p.client.conn.version(), DtlsVersion::Dtls12);
 }
+thread_local! { static PRE: std::cell::RefCell<bool> = const { std::cell::RefCell::new(false) }; }
+/// The final re-review's probe: `per` forged (ServerHello,
+/// ServerKeyExchange, Certificate) triples with every datagram of the
+/// server's that carries handshake messages, ahead of it, behind it, or
+/// (with `PRE`) before the whole flight.
+fn starve(mtu: usize, per: u8, ahead: bool) -> (bool, String) {
+    let mut p = pair(
+        server12("server-p256"),
+        Arc::new(builder12().with_mtu(mtu).build().unwrap()),
+        "localhost",
+    );
+    let start = p.now;
+    let mut sh: Option<(u16, Vec<u8>)> = None;
+    let mut ctr: u32 = 0;
+    drive_tampered(&mut p, Duration::from_secs(70), |_, d| {
+        if sh.is_none()
+            && let Some((_, s)) = hs_seqs(&d)
+                .into_iter()
+                .find(|(t, _)| *t == HandshakeType::SERVER_HELLO.0)
+        {
+            let mut b = Vec::new();
+            map_handshake(&d, |t, x| {
+                if t == HandshakeType::SERVER_HELLO {
+                    b = x.clone()
+                }
+            });
+            sh = Some((s, b));
+        }
+        let Some((seq, shb)) = sh.clone() else {
+            return Some(d);
+        };
+        if hs_seqs(&d).is_empty() {
+            return Some(d);
+        }
+        let mut forged = Vec::new();
+        for _ in 0..per {
+            ctr += 1;
+            let mut f = shb.clone();
+            let c = ctr;
+            rewrite_sh(&mut f, move |h, _| {
+                h.random[3..7].copy_from_slice(&c.to_be_bytes())
+            });
+            forged.extend(record(HandshakeType::SERVER_HELLO, seq, &f));
+            let mut ske = vec![3, 0, 23, 65, 4];
+            ske.extend_from_slice(&[0x6b; 64]);
+            ske.extend_from_slice(&[4, 3, 0, 8]);
+            ske.extend_from_slice(&c.to_be_bytes());
+            ske.extend_from_slice(&[0; 4]);
+            forged.extend(record(HandshakeType::SERVER_KEY_EXCHANGE, seq + 2, &ske));
+            forged.extend(record(HandshakeType::CERTIFICATE, seq + 1, &{
+                let mut v = vec![0xAA; 33];
+                v[..4].copy_from_slice(&c.to_be_bytes());
+                v
+            }));
+        }
+        if d.len() > 3 && u16::from_be_bytes([d[3], d[4]]) != 0 {
+            return Some(d);
+        }
+        let forged = {
+            let mut hs = Vec::new();
+            let mut pos = 0;
+            while pos + 13 <= forged.len() {
+                let len = usize::from(u16::from_be_bytes([forged[pos + 11], forged[pos + 12]]));
+                hs.extend_from_slice(&forged[pos + 13..pos + 13 + len]);
+                pos += 13 + len;
+            }
+            let mut r = vec![ContentType::HANDSHAKE.0, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 9];
+            r.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+            r.extend_from_slice(&hs);
+            r
+        };
+        let mut msgs: Vec<(HandshakeType, u16, Vec<u8>)> = Vec::new();
+        let mut k = 0u16;
+        map_handshake(&d, |t, b| {
+            msgs.push((t, seq + k, b.clone()));
+            k += 1;
+        });
+        let whole = msgs
+            .first()
+            .is_some_and(|m| m.0 == HandshakeType::SERVER_HELLO)
+            && msgs.iter().any(|m| m.0 == HandshakeType::SERVER_HELLO_DONE);
+        let mut out = Vec::new();
+        if PRE.with(|x| *x.borrow()) && ahead {
+            out.extend(forged);
+            out.extend(d);
+        } else if ahead && whole && msgs.len() > 1 {
+            out.extend(record(msgs[0].0, msgs[0].1, &msgs[0].2));
+            out.extend(forged);
+            for (t, s, b) in &msgs[1..] {
+                out.extend(record(*t, *s, b));
+            }
+        } else if ahead {
+            out.extend(forged);
+            out.extend(d);
+        } else {
+            out.extend(d);
+            out.extend(forged);
+        }
+        Some(out)
+    });
+    let el = p.now.duration_since(start);
+    (
+        p.client.complete(),
+        format!("t={el:?} {:?}", p.client.conn.stats()),
+    )
+}
+
+#[test]
+fn forged_flights_ahead_of_the_server_s_do_not_starve_it() {
+    // the oldest-first sweep of a retransmission once ranked the server's
+    // flight behind dozens of forged ones (8 checks per retransmission:
+    // failed at 59f20c3); the flights whose messages all came again are
+    // checked first now, and only signature checks count
+    for mtu in [300usize, 1200] {
+        for per in [3u8, 6, 12, 24, 40] {
+            for ahead in [true, false] {
+                for pre in [false, true] {
+                    PRE.with(|x| *x.borrow_mut() = pre);
+                    let (ok, st) = starve(mtu, per, ahead);
+                    assert!(ok, "mtu {mtu} per {per} ahead {ahead} pre {pre}: {st}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn forged_server_hellos_do_not_hold_off_the_hello_verify_request() {
+    // the final re-review: a forged HelloVerifyRequest wins the race, then
+    // a forged DTLS 1.2 ServerHello comes with every datagram of the
+    // server; a ServerHello reset the count of unanswered retransmissions,
+    // so the server's HelloVerifyRequest was refused for ever
+    let client = Arc::new(
+        real_builder()
+            .with_groups(&[NamedGroup::X25519, NamedGroup::SECP256R1])
+            .build()
+            .unwrap(),
+    );
+    let mut p = pair(server12("server-p256"), client, "localhost");
+    let hvr = dtls13_codec::HelloVerifyRequest {
+        server_version: ProtocolVersion::DTLS1_0,
+        cookie: &[7; 20],
+    }
+    .encode_to_vec()
+    .unwrap();
+    p.client.handle_datagram(
+        p.now,
+        &mut record(HandshakeType::HELLO_VERIFY_REQUEST, 0, &hvr),
+    );
+    let mut n = 0u8;
+    drive_tampered(&mut p, Duration::from_secs(40), |_, mut d| {
+        n = n.wrapping_add(1);
+        let sh = ServerHello {
+            legacy_version: ProtocolVersion::DTLS1_2,
+            random: [n; 32],
+            legacy_session_id_echo: &[],
+            cipher_suite: CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            legacy_compression_method: 0,
+            extensions: Some(Extensions::new(&[
+                Extension::RenegotiationInfo(&[]),
+                Extension::ExtendedMasterSecret,
+                Extension::EcPointFormats(&[0]),
+            ])),
+        }
+        .encode_to_vec()
+        .unwrap();
+        d.extend(record(HandshakeType::SERVER_HELLO, 1, &sh));
+        Some(d)
+    });
+    assert!(p.client.complete(), "{}", p.client.describe());
+}
