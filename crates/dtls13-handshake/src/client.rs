@@ -1348,7 +1348,11 @@ impl Client13 {
         }
         drop(shared);
         if made.is_empty() {
-            return Err(first_error.unwrap_or(Error::Internal("no candidate")));
+            // refused, never fatal: a forged ServerHello at message_seq 1
+            // when no ClientHello2 went out answers nothing
+            return Err(first_error.unwrap_or(Error::unexpected(
+                "a ServerHello answering no ClientHello sent",
+            )));
         }
         let min_age = self.timer.ack_delay();
         let hello = self.hello.as_mut().ok_or(Error::Internal("no hello"))?;
