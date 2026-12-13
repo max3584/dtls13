@@ -1398,8 +1398,9 @@ impl Connection13 {
     /// that the ticket should be discarded immediately"), right after the
     /// handshake, as its own post-handshake flight (RFC 9147 §5.8.4). No
     /// resumption is offered. Its only purpose is interoperability: an
-    /// OpenSSL 4.1 client can otherwise stall after the handshake
-    /// (docs/DESIGN.md §9.5, [`ServerConfigBuilder::with_empty_session_ticket`](crate::ServerConfigBuilder::with_empty_session_ticket)).
+    /// OpenSSL 4.1 client on a blocking socket can otherwise stay blocked
+    /// in `SSL_read()` after the handshake (openssl/openssl#34329,
+    /// docs/DESIGN.md §9.5, [`ServerConfigBuilder::with_empty_session_ticket`](crate::ServerConfigBuilder::with_empty_session_ticket)).
     fn start_ticket(&mut self, now: Instant) -> Result<(), Error> {
         let epoch = self
             .record

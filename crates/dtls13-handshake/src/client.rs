@@ -3317,9 +3317,10 @@ impl Client13 {
                     if outcome.complete {
                         if self.final_pending {
                             // an ACK of any transmission of the final
-                            // flight completes it (the pitfall of OpenSSL
-                            // issue 34329: the client must not wait for
-                            // anything more)
+                            // flight completes it, and nothing more is
+                            // waited for (the drop pattern of OpenSSL
+                            // issue 34329, where OpenSSL's blocking client
+                            // goes on to read application data instead)
                             self.final_acknowledged(now);
                         } else {
                             self.timer.disarm(now);

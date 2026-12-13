@@ -471,10 +471,14 @@ impl ServerConfigBuilder {
     /// Sends one NewSessionTicket right after the handshake, with
     /// `ticket_lifetime` 0 (RFC 8446 §4.6.1: "a value of zero indicates
     /// that the ticket should be discarded immediately"): no resumption is
-    /// offered. On by default, for interoperability: OpenSSL 4.1.1's
-    /// client can otherwise stop after the handshake when the server's
-    /// first datagram was lost but a later one of its flight arrived; the
-    /// ticket gets it going again (docs/DESIGN.md §9.5).
+    /// offered. On by default, for interoperability: when the server's
+    /// first datagram was lost but a later one of its flight arrived, an
+    /// OpenSSL 4.1.1 client on a blocking socket without
+    /// `SSL_MODE_AUTO_RETRY` (such as `s_client`) can complete the
+    /// handshake inside `SSL_read()` on the server's ACK and then block
+    /// waiting for application data; after a post-handshake message such
+    /// as this ticket OpenSSL returns to its caller instead
+    /// (openssl/openssl#34329, docs/DESIGN.md §9.5).
     ///
     /// The cost: one more record and its ACK per handshake, and a
     /// [`ServerConnection::key_update`](crate::ServerConnection::key_update)
