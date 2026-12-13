@@ -3,7 +3,8 @@
 //! the HelloRetryRequest paths, server names (DNS and IP) and their
 //! checks, ALPN, client certificates, application data, KeyUpdates in both
 //! directions, close, and the retransmission cases of OpenSSL issues 34328
-//! and 34329 (the client must not stall).
+//! and 34329 (the drop patterns that stall OpenSSL's client; ours must not
+//! stall).
 
 mod common;
 
@@ -785,11 +786,13 @@ fn an_unprotected_alert_is_reported_only_at_the_deadline() {
     assert_eq!(c.poll_transmit(now, &mut out), None);
 }
 
-/// OpenSSL issue 34329, our side: the server's datagram with the
-/// ServerHello is lost but a later one of its flight arrives; the client
-/// completes from the retransmission, and its final flight is
+/// OpenSSL issue 34329's drop pattern, our side: the server's datagram
+/// with the ServerHello is lost but a later one of its flight arrives; the
+/// client completes from the retransmission, and its final flight is
 /// acknowledged whether the ACK names the first or the retransmitted
-/// transmission. Then data flows, with no ticket from the server.
+/// transmission. Then data flows, with no ticket from the server (where
+/// OpenSSL's blocking client, completing on the ACK inside `SSL_read()`,
+/// waits for application data instead; docs/DESIGN.md §9.5).
 #[test]
 fn lost_server_hello_datagram() {
     let server = Arc::new(

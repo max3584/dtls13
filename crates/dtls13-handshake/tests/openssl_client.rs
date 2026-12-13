@@ -8,8 +8,8 @@
 //! `-stateless` TLS only), ALPN, client certificates, small
 //! MTUs, KeyUpdates both ways, chosen lost datagrams both ways (among them
 //! the datagram with the ServerHello, and the ACK of the client's
-//! Finished: OpenSSL issue 34329 seen from the client), the name check, and
-//! close. DTLS 1.2: the client with both versions and with DTLS 1.2 only,
+//! Finished: the drop pattern of OpenSSL issue 34329 with our client), the
+//! name check, and close. DTLS 1.2: the client with both versions and with DTLS 1.2 only,
 //! the HelloVerifyRequest (`-listen`), each suite and server key type,
 //! ALPN, client certificates, a small MTU, lost datagrams, the name check,
 //! and the downgrade sentinel of a server with both versions (taken by a
@@ -709,8 +709,9 @@ fn key_updates() {
 #[ignore = "needs OpenSSL 4.1 (OPENSSL_BIN)"]
 fn lost_datagrams() {
     // the server's first datagram (with the ServerHello) lost, the rest of
-    // its flight arriving, no tickets (OpenSSL issue 34329's case, from
-    // the client's side)
+    // its flight arriving, no tickets (OpenSSL issue 34329's drop pattern,
+    // with our client in place of OpenSSL's, which stalls there in a
+    // blocking read)
     run(
         "lost server hello",
         Case {

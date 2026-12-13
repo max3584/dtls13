@@ -2473,11 +2473,13 @@ follows it (below).
   transmissions, or implicitly by a post-handshake message of the server
   (a NewSessionTicket or a KeyUpdate in epoch 3, which a server sends
   only once it has the client's Finished, RFC 8446 §4.6.1); a server
-  retransmitting its epoch-2 flight gets it again (rate-limited). This
-  is the pitfall of OpenSSL issue 34329 (a client that answers a
-  retransmitted flight with its Finished again and then waits for
-  something more after the ACK): nothing but that ACK, or a ticket, is
-  waited for, and data flows from `HandshakeComplete` on (tests:
+  retransmitting its epoch-2 flight gets it again (rate-limited). The
+  drop pattern of OpenSSL issue 34329 (the ServerHello datagram lost, the
+  flight completed from the retransmission, no ticket after the ACK) is
+  tested here too: in OpenSSL's client it ends in a blocking read for
+  application data once the ACK completes the handshake (§9.5, issue 2);
+  this client is sans-IO and never blocks, nothing but that ACK, or a
+  ticket, is waited for, and data flows from `HandshakeComplete` on (tests:
   `lost_server_hello_datagram`, `lost_final_ack`, and OpenSSL's
   `s_server -num_tickets 0` with the ServerHello datagram lost). Past the
   retransmission limit without an acknowledgement the connection fails
@@ -2755,11 +2757,15 @@ interop results are in §9.5.
   same holds. Interop cases `no_cookie`, `no_cookie_small_hello`,
   `no_cookie_once_not_twice`.
 - **An empty NewSessionTicket after the handshake** (on by default,
-  `ServerConfigBuilder::with_empty_session_ticket`). OpenSSL 4.1.1's
-  client does not finish its handshake when the server's datagram with
-  the ServerHello is lost while a later datagram of the flight (with the
-  Finished) arrives, unless a NewSessionTicket follows the server's ACK
-  (§9.5, issue 2). So the server sends one NewSessionTicket with
+  `ServerConfigBuilder::with_empty_session_ticket`). When the server's
+  datagram with the ServerHello is lost while a later datagram of the
+  flight (with the Finished) arrives, an OpenSSL 4.1.1 client on a
+  blocking socket without `SSL_MODE_AUTO_RETRY` (s_client, for one)
+  completes the handshake on the server's ACK inside `SSL_read()`, which
+  then blocks waiting for application data instead of returning, unless
+  a NewSessionTicket follows the ACK: OpenSSL returns to its caller after
+  a post-handshake message (§9.5, issue 2; openssl/openssl#34329). So the
+  server sends one NewSessionTicket with
   `ticket_lifetime` 0 (RFC 8446 §4.6.1: "a value of zero indicates that
   the ticket should be discarded immediately") and an 8-byte random
   ticket, no extensions: no resumption is offered (§2). It is a
@@ -4359,26 +4365,41 @@ and CertificateVerify and decrypted our records in every recording.
      the matrix (`lost_key_update` drops the server's KeyUpdate instead).
   2. When the server's datagram with the ServerHello is lost but a later
      datagram of its flight (with the Finished) arrives, the client
-     buffers the Finished, completes the flight from the retransmission,
-     sends its Finished, receives the retransmitted Finished while it
-     waits for the ACK of its own, and after the server's ACK never gets
-     to "negotiation finished" nor sends application data. Reproduced
-     between OpenSSL's own s_server and s_client (the review of the M9
-     pull request; checked again here): `s_server -dtls1_3 -mtu 600
-     -num_tickets 0`, the server's first datagram after the
-     HelloRetryRequest dropped, the client's data typed after the
-     handshake. With s_server's default two NewSessionTickets the same
-     run completes: the tickets that follow the ACK get the client going
-     again, which is why it was first thought to depend on how the flight
-     is packed. With the client's state machine instrumented, the write
-     transition after the ACK stays short of `TLS_ST_OK` (apparently the
-     ACK owed for the retransmitted Finished, `ack_for_retransmit`). A
-     server without NewSessionTickets, as ours was, exposes every OpenSSL
-     4.1.1 client to it; hence the empty NewSessionTicket (§3.13, "As
-     implemented (M9)"), with which the cases `lost_server_hello` and
-     `no_cookie_once_not_twice` complete (and stall without it).
-  Neither is filed upstream yet; drafts of both reports were written for
-  the owner. OpenSSL issues #32891 and #33715 are close but not the same.
+     completes the flight from the retransmission, sends its Finished,
+     and after the server's ACK never gets to "negotiation finished" nor
+     sends application data. Reproduced between OpenSSL's own s_server
+     and s_client (the review of the M9 pull request; checked again
+     here): `s_server -dtls1_3 -mtu 600 -num_tickets 0`, the server's
+     first datagram after the HelloRetryRequest dropped, the client's
+     data typed after the handshake. With s_server's default two
+     NewSessionTickets the same run completes. Filed as
+     openssl/openssl#34329; the OpenSSL maintainer's analysis
+     (2026-12-11) puts the cause in how s_client's blocking I/O meets the
+     record layer, not in the server's retransmissions, either state
+     machine, or how the flight is packed (our earlier readings: the
+     write transition short of `TLS_ST_OK`, the flight's packing). The
+     timeout that retransmits ClientHello2 makes s_client's first
+     `SSL_write()` return early; `select()` then reports the socket
+     readable, and the `SSL_read()` that follows completes the handshake
+     when the server's ACK arrives. `dtls1_read_bytes()`
+     (ssl/record/rec_layer_d1.c) then goes straight on to read
+     application data, although s_client clears `SSL_MODE_AUTO_RETRY`;
+     the socket is blocking and no retransmission timer is left, so
+     `recvfrom()` waits for good and standard input is never read again.
+     `s_client -nbio` completes the same run, and so does a
+     NewSessionTicket after the ACK: that post-handshake path already
+     returns `SSL_ERROR_WANT_READ` to the caller when `SSL_MODE_AUTO_RETRY`
+     is off and nothing else is pending. So it affects applications on a
+     blocking socket without `SSL_MODE_AUTO_RETRY` (s_client among them)
+     against a server that sends no NewSessionTicket, as ours did; hence
+     the empty NewSessionTicket (§3.13, "As implemented (M9)"), which
+     makes OpenSSL return to its caller, and with which the cases
+     `lost_server_hello` and `no_cookie_once_not_twice` complete (and
+     stall without it). The maintainer posted a candidate patch (return
+     to the caller in that case too) but has not decided whether to
+     change OpenSSL.
+  Issue 1 is filed as openssl/openssl#34328, issue 2 as #34329. OpenSSL
+  issues #32891 and #33715 are close but not the same.
 
 **As done in M10 (X25519MLKEM768).** Nine more cases, 31 in all, every
 one passing against OpenSSL 4.1.1 and replayed from its recording (the
