@@ -136,8 +136,10 @@ There has been **no third-party security audit**. What there is:
   [docs/DESIGN.md §9.7](docs/DESIGN.md#97-coverage));
 - static analysis with CodeQL on every pull request and weekly
   (`.github/workflows/codeql.yml`), and dependency updates by Dependabot;
-- interoperability in CI with independent implementations: OpenSSL 4.1,
-  dimpl and webrtc-rs `dtls`, with more to come.
+- interoperability in CI with independent implementations, in both
+  directions and both versions: OpenSSL 4.1, wolfSSL 5.9 (run as a
+  black-box peer only), pion/dtls v4, dimpl and webrtc-rs `dtls`
+  ([interop/README.md](interop/README.md)).
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 

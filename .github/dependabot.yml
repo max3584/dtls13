@@ -28,6 +28,14 @@ updates:
     groups:
       interop:
         update-types: [minor, patch]
+  # the pion/dtls interop peer (Go)
+  - package-ecosystem: gomod
+    directory: /interop/pion
+    schedule:
+      interval: weekly
+    groups:
+      pion:
+        update-types: [minor, patch]
   # actions are pinned by commit SHA; Dependabot updates the SHA and the
   # version comment together
   - package-ecosystem: github-actions
