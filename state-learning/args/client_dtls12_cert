@@ -1,0 +1,37 @@
+state-fuzzer-client
+
+# The dtls13 client, DTLS 1.2, with a client certificate.
+# Variables (-D): sut (the learning_sut binary), sl (this state-learning
+# directory), port, out (the output directory).
+
+# SUT
+-port
+${port}
+-startWait
+300
+-responseWait
+100
+-protocol
+DTLS12
+-cmd
+${sut} client --connect 127.0.0.1:${port} --version 1.2 --ca ${sl}/keys/ca_cert.pem --name localhost --cert ${sl}/keys/client_cert.pem --key ${sl}/keys/client_key.pem
+-sulConfig
+${sl}/configs/dtls12_client.config
+
+# learning
+-alphabet
+${sl}/alphabets/client_dtls12.xml
+-output
+${out}/client_dtls12_cert
+-equivalenceAlgorithms
+RANDOM_WP_METHOD
+-equivalenceQueryBound
+3000
+-randLength
+10
+-depth
+1
+-ceReruns
+3
+-seed
+1

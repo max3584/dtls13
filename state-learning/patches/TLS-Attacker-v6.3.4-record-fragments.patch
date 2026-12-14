@@ -1,0 +1,153 @@
+TLS-Attacker v6.3.4 (Apache-2.0, https://github.com/tls-attacker/TLS-Attacker),
+after DTLS-Fuzzer's own patch (experiments/patches/TLS-Attacker-v6.3.4.patch):
+read every handshake fragment of a DTLS record, and pass up every handshake
+message that a record completes, not only the first.
+
+Without it TLS-Attacker drops all but the first handshake message of a
+record. dtls13 packs a flight's messages into as few records as fit the
+MTU (RFC 9147 section 5.5 and RFC 6347 section 4.2.3 allow several
+handshake messages in one record), so the learner lost the server's
+CertificateRequest, Certificate, CertificateVerify and Finished, computed
+a wrong transcript and could never finish a handshake.
+
+This patch modifies Apache-2.0 code and is itself under the Apache
+License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+Apply with: git -C TLS-Attacker apply <this file>
+
+diff --git a/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/layer/impl/DtlsFragmentLayer.java b/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/layer/impl/DtlsFragmentLayer.java
+index b5315904c..b2194b59d 100644
+--- a/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/layer/impl/DtlsFragmentLayer.java
++++ b/TLS-Core/src/main/java/de/rub/nds/tlsattacker/core/layer/impl/DtlsFragmentLayer.java
+@@ -178,6 +178,46 @@ public class DtlsFragmentLayer
+         // Tools | Templates.
+     }
+ 
++    /**
++     * Complete handshake messages that were reassembled but not yet passed up. A record may carry
++     * several handshake messages (RFC 9147 section 5.5, RFC 6347 section 4.2.3); they are passed up
++     * one at a time, before more data is read.
++     */
++    private final LinkedList<DtlsHandshakeMessageFragment> reassembledMessages = new LinkedList<>();
++
++    private void passUp(
++            DtlsHandshakeMessageFragment uninterpretedMessageFragment,
++            LayerProcessingHint desiredHint) {
++        addProducedContainer(uninterpretedMessageFragment);
++        RecordLayerHint currentHint =
++                new RecordLayerHint(
++                        ProtocolMessageType.HANDSHAKE,
++                        uninterpretedMessageFragment.getMessageSequence().getValue());
++        byte type = uninterpretedMessageFragment.getType().getValue();
++        byte[] content = uninterpretedMessageFragment.getFragmentContent().getValue();
++        byte[] message =
++                ArrayConverter.concatenate(
++                        new byte[] {type},
++                        ArrayConverter.intToBytes(
++                                content.length, HandshakeByteLength.MESSAGE_LENGTH_FIELD),
++                        content);
++        if (desiredHint == null || currentHint.equals(desiredHint)) {
++            if (currentInputStream == null) {
++                currentInputStream = new HintedLayerInputStream(currentHint, this);
++            } else {
++                currentInputStream.setHint(currentHint);
++            }
++            currentInputStream.extendStream(message);
++        } else {
++            if (nextInputStream == null) {
++                nextInputStream = new HintedLayerInputStream(currentHint, this);
++            } else {
++                nextInputStream.setHint(currentHint);
++            }
++            nextInputStream.extendStream(message);
++        }
++    }
++
+     /**
+      * Tries to receive more data from the lower layer for the upper layer to process.
+      *
+@@ -186,6 +226,10 @@ public class DtlsFragmentLayer
+      */
+     @Override
+     public void receiveMoreDataForHint(LayerProcessingHint desiredHint) throws IOException {
++        if (!reassembledMessages.isEmpty()) {
++            passUp(reassembledMessages.removeFirst(), desiredHint);
++            return;
++        }
+         try {
+             HintedInputStream dataStream = null;
+             dataStream = getLowerLayer().getDataStream();
+@@ -203,56 +247,25 @@ public class DtlsFragmentLayer
+                             .trackedAckSeqNumber
+                             .add(tempHint.getSequenceNumber().longValue());
+ 
+-                    DtlsHandshakeMessageFragment fragment = new DtlsHandshakeMessageFragment();
+-                    fragment.setEpoch(tempHint.getEpoch());
+-                    DtlsHandshakeMessageFragmentParser parser =
+-                            fragment.getParser(
+-                                    context,
+-                                    new ByteArrayInputStream(
+-                                            dataStream.readChunk(dataStream.available())));
+-                    parser.parse(fragment);
+-                    fragment.setCompleteResultingMessage(
+-                            fragment.getSerializer(context).serialize());
+-                    fragmentManager.addMessageFragment(fragment);
+-                    List<DtlsHandshakeMessageFragment> uninterpretedMessageFragments =
++                    // every fragment of the record, not only the first
++                    ByteArrayInputStream recordStream =
++                            new ByteArrayInputStream(dataStream.readChunk(dataStream.available()));
++                    while (recordStream.available() > 0) {
++                        DtlsHandshakeMessageFragment fragment = new DtlsHandshakeMessageFragment();
++                        fragment.setEpoch(tempHint.getEpoch());
++                        DtlsHandshakeMessageFragmentParser parser =
++                                fragment.getParser(context, recordStream);
++                        parser.parse(fragment);
++                        fragment.setCompleteResultingMessage(
++                                fragment.getSerializer(context).serialize());
++                        fragmentManager.addMessageFragment(fragment);
++                    }
++                    // every message completed, not only the first
++                    reassembledMessages.addAll(
+                             fragmentManager.getOrderedCombinedUninterpretedMessageFragments(
+-                                    true, false);
+-                    // run until we received a complete fragment
+-                    if (!uninterpretedMessageFragments.isEmpty()) {
+-                        DtlsHandshakeMessageFragment uninterpretedMessageFragment =
+-                                uninterpretedMessageFragments.get(0);
+-                        addProducedContainer(uninterpretedMessageFragment);
+-                        RecordLayerHint currentHint =
+-                                new RecordLayerHint(
+-                                        ProtocolMessageType.HANDSHAKE,
+-                                        uninterpretedMessageFragment
+-                                                .getMessageSequence()
+-                                                .getValue());
+-                        byte type = uninterpretedMessageFragment.getType().getValue();
+-                        byte[] content =
+-                                uninterpretedMessageFragment.getFragmentContent().getValue();
+-                        byte[] message =
+-                                ArrayConverter.concatenate(
+-                                        new byte[] {type},
+-                                        ArrayConverter.intToBytes(
+-                                                content.length,
+-                                                HandshakeByteLength.MESSAGE_LENGTH_FIELD),
+-                                        content);
+-                        if (desiredHint == null || currentHint.equals(desiredHint)) {
+-                            if (currentInputStream == null) {
+-                                currentInputStream = new HintedLayerInputStream(currentHint, this);
+-                            } else {
+-                                currentInputStream.setHint(currentHint);
+-                            }
+-                            currentInputStream.extendStream(message);
+-                        } else {
+-                            if (nextInputStream == null) {
+-                                nextInputStream = new HintedLayerInputStream(currentHint, this);
+-                            } else {
+-                                nextInputStream.setHint(currentHint);
+-                            }
+-                            nextInputStream.extendStream(message);
+-                        }
++                                    true, false));
++                    if (!reassembledMessages.isEmpty()) {
++                        passUp(reassembledMessages.removeFirst(), desiredHint);
+                     } else {
+                         receiveMoreDataForHint(desiredHint);
+                     }

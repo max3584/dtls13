@@ -1,0 +1,224 @@
+name: State learning
+
+# State-machine learning and scanning of dtls13 with external tools
+# (docs/DESIGN.md §9.6, state-learning/README.md). Not a required check:
+# it runs third-party builds and takes hours.
+#
+# - learn: DTLS-Fuzzer learns a Mealy machine of the dtls13 server (DTLS
+#   1.3 and DTLS 1.2, ECDHE with certificates, client authentication none,
+#   optional and required) and of the dtls13 client (DTLS 1.3 and DTLS 1.2,
+#   with and without a client certificate), with the example
+#   crates/dtls13/examples/learning_sut.rs as the system under test,
+#   started afresh for each test (DTLS-Fuzzer's -cmd). Each learned model is
+#   checked for the properties of state-learning/scripts/models.py
+#   (application data only after Finished, authentication before Finished,
+#   the cookie exchange) and compared with the model committed in
+#   state-learning/models/: a difference fails the job, like DTLS-Fuzzer's
+#   own regression (experiments/scripts/diff_hyps.sh), except that the
+#   machines are compared up to renaming of states, not as text.
+# - tls-scanner: TLS-Scanner with -dtls against the echo example; its JSON
+#   report is an artifact, not a gate.
+#
+# Licences. DTLS-Fuzzer is MIT. Its learning library, ProtocolState-Fuzzer
+# (io.github.protocol-fuzzing:protocol-state-fuzzer), is GPL-3.0: it is only
+# fetched as a binary by DTLS-Fuzzer's Maven build and run as a tool. Its
+# source is never checked out, read or copied here, and nothing of it is
+# linked into dtls13. TLS-Attacker and TLS-Scanner are Apache-2.0; TLS-Attacker
+# is built with DTLS-Fuzzer's patch (MIT) and ours
+# (state-learning/patches/, Apache-2.0).
+on:
+  schedule:
+    # weekly
+    - cron: "23 2 * * 0"
+  workflow_dispatch:
+  # TEMPORARY: to try the workflow on its pull request branch (a
+  # workflow_dispatch needs the file on main first); removed before merging
+  push:
+    branches: [m14-state-learning]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: state-learning-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # https://github.com/assist-project/dtls-fuzzer, main of 2026-12-10
+  DTLS_FUZZER_COMMIT: 1085a5ac4c0d17ef232b56fe922714b40050eea1
+  # https://github.com/tls-attacker/TLS-Attacker, tag v6.3.4 (the version
+  # DTLS-Fuzzer's install.sh builds and patches)
+  TLS_ATTACKER_COMMIT: a52b2a2f0ea43ff41e7c2c66782ae38a8c7e70a9
+  # ghcr.io/tls-attacker/tlsscanner:v7.8.2a (also "latest" on 2026-12-14)
+  TLS_SCANNER_IMAGE: ghcr.io/tls-attacker/tlsscanner@sha256:ca9c31199746e1a28373d03fba47713f3d460407081c1d2042fa2f69fb651edb
+
+jobs:
+  dtls-fuzzer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: "21"
+          distribution: temurin
+      # what DTLS-Fuzzer's install.sh does (clone TLS-Attacker at v6.3.4,
+      # apply DTLS-Fuzzer's patch, install it, build DTLS-Fuzzer), plus our
+      # patch to TLS-Attacker
+      - name: Build DTLS-Fuzzer
+        run: |
+          set -eux
+          git clone --quiet https://github.com/assist-project/dtls-fuzzer.git "$RUNNER_TEMP/dtls-fuzzer"
+          cd "$RUNNER_TEMP/dtls-fuzzer"
+          git checkout --quiet "$DTLS_FUZZER_COMMIT"
+          git clone --quiet https://github.com/tls-attacker/TLS-Attacker.git TLS-Attacker
+          git -C TLS-Attacker checkout --quiet "$TLS_ATTACKER_COMMIT"
+          git -C TLS-Attacker apply ../experiments/patches/TLS-Attacker-v6.3.4.patch
+          git -C TLS-Attacker apply "$GITHUB_WORKSPACE/state-learning/patches/TLS-Attacker-v6.3.4-record-fragments.patch"
+          (cd TLS-Attacker && mvn -B -q install -DskipTests)
+          # fetches ProtocolState-Fuzzer (GPL-3.0) as a jar from Maven
+          # Central: a black box, see the top of this file
+          mvn -B -q clean install -DskipTests
+          mkdir "$RUNNER_TEMP/tool"
+          cp -r target/dtls-fuzzer.jar target/lib "$RUNNER_TEMP/tool/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dtls-fuzzer
+          path: ${{ runner.temp }}/tool
+          retention-days: 7
+
+  sut:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the examples
+        run: |
+          cargo build --release -p dtls13 --features client --example learning_sut --example echo_server
+          mkdir sut
+          cp target/release/examples/learning_sut target/release/examples/echo_server sut/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sut
+          path: sut
+          retention-days: 7
+
+  learn:
+    needs: [dtls-fuzzer, sut]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - server_dtls13_cert_none
+          - server_dtls13_cert_nreq
+          - server_dtls13_cert_req
+          - server_dtls12_cert_none
+          - server_dtls12_cert_nreq
+          - server_dtls12_cert_req
+          - client_dtls13_cert
+          - client_dtls13_nocert
+          - client_dtls12_cert
+          - client_dtls12_nocert
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: "21"
+          distribution: temurin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dtls-fuzzer
+          path: ${{ runner.temp }}/tool
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sut
+          path: ${{ runner.temp }}/sut
+      - name: Learn
+        env:
+          CONFIG: ${{ matrix.config }}
+        run: |
+          chmod +x "$RUNNER_TEMP/sut/learning_sut"
+          # stops after 5 hours with the last hypothesis (no
+          # learnedModel.dot then: the next steps fail)
+          java -jar "$RUNNER_TEMP/tool/dtls-fuzzer.jar" "@state-learning/args/$CONFIG" \
+            -Dsut="$RUNNER_TEMP/sut/learning_sut" -Dsl="$PWD/state-learning" \
+            -Dport=20000 -Dout="$PWD/output" -timeLimit PT5H -quiet
+          ls "output/$CONFIG"
+          cat "output/$CONFIG/statistics.txt" || true
+          if [ -s "output/$CONFIG/nondet.log" ]; then
+            echo "::warning::non-determinism observed, see nondet.log"
+            cat "output/$CONFIG/nondet.log"
+          fi
+          if [ -f "output/$CONFIG/error.msg" ]; then
+            echo "::error::learning stopped: $(cat "output/$CONFIG/error.msg")"
+            exit 1
+          fi
+          test -f "output/$CONFIG/learnedModel.dot"
+      - name: Check the properties
+        env:
+          CONFIG: ${{ matrix.config }}
+        run: |
+          python3 -I state-learning/scripts/models.py summary "output/$CONFIG/learnedModel.dot"
+          python3 -I state-learning/scripts/models.py check "output/$CONFIG/learnedModel.dot" "$CONFIG"
+      - name: Compare with the committed model
+        env:
+          CONFIG: ${{ matrix.config }}
+        run: |
+          python3 -I state-learning/scripts/models.py compare \
+            "state-learning/models/$CONFIG.dot" "output/$CONFIG/learnedModel.dot"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: learned-${{ matrix.config }}
+          path: output
+          retention-days: 30
+
+  tls-scanner:
+    needs: [sut]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sut
+          path: ${{ runner.temp }}/sut
+      - name: Pull TLS-Scanner
+        run: docker pull "$TLS_SCANNER_IMAGE"
+      # not a gate yet: the report is read by hand (state-learning/README.md)
+      - name: Scan the echo server
+        continue-on-error: true
+        run: |
+          chmod +x "$RUNNER_TEMP/sut/echo_server"
+          mkdir -p report
+          "$RUNNER_TEMP/sut/echo_server" state-learning/keys/server_cert.pem \
+            state-learning/keys/server_key.pem --listen 127.0.0.1:4433 \
+            > report/echo_server.log 2>&1 &
+          server=$!
+          sleep 1
+          docker run --rm --network host -v "$PWD/report:/report" "$TLS_SCANNER_IMAGE" \
+            -connect 127.0.0.1:4433 -dtls -outputFile /report/tls-scanner.json \
+            | tee report/tls-scanner.txt
+          kill "$server" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: tls-scanner-report
+          path: report
+          retention-days: 30

@@ -122,6 +122,11 @@ required-features = ["server", "aws-lc-rs", "webpki"]
 name = "echo_client"
 required-features = ["client", "aws-lc-rs", "webpki"]
 
+# The system under test of the state-machine learning (state-learning/).
+[[example]]
+name = "learning_sut"
+required-features = ["server", "client", "dtls12", "aws-lc-rs", "webpki"]
+
 # The integration tests, by module: tests/<module>/<name>.rs is the test
 # <module>_<name>, with the helpers of that module in tests/<module>/common/.
 # Each test names the features it needs; `cargo test --all-features` runs
