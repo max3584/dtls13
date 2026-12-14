@@ -9,6 +9,21 @@ repository.workspace = true
 readme = "../../README.md"
 keywords = ["dtls", "tls", "udp", "sans-io", "post-quantum"]
 categories = ["cryptography", "network-programming"]
+# What goes into the published package: the library, its examples, the
+# crypto test vectors the `conformance` feature embeds (with the Wycheproof
+# licence and notes), the changelog and the licence. The integration tests,
+# their recorded handshakes and the proptest regressions stay in the
+# repository: they need the unpublished dtls13-sim and the
+# `unstable-internals` feature (the unit test that reads tests/keys/vectors
+# is not built when the package is verified).
+include = [
+    "/src/**",
+    "/examples/**",
+    "/vectors/**",
+    "/CHANGELOG.md",
+    "/LICENSE",
+    "/Cargo.toml",
+]
 # Nothing is published before the first release (docs/DESIGN.md, "Library
 # hygiene"). Remove this line for the first release.
 publish = false
