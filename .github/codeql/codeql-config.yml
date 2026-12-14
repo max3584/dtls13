@@ -1,0 +1,12 @@
+# CodeQL configuration (.github/workflows/codeql.yml).
+# Test code, fuzz targets and the interop harness are not analysed: they log
+# test values and hold fixed keys and vectors on purpose, which CodeQL
+# reports as cleartext logging and hard-coded cryptographic values. The
+# library (crates/dtls13/src) is analysed in full; findings there that are
+# in `#[cfg(test)]` modules or in the `conformance` feature's test vectors
+# are dismissed one by one with a reason.
+paths-ignore:
+  - crates/dtls13/tests
+  - crates/dtls13-sim
+  - fuzz
+  - interop
