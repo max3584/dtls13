@@ -8,7 +8,7 @@ state-fuzzer-server
 -connect
 127.0.0.1:${port}
 -startWait
-300
+600
 -responseWait
 100
 -protocol

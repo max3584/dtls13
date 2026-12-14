@@ -101,7 +101,7 @@ jobs:
           git clone --quiet https://github.com/tls-attacker/TLS-Attacker.git TLS-Attacker
           git -C TLS-Attacker checkout --quiet "$TLS_ATTACKER_COMMIT"
           git -C TLS-Attacker apply ../experiments/patches/TLS-Attacker-v6.3.4.patch
-          git -C TLS-Attacker apply "$GITHUB_WORKSPACE/state-learning/patches/TLS-Attacker-v6.3.4-record-fragments.patch"
+          git -C TLS-Attacker apply "$GITHUB_WORKSPACE/state-learning/patches/TLS-Attacker-v6.3.4-dtls13.patch"
           (cd TLS-Attacker && mvn_retry install -DskipTests)
           # fetches ProtocolState-Fuzzer (GPL-3.0) as a jar from Maven
           # Central: a black box, see the top of this file

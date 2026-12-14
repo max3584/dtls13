@@ -36,7 +36,10 @@
 //!   random bytes from aws-lc (the cookie seed on the server, the
 //!   ClientHello random on the client). For the server the learner's
 //!   `-startWait` covers it; when it learns the client, the learner waits
-//!   for the ClientHello in its first input. `--start-delay`
+//!   for the ClientHello in its first input; a ClientHello that bounced
+//!   (port unreachable: the learner's first test, while its JVM warms
+//!   up) starts the connection again, as long as nothing came back.
+//!   `--start-delay`
 //!   (milliseconds, default 0) delays the client's first ClientHello
 //!   further if a runner needs it.
 
@@ -366,9 +369,11 @@ fn client(args: &Args) -> Result<()> {
     })?;
     socket.connect(server)?;
     std::thread::sleep(args.start_delay);
-    let mut conn = ClientConnection::new(config, name, Instant::now())?;
+    let mut conn = ClientConnection::new(config.clone(), name.clone(), Instant::now())?;
     let mut out = vec![0u8; MAX_RECORD_LEN];
     let mut buf = vec![0u8; 65536];
+    // nothing came from the learner yet
+    let mut silent = true;
     loop {
         let now = Instant::now();
         while let Some(n) = conn.poll_transmit(now, &mut out) {
@@ -377,17 +382,43 @@ fn client(args: &Args) -> Result<()> {
         while let Some(event) = conn.poll_event() {
             eprintln!("{event:?}");
         }
-        if let Some((n, _)) = recv(&socket, &mut buf, conn.poll_timeout())? {
-            let now = Instant::now();
-            let echoes: Vec<Vec<u8>> = conn
-                .handle_datagram(now, &mut buf[..n])
-                .map(<[u8]>::to_vec)
-                .collect();
-            for data in echoes {
-                if let Ok(n) = conn.send(now, &data, &mut out) {
-                    send(&socket, &out[..n], None);
+        socket.set_read_timeout(conn.poll_timeout().map(|d| {
+            d.saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        }))?;
+        match socket.recv(&mut buf) {
+            Ok(n) => {
+                silent = false;
+                let now = Instant::now();
+                let echoes: Vec<Vec<u8>> = conn
+                    .handle_datagram(now, &mut buf[..n])
+                    .map(<[u8]>::to_vec)
+                    .collect();
+                for data in echoes {
+                    if let Ok(n) = conn.send(now, &data, &mut out) {
+                        send(&socket, &out[..n], None);
+                    }
                 }
             }
+            // The first ClientHello bounced (port unreachable): the
+            // learner, which starts this process, was not listening yet
+            // (its first test, while the JVM warms up). Nothing was
+            // received, so a new connection is the same as the old one,
+            // and its ClientHello goes out at once. Never after the
+            // learner has answered: a model must not depend on timing.
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused && silent => {
+                std::thread::sleep(Duration::from_millis(50));
+                conn = ClientConnection::new(config.clone(), name.clone(), Instant::now())?;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock
+                        | ErrorKind::TimedOut
+                        | ErrorKind::ConnectionRefused
+                        | ErrorKind::ConnectionReset
+                ) => {}
+            Err(e) => return Err(e.into()),
         }
         let now = Instant::now();
         if conn.poll_timeout().is_some_and(|t| t <= now) {

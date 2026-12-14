@@ -96,7 +96,9 @@ def compare(a, b):
 
 
 def is_alert(out):
-    return "Alert" in out
+    """A fatal alert: the connection is over (a warning, such as DTLS
+    1.2's no_renegotiation, leaves it open; close_notify is a warning)."""
+    return "Alert(FATAL" in out
 
 
 def required(config):
@@ -123,7 +125,8 @@ def check(model, config):
     alive (silence counts as taken; the model cannot tell a held message
     from a dropped one, which is why the established words are also
     reviewed by hand, see summary), whether the cookie exchange was made,
-    and whether the connection died (an alert was sent). A state where
+    and whether the connection died (a fatal alert or close_notify was
+    sent). A state where
     APPLICATION is echoed is an established connection."""
     server = config.startswith("server")
     needs = required(config)
@@ -174,7 +177,7 @@ def check(model, config):
                     new.add("ske")
                 elif inp == "FINISHED" and "hello" in facts:
                     new.add("finished")
-            if is_alert(out) and "Alert(WARNING,CLOSE_NOTIFY)" not in out:
+            if is_alert(out) or "Alert(WARNING,CLOSE_NOTIFY)" in out:
                 new.add("dead")
             key = (nxt, frozenset(new))
             if key not in seen:
