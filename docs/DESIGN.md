@@ -4872,10 +4872,21 @@ TLS-Anvil has no clear licence and is not used.
 **Learning.** DTLS-Fuzzer (pinned commit; its TLS-Attacker v6.3.4 with
 DTLS-Fuzzer's DTLS 1.3 patch) learns a Mealy machine with TTT, checked
 by the full handshakes first (`SAMPLED_TESTS`, state-learning/tests/),
-then random Wp tests (3000 for DTLS 1.3, 5000 for DTLS 1.2) and, for DTLS
-1.3, the Wp method (depth 1). With DTLS 1.2's longer handshakes the Wp
-method did not finish within the five and a half hours a run may take
-(GitHub stops a job at six), so DTLS 1.2 has more random tests instead. Ten configurations: the server in DTLS 1.3 and
+then 3000 random Wp tests and, for DTLS 1.3, the Wp method (depth 1).
+With DTLS 1.2's longer handshakes the Wp method did not finish within
+the five and a half hours a run may take (GitHub stops a job at six), so
+DTLS 1.2 has no Wp method, and its random tests run in four threads, each
+with its own SUT on its own port (DTLS-Fuzzer's `${sul.port}`; DTLS 1.3
+stays on one thread: with several, TLS-Attacker's DTLS 1.3 key
+derivation, which DTLS-Fuzzer's patch gives a static context, threw an
+exception). The DTLS 1.2 server models learned this way are the same
+machines as the ones learned with the Wp method before it ran out of
+time.
+
+`models.py check` also runs the handshakes of state-learning/tests/ on
+the learned model: a model in which one of them (that the configuration
+admits) does not end in an echo is incomplete and fails the job. This
+caught the case below that random tests miss. Ten configurations: the server in DTLS 1.3 and
 DTLS 1.2, each with no client certificate, an optional one and a
 required one; the client in DTLS 1.3 and DTLS 1.2, with and without a
 client certificate. ECDHE on P-256, ECDSA P-256 certificates (dtls13 does
@@ -4930,8 +4941,19 @@ nothing came back; and the full handshakes are tried first, because
 the DTLS 1.2 client needs four silent inputs in a row (ServerHello,
 Certificate, ServerKeyExchange, ServerHelloDone) before it answers,
 which random tests did not find: without them the client was learned as
-three states, and with one handshake only, random tests missed the
-handshake after a HelloVerifyRequest.
+three states.
+
+**Not learned: the DTLS 1.2 client after a HelloVerifyRequest.** The
+handshake after a HelloVerifyRequest completes when it is run alone
+(`-test`) and early in learning, but the learner did not keep it: a
+later counterexample of the random tests made TTT merge the state after
+the HelloVerifyRequest with another one, and DTLS-Fuzzer's
+`SAMPLED_TESTS` runs each handshake of its file only once, so nothing
+tested the path again (listing the oracle twice did not help; L* was too
+slow to finish; the Wp method finds it but does not finish in time). The
+client's DTLS 1.2 alphabet therefore has no HelloVerifyRequest; the unit
+tests (tests/handshake/client12.rs) and the interop tests against
+OpenSSL, wolfSSL and pion cover it.
 
 **Results** (December 2026; two workflow runs per configuration learned
 the same machines, up to the names of states; no non-determinism on the
@@ -4942,9 +4964,9 @@ runners):
 | server, DTLS 1.3, no client certificate | 5 | 3531 | 2.8 |
 | server, DTLS 1.3, optional client certificate | 9 | 4139 | 3.3 |
 | server, DTLS 1.3, required client certificate | 9 | 4079 | 3.3 |
-| server, DTLS 1.2, no client certificate | DTLS12_NONE |
-| server, DTLS 1.2, optional client certificate | DTLS12_NREQ |
-| server, DTLS 1.2, required client certificate | DTLS12_REQ |
+| server, DTLS 1.2, no client certificate | 11 | 5518 | 4.9 |
+| server, DTLS 1.2, optional client certificate | 16 | 5901 | 5.2 |
+| server, DTLS 1.2, required client certificate | 18 | 5990 | 5.3 |
 | client, DTLS 1.3, with a client certificate | 16 | 10679 | 3.4 |
 | client, DTLS 1.3, without | 16 | 10679 | 3.4 |
 | client, DTLS 1.2, with a client certificate | CLIENT12_CERT |

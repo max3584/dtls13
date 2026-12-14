@@ -202,7 +202,11 @@ jobs:
           CONFIG: ${{ matrix.config }}
         run: |
           python3 -I state-learning/scripts/models.py summary "output/$CONFIG/learnedModel.dot"
-          python3 -I state-learning/scripts/models.py check "output/$CONFIG/learnedModel.dot" "$CONFIG"
+          # with the handshakes of state-learning/tests/, which a complete
+          # model must contain
+          tests=$(echo "$CONFIG" | sed -E 's/^(server|client)_(dtls1[23]).*/\1_\2/')
+          python3 -I state-learning/scripts/models.py check "output/$CONFIG/learnedModel.dot" "$CONFIG" \
+            "state-learning/tests/$tests"
       - name: Compare with the committed model
         env:
           CONFIG: ${{ matrix.config }}

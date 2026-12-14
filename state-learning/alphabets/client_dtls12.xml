@@ -1,8 +1,9 @@
 <!-- Inputs of the learner (a DTLS 1.2 server) against the dtls13 client: an
      ECDHE_ECDSA handshake, a client certificate requested or not.
-     Adapted from DTLS-Fuzzer's examples/alphabets/clients/piondtls_ecdhe_cert.xml (MIT). -->
+     Adapted from DTLS-Fuzzer's examples/alphabets/clients/piondtls_ecdhe_cert.xml (MIT).
+     No HelloVerifyRequest: the learner did not keep the client's path after one
+     (docs/DESIGN.md §9.6); the unit and interop tests cover it. -->
 <alphabet>
-    <HelloVerifyRequestInput name="HELLO_VERIFY_REQUEST"/>
     <ServerHelloInput suite="TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256" name="SERVER_HELLO"/>
     <CertificateInput name="CERTIFICATE"/>
     <CertificateInput name="EMPTY_CERTIFICATE" empty="true"/>

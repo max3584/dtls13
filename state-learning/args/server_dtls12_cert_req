@@ -2,11 +2,11 @@ state-fuzzer-server
 
 # The dtls13 server, DTLS 1.2, client authentication: required.
 # Variables (-D): sut (the learning_sut binary), sl (this state-learning
-# directory), port, out (the output directory).
+# directory), out (the output directory); DTLS-Fuzzer sets sul.port.
 
 # SUT
 -connect
-127.0.0.1:${port}
+127.0.0.1:${sul.port}
 -startWait
 600
 -responseWait
@@ -14,7 +14,7 @@ state-fuzzer-server
 -protocol
 DTLS12
 -cmd
-${sut} server --listen 127.0.0.1:${port} --version 1.2 --cert ${sl}/keys/server_cert.pem --key ${sl}/keys/server_key.pem --client-auth required --client-ca ${sl}/keys/ca_cert.pem
+${sut} server --listen 127.0.0.1:${sul.port} --version 1.2 --cert ${sl}/keys/server_cert.pem --key ${sl}/keys/server_key.pem --client-auth required --client-ca ${sl}/keys/ca_cert.pem
 -sulConfig
 ${sl}/configs/dtls12_server.config
 
@@ -24,15 +24,20 @@ ${sl}/alphabets/server_dtls12.xml
 -output
 ${out}/server_dtls12_cert_req
 # the full handshakes first (state-learning/tests/): the paths with several
-# silent inputs in a row are too deep for random tests to find. No Wp
-# method in DTLS 1.2: with its longer handshakes it does not finish within
-# the 6 hours a GitHub job may take (docs/DESIGN.md §9.6)
+# silent inputs in a row are too deep for random tests to find. DTLS 1.2's
+# longer handshakes need four threads for the random tests to finish in
+# time, each with its own SUT on its own port (DTLS-Fuzzer's ${sul.port}).
+# No Wp method for the DTLS 1.2 server: it does not finish in the six hours
+# of a job, and the random tests learned the same machines (docs/DESIGN.md
+# §9.6)
 -equivalenceAlgorithms
 SAMPLED_TESTS,RANDOM_WP_METHOD
+-equivalenceThreadCount
+4
 -testFile
 ${sl}/tests/server_dtls12
 -equivalenceQueryBound
-5000
+3000
 -randLength
 10
 -depth

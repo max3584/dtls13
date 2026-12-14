@@ -9,8 +9,8 @@ docs/DESIGN.md §9.6.
   sequences of abstract inputs (`CLIENT_HELLO`, `CERTIFICATE`, `FINISHED`,
   `APPLICATION`, ...) through TLS-Attacker, records the abstract outputs,
   and builds the smallest machine that explains them (TTT, checked with
-  the full handshakes of `tests/`, random Wp tests and, for DTLS 1.3, the
-  Wp method). The system under test is
+  the full handshakes of `tests/`, random Wp tests (in four threads for
+  DTLS 1.2) and, for DTLS 1.3, the Wp method). The system under test is
   `crates/dtls13/examples/learning_sut.rs`, started afresh for each test.
 - **Regression.** Each learned model is checked for the handshake
   properties of `scripts/models.py` and compared with the committed one in
@@ -41,13 +41,16 @@ TLS_AES_128_GCM_SHA256 or TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256.
 TLS-Attacker has no X25519MLKEM768, so the groups are classical; dtls13
 does no RSA, so the learner's certificates are ECDSA (DTLS-Fuzzer's
 examples use RSA). The server always makes the cookie exchange
-(`CookiePolicy::Always`).
+(`CookiePolicy::Always`). The DTLS 1.2 client's alphabet has no
+HelloVerifyRequest (docs/DESIGN.md §9.6: the learner did not keep that
+path).
 
 ## Files
 
 - `args/`: DTLS-Fuzzer argument files, one per configuration. They take
   the variables `sut` (the `learning_sut` binary), `sl` (this directory),
-  `port` and `out` with `-D`.
+  `port` (DTLS 1.3; DTLS 1.2 uses DTLS-Fuzzer's `sul.port`, one per
+  thread) and `out` with `-D`.
 - `alphabets/`: the inputs, adapted from DTLS-Fuzzer's examples (MIT).
 - `configs/`: the learner's TLS-Attacker configurations, generated from
   `keys/` by `scripts/make_sul_configs.py`. DTLS 1.2 adds the extended
@@ -71,7 +74,8 @@ examples use RSA). The server always makes the cookie exchange
   learner tries first (`SAMPLED_TESTS`): the paths have several silent
   inputs in a row (the DTLS 1.2 client answers only after ServerHello,
   Certificate, ServerKeyExchange and ServerHelloDone), too deep for random
-  tests to find.
+  tests to find. `models.py check` also requires every learned model to
+  complete them (those the configuration admits).
 - `models/`: the learned models, the reference of the regression.
 - `scripts/models.py`: `compare`, `check` and `summary` of models.
 
@@ -87,7 +91,8 @@ cargo build --release -p dtls13 --features client --example learning_sut
 java -jar dtls-fuzzer/target/dtls-fuzzer.jar @state-learning/args/server_dtls13_cert_req \
     -Dsut=$PWD/target/release/examples/learning_sut -Dsl=$PWD/state-learning \
     -Dport=20000 -Dout=$PWD/output
-python3 state-learning/scripts/models.py check output/server_dtls13_cert_req/learnedModel.dot server_dtls13_cert_req
+python3 state-learning/scripts/models.py check output/server_dtls13_cert_req/learnedModel.dot \
+    server_dtls13_cert_req state-learning/tests/server_dtls13
 python3 state-learning/scripts/models.py compare state-learning/models/server_dtls13_cert_req.dot \
     output/server_dtls13_cert_req/learnedModel.dot
 ```

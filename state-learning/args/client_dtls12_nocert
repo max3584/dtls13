@@ -2,11 +2,11 @@ state-fuzzer-client
 
 # The dtls13 client, DTLS 1.2, without a client certificate.
 # Variables (-D): sut (the learning_sut binary), sl (this state-learning
-# directory), port, out (the output directory).
+# directory), out (the output directory); DTLS-Fuzzer sets sul.port.
 
 # SUT
 -port
-${port}
+${sul.port}
 -startWait
 0
 -responseWait
@@ -14,7 +14,7 @@ ${port}
 -protocol
 DTLS12
 -cmd
-${sut} client --connect 127.0.0.1:${port} --version 1.2 --ca ${sl}/keys/ca_cert.pem --name localhost
+${sut} client --connect 127.0.0.1:${sul.port} --version 1.2 --ca ${sl}/keys/ca_cert.pem --name localhost
 -sulConfig
 ${sl}/configs/dtls12_client.config
 
@@ -24,15 +24,19 @@ ${sl}/alphabets/client_dtls12.xml
 -output
 ${out}/client_dtls12_nocert
 # the full handshakes first (state-learning/tests/): the paths with several
-# silent inputs in a row are too deep for random tests to find. No Wp
-# method in DTLS 1.2: with its longer handshakes it does not finish within
-# the 6 hours a GitHub job may take (docs/DESIGN.md §9.6)
+# silent inputs in a row are too deep for random tests to find. DTLS 1.2's
+# longer handshakes need four threads for the random tests to finish in
+# time, each with its own SUT on its own port (DTLS-Fuzzer's ${sul.port}).
+# No Wp method: it does not finish in the six hours of a job
+# (docs/DESIGN.md §9.6)
 -equivalenceAlgorithms
 SAMPLED_TESTS,RANDOM_WP_METHOD
+-equivalenceThreadCount
+4
 -testFile
 ${sl}/tests/client_dtls12
 -equivalenceQueryBound
-5000
+3000
 -randLength
 10
 -depth

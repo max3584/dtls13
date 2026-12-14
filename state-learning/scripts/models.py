@@ -7,10 +7,14 @@
         numbering do not matter (DTLS-Fuzzer's own regression,
         diff_hyps.sh, compares the files as text).
 
-    models.py check MODEL.dot CONFIG
+    models.py check MODEL.dot CONFIG [TESTS]
         Exit status 1 if the model breaks one of the properties below;
         CONFIG is the name of the configuration, for example
-        server_dtls13_cert_req or client_dtls12_cert.
+        server_dtls13_cert_req or client_dtls12_cert. With TESTS (a file
+        of state-learning/tests/), also unless the model completes each
+        handshake of the file: a model the learner left incomplete
+        (its tests missed a path) fails here instead of becoming the
+        reference.
 
     models.py summary MODEL.dot...
         States and transitions of each model, and the input words that
@@ -186,6 +190,45 @@ def check(model, config):
     return violations
 
 
+def incomplete(model, config, tests):
+    """The handshakes of the file `tests` (words separated by blank
+    lines; the last input is APPLICATION) that do not end in an echo in
+    `model`; the server's handshakes that its configuration refuses are
+    skipped."""
+    words, word = [], []
+    with open(tests) as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith("#"):
+                continue
+            if line:
+                word.append(line)
+            elif word:
+                words.append(word)
+                word = []
+    if word:
+        words.append(word)
+    out = []
+    for word in words:
+        # what the server's configuration makes a handshake fail with:
+        # no certificate where one is required, none at all where one is
+        # asked for (RFC 8446 §4.4.2: the client then sends an empty one),
+        # a certificate where none is asked for
+        if config.endswith("cert_req") and "CERTIFICATE" not in word:
+            continue
+        if config.endswith("cert_nreq") and not {"CERTIFICATE", "EMPTY_CERTIFICATE"} & set(word):
+            continue
+        if config.endswith("cert_none") and {"CERTIFICATE", "EMPTY_CERTIFICATE"} & set(word):
+            continue
+        state, outs = model.initial, []
+        for inp in word:
+            o, state = model.step(state, inp)
+            outs.append(f"{inp} / {o}")
+        if "APPLICATION" not in outs[-1].split(" / ")[1]:
+            out.append((" ".join(outs), "the model does not complete this handshake of " + tests))
+    return out
+
+
 def established_words(model, limit=40):
     """Input words from the initial state to the first echoed APPLICATION,
     visiting no state twice."""
@@ -222,9 +265,11 @@ def main(argv):
         print(f"  {argv[1]}: {oa}")
         print(f"  {argv[2]}: {ob}")
         return 1
-    if len(argv) == 3 and argv[0] == "check":
+    if len(argv) in (3, 4) and argv[0] == "check":
         model = Model(argv[1])
         violations = check(model, argv[2])
+        if len(argv) == 4:
+            violations += incomplete(model, argv[2], argv[3])
         for word, message in violations:
             print(f"{argv[1]}: {message}:\n    {word}")
         if violations:
