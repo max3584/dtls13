@@ -35,7 +35,9 @@ binary() {
 
 case "${1:-}" in
   build)
-    (cd fuzz && cargo +nightly fuzz build --release --debug-assertions)
+    # the target explicitly: a prebuilt cargo-fuzz (musl) otherwise
+    # defaults to its own
+    (cd fuzz && cargo +nightly fuzz build --release --debug-assertions --target x86_64-unknown-linux-gnu)
     targets=$(cd fuzz && cargo +nightly fuzz list)
     dir=fuzz/target/x86_64-unknown-linux-gnu/release
     # shellcheck disable=SC2086 # one name per word
