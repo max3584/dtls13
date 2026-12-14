@@ -14,10 +14,12 @@ DTLS 1.2 server (`dtls13::server`: the stateless acceptor and the server
 connection, X25519MLKEM768 first by default, tested with the network
 simulator `dtls13-sim`) and an echo example exist
 so far. The server interoperates with OpenSSL 4.1's `s_client -dtls1_3`
-and `-dtls1_2`, dimpl 0.9 and webrtc-rs `dtls` 0.17 (checked in CI,
+and `-dtls1_2`, dimpl 0.9, webrtc-rs `dtls` 0.17, wolfSSL 5.9's example
+client and pion/dtls v4's client (checked in CI,
 `.github/workflows/interop.yml`). The client (feature `client`, DTLS 1.3
-and 1.2) interoperates with OpenSSL 4.1's `s_server`, dimpl 0.9's servers
-and webrtc-rs `dtls` 0.17's server.**
+and 1.2) interoperates with OpenSSL 4.1's `s_server`, dimpl 0.9's servers,
+webrtc-rs `dtls` 0.17's server, wolfSSL 5.9's example server and
+pion/dtls v4's server.**
 
 ## Try it: the echo server
 

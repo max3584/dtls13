@@ -4384,8 +4384,8 @@ wrong epoch).
 | OpenSSL 3.5 / 4.0 (distribution) | 1.2 (and X25519MLKEM768 in TLS only) | as above | distribution package |
 | dimpl 0.9 | 1.3 (and 1.2) | both | Rust harness in `interop/` (a separate workspace: dimpl's MSRV is 1.89, above ours) |
 | webrtc-rs `dtls` 0.17 / `rtc-dtls` 0.21 | 1.2 | both | Rust harness in `interop/` |
-| wolfSSL example client/server | 1.3, 1.2 | both | built from the release tarball with DTLS 1.3 enabled, configure flags taken from wolfSSL's documentation; **run only, the source is never read** (GPL). To verify which flags and binaries are available |
-| pion/dtls | 1.2 (1.3 to verify) | both | Go test program; optional |
+| wolfSSL 5.9.4 example client/server | 1.3, 1.2 | both | built from the release tarball with DTLS 1.3 enabled, configure flags taken from `./configure --help`; **run only, the source is never read** (GPL). Done in M14 (below) |
+| pion/dtls v4.0.3 | 1.3, 1.2 | both | Go program in `interop/pion/`. Done in M14 (below) |
 
 Each pair runs: the handshake per suite and group the peer supports, client
 certificates on and off, cookie exchange, application data echo both ways,
@@ -4659,6 +4659,61 @@ supported_groups in its DTLS 1.2 ServerHello (not defined there, RFC
 data right after its last flight, which a DTLS 1.2 client drops when
 that flight is lost (the harness sends its greeting again on the
 client's first data). Nothing else of ours failed against the peers.
+
+**As done in M14 (wolfSSL and pion/dtls).** Two more jobs of the
+interop workflow run peers as processes against the server and the
+client, DTLS 1.3 and 1.2, over UDP on the loopback
+(`tests/handshake/wolfssl.rs` and `pion.rs`, harness in
+`tests/handshake/common/peer.rs`; interop/README.md has the details):
+
+- `wolfssl`: wolfSSL 5.9.4's example client and server (GPL-3.0, run as
+  a black box: only `./configure --help`, the manual and the programs'
+  `--help` are read), built from the GitHub archive of the tag (SHA-256
+  pinned, its release signature verified) in an Alpine container with
+  `--enable-dtls --enable-dtls13 --enable-dtls-frag-ch
+  --enable-curve25519 --enable-ed25519 --enable-mlkem`, statically
+  linked and cached. 33 tests: wolfSSL's client against the server
+  (its defaults, where the cookie HelloRetryRequest asks for
+  X25519MLKEM768 and its second ClientHello comes in fragments;
+  `--pqc X25519MLKEM768`; X25519 and P-256; P-384 and Ed25519 keys;
+  P-256 and Ed25519 client certificates; KeyUpdates of each side; DTLS
+  1.2 with its key types and client certificates) and the client against
+  wolfSSL's server (X25519MLKEM768 directly and through a
+  HelloRetryRequest with our second ClientHello in fragments; X25519,
+  P-256; the three suites; P-384 and Ed25519 keys; client certificates;
+  KeyUpdates of each side; DTLS 1.2 alone and from a client with both
+  versions). All pass. Found: **wolfSSL's server never answers a first
+  ClientHello in fragments** (DTLS 1.3, with or without its cookie, and
+  DTLS 1.2), so our default client at its default MTU (a 1381-byte
+  hybrid hello in two records) gets no answer; in one datagram (MTU
+  1472) the same hello is answered. Our client against wolfSSL's server
+  therefore runs on a 1500-byte path; this is wolfSSL's limitation, not
+  a reason to change the client (RFC 9147 §5.5 lets any handshake
+  message be fragmented). Also: our client's KeyUpdate waits for the
+  ACK of its final flight (RFC 9147 §8), which the tests now wait for.
+- `pion`: pion/dtls v4.0.3 (MIT) through a small Go peer
+  (`interop/pion/`, `go.mod`/`go.sum` pinned), built in a `golang:alpine`
+  container without cgo. 34 tests: pion's client against the server
+  (its defaults, an X25519 share with X25519MLKEM768 listed: the cookie
+  HelloRetryRequest asks for the hybrid share, pion's second
+  ClientHello comes in fragments; the hybrid group alone; X25519, P-256,
+  P-384; the three suites; P-256 and P-384 keys; client certificates;
+  KeyUpdates of each side; DTLS 1.2 with its suites, key types and
+  client certificates, and pion with both versions against a DTLS
+  1.2-only server) and the client against pion's server (X25519MLKEM768
+  with our ClientHello in two fragments; X25519, P-256 and P-384; pion's
+  server always sends a HelloRetryRequest with a cookie; the suites, P-384 with its intermediate and
+  Ed25519 keys, a client certificate, KeyUpdates of each side; DTLS 1.2
+  alone, from a client with both versions and to a pion with both
+  versions). All pass. Found: **pion/dtls v4.0.3 refuses every
+  certificate signed with Ed25519** (`signaturehash.FromCertificate`
+  gives `{hash.None, Ed25519}`, the default list has `{hash.Ed25519,
+  Ed25519}`), so our Ed25519 server key and Ed25519 client certificates
+  are not tested against pion as the verifier; pion's Ed25519
+  certificates are verified by ours.
+
+Nothing of ours failed against wolfSSL or pion; neither finding is
+reported upstream yet.
 
 ### 9.6 State-machine learning and protocol fuzzers (later)
 

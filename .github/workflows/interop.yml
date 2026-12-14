@@ -42,6 +42,13 @@ name: Interop
 # MTUs, lost flights and random loss, exporters and close_notify, and
 # application data records of up to 2^14 bytes over small MTUs (dimpl in
 # DTLS 1.3 too).
+#
+# The jobs `wolfssl` and `pion` (M14) run peers as processes, both ways,
+# DTLS 1.3 and 1.2 (`cargo test -p dtls13 --features client --test
+# handshake_wolfssl` and `handshake_pion`, ignored by default):
+# wolfSSL 5.9.4's example client and server (GPL-3.0: built from the
+# release tarball and run as a black box, its sources are never read) and
+# a Go peer on pion/dtls v4 (interop/pion/). See interop/README.md.
 on:
   push:
     branches: [main]
@@ -366,44 +373,6 @@ jobs:
           cd "$dir"
           ./bin/client --help || true
           ./bin/server --help || true
-
-      - name: restore the OpenSSL build (temporary diagnostics)
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/openssl-${{ env.OPENSSL_VERSION }}
-          key: openssl-${{ env.OPENSSL_VERSION }}-${{ env.OPENSSL_SHA256 }}-ubuntu-24.04-v1
-
-      - name: OpenSSL's client against wolfSSL's server (temporary diagnostics)
-        continue-on-error: true
-        run: |
-          set -x
-          ossl="$HOME/openssl-$OPENSSL_VERSION/bin/openssl"
-          mkdir -p "$RUNNER_TEMP/pcap"
-          sudo tcpdump -i lo -U -w "$RUNNER_TEMP/pcap/ossl.pcap" udp &
-          dump=$!
-          sleep 2
-          cd "$WOLFSSL_ROOT"
-          port=23500
-          for args in "-mtu 1500" "-groups X25519 -mtu 1500" "-groups X25519:X25519MLKEM768 -mtu 1500" ""; do
-            ./bin/server -u -v 4 -p $port -d > "$RUNNER_TEMP/pcap/s-$port.txt" 2>&1 &
-            sleep 1
-            ( echo hello; sleep 4 ) | timeout 8 "$ossl" s_client -dtls1_3 -connect 127.0.0.1:$port $args \
-              -CAfile certs/ca-cert.pem > "$RUNNER_TEMP/pcap/c-$port.txt" 2>&1 || true
-            sleep 1
-            kill %2 2>/dev/null || true
-            wait %2 2>/dev/null || true
-            echo "=== $args"
-            grep -E "Protocol|Negotiated|Peer Temp|Cipher is|hear you|error|alert" "$RUNNER_TEMP/pcap/c-$port.txt" || true
-            cat "$RUNNER_TEMP/pcap/s-$port.txt"
-            port=$((port + 1))
-          done
-          sudo kill "$dump"; sleep 1; sudo chmod -R a+r "$RUNNER_TEMP/pcap"
-
-      - name: upload the diagnostics
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wolfssl-ossl-pcap
-          path: ${{ runner.temp }}/pcap
 
       - name: wolfSSL's client against the server, and the client against wolfSSL's server
         run: |
