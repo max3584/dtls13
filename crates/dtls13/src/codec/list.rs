@@ -59,6 +59,7 @@ impl<'a, T> List<'a, T> {
     }
 
     /// True when the list has no items.
+    #[cfg(feature = "unstable-internals")]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

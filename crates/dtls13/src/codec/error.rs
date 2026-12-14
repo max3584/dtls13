@@ -134,6 +134,7 @@ pub struct RecordError {
 
 impl RecordError {
     /// Always `None`: invalid records are dropped silently.
+    #[cfg(feature = "unstable-internals")]
     pub fn alert(&self) -> Option<AlertDescription> {
         None
     }

@@ -123,6 +123,7 @@ pub fn usable_for_handshake(version: DtlsVersion, scheme: SignatureScheme) -> bo
 /// signature_algorithms) gives `None`: DTLS 1.3 requires the extension
 /// (RFC 8446 §4.2.3, missing_extension), and the DTLS 1.2 default
 /// `{sha1,ecdsa}` (RFC 5246 §7.4.1.4.1) is SHA-1, which is not used.
+#[cfg(feature = "unstable-internals")]
 pub fn select_scheme(
     version: DtlsVersion,
     ours: &[SignatureScheme],
@@ -136,17 +137,18 @@ pub fn select_scheme(
 /// Checks the peer's handshake signature: a CertificateVerify (both
 /// versions) or a DTLS 1.2 ServerKeyExchange.
 ///
-/// `message` is what the signature covers: [`tls13_signed_content`] for
-/// DTLS 1.3, `handshake_messages` for a DTLS 1.2 CertificateVerify,
-/// [`dtls12_server_key_exchange_content`] for a ServerKeyExchange.
+/// `message` is what the signature covers, as the handshake builds it: the
+/// CertificateVerify content of RFC 8446 §4.4.3 for DTLS 1.3,
+/// `handshake_messages` for a DTLS 1.2 CertificateVerify, the
+/// ServerKeyExchange params of RFC 8422 §5.4.
 /// `offered` is the list we sent (signature_algorithms of the
 /// CertificateRequest or the ClientHello). `end_entity` is the first
 /// certificate of the peer's chain, already verified.
 ///
 /// The checks, in order:
 ///
-/// 1. `scheme` is in `offered` and usable in `version`
-///    ([`usable_for_handshake`]). RFC 8446 §4.4.3: "the signature algorithm
+/// 1. `scheme` is in `offered` and usable in `version` (never SHA-1, MD5,
+///    SHA-224 or DSA; in DTLS 1.3 never RSA PKCS #1 v1.5). RFC 8446 §4.4.3: "the signature algorithm
 ///    used in the signature MUST be one of those present in the
 ///    supported_signature_algorithms field"; RFC 5246 §7.4.8 likewise.
 /// 2. The certificate's key may sign: no key usage extension, or one with

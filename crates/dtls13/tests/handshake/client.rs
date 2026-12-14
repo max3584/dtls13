@@ -18,12 +18,10 @@ use dtls13::cert::{
     CertError, CertifiedKey, ClientCertVerifier, ServerCertVerifier, WebPkiClientVerifier,
     WebPkiServerVerifier,
 };
+use dtls13::client::{ClientConfig, ClientConfigBuilder, ClientConnection};
 use dtls13::codec::{AlertDescription, CipherSuite, DtlsVersion, NamedGroup, SignatureScheme};
 use dtls13::crypto::PrivateKeyDer;
-use dtls13::server::{
-    ClientConfig, ClientConfigBuilder, ClientConnection, Error, Event, KeyUpdateDirection,
-    ServerConfig,
-};
+use dtls13::server::{Error, Event, KeyUpdateDirection, ServerConfig};
 
 type RealPair = Pair<RealClient>;
 

@@ -88,7 +88,7 @@ container without cgo (a static binary) and runs
 ```sh
 (cd interop/pion && CGO_ENABLED=0 go build -o /tmp/pion-peer .)
 PION_PEER=/tmp/pion-peer \
-    cargo test -p dtls13 --features client --test handshake_pion -- --ignored
+    cargo test -p dtls13 --features client,unstable-internals --test handshake_pion -- --ignored
 ```
 
 The cases (`handshake_pion`, 34 tests): pion's client against our
@@ -152,7 +152,7 @@ runs
 WOLFSSL_ROOT=~/wolfssl-5.9.4 \
 WOLFSSL_CLIENT=~/wolfssl-5.9.4/bin/client \
 WOLFSSL_SERVER=~/wolfssl-5.9.4/bin/server \
-    cargo test -p dtls13 --features client --test handshake_wolfssl -- --ignored
+    cargo test -p dtls13 --features client,unstable-internals --test handshake_wolfssl -- --ignored
 ```
 
 The options used: `-u` (DTLS) with `-v 4` (DTLS 1.3) or `-v 3` (DTLS

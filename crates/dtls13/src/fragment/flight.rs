@@ -296,6 +296,76 @@ struct SentFragment {
 /// smaller path MTU can be used for a retransmission: the fragments then
 /// overlap the earlier ones, which receivers must handle (RFC 9147 §5.5).
 /// The bytes never change.
+///
+/// # Example
+///
+/// A flight of two messages crosses a path that loses the first datagram.
+/// The receiver acknowledges what it got, and the retransmission carries
+/// only the rest.
+///
+/// ```
+/// # #[cfg(feature = "unstable-internals")]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::sync::Arc;
+/// use std::time::Instant;
+/// use dtls13::codec::{HandshakeType, RecordNumber, handshake_fragments};
+/// use dtls13::fragment::{
+///     AckTracker, Flight, FlightConfig, Protection, Reassembler, ReassemblyLimits, RetransmitTimer,
+///     TimerAction, TimerConfig,
+/// };
+///
+/// let now = Instant::now();
+/// let mut flight = Flight::new(FlightConfig::default())?;
+/// let mut timer = RetransmitTimer::new(TimerConfig::default())?;
+/// flight.push(2, HandshakeType::ENCRYPTED_EXTENSIONS, 0, Arc::from(&[0u8; 30][..]))?;
+/// flight.push(2, HandshakeType::CERTIFICATE, 1, Arc::from(&[7u8; 900][..]))?;
+///
+/// // SENDING: records of at most 500 bytes of handshake data
+/// let mut records = Vec::new();
+/// flight.begin_transmission(now);
+/// let mut seq = 0;
+/// loop {
+///     let mut payload = [0u8; 500];
+///     let Some(p) = flight.next_record(&mut payload)? else { break };
+///     let rn = RecordNumber { epoch: p.epoch, sequence_number: seq };
+///     seq += 1;
+///     flight.record_sent(rn); // the record layer sealed it as `rn`
+///     records.push((rn, payload[..p.len].to_vec()));
+/// }
+/// timer.arm(now);
+/// assert_eq!(records.len(), 2); // EE and the first 446 bytes of Certificate, then the rest
+///
+/// // the first record is lost; the peer buffers the others and ACKs them
+/// let mut peer = Reassembler::new(ReassemblyLimits::default())?;
+/// let mut acks = AckTracker::default();
+/// for (rn, payload) in &records[1..] {
+///     for frag in handshake_fragments(payload) {
+///         assert!(peer.push(&frag?, Protection::Protected)?.is_buffered());
+///     }
+///     acks.record(*rn);
+/// }
+/// let outcome = flight.on_ack(now, 2, acks.records().collect::<Vec<_>>())?;
+/// assert!(outcome.newly_acked && !outcome.complete);
+///
+/// // WAITING -> SENDING on the partial ACK: only the lost bytes again
+/// flight.begin_transmission(now);
+/// let mut payload = [0u8; 500];
+/// let p = flight.next_record(&mut payload)?.expect("the lost record");
+/// for frag in handshake_fragments(&payload[..p.len]) {
+///     peer.push(&frag?, Protection::Protected)?;
+/// }
+/// assert!(flight.next_record(&mut payload)?.is_none());
+/// assert_eq!(peer.pop().map(|m| m.msg_type), Some(HandshakeType::ENCRYPTED_EXTENSIONS));
+/// assert_eq!(peer.pop().map(|m| m.body.len()), Some(900));
+///
+/// // the peer's next flight acknowledges ours implicitly
+/// flight.acknowledge_all();
+/// timer.disarm(now);
+/// assert_eq!(timer.on_timeout(now), TimerAction::Wait);
+/// # Ok(()) }
+/// # #[cfg(not(feature = "unstable-internals"))]
+/// # fn main() {}
+/// ```
 #[derive(Clone, Debug)]
 pub struct Flight {
     config: FlightConfig,
@@ -336,6 +406,7 @@ impl Flight {
     }
 
     /// The configuration.
+    #[cfg(feature = "unstable-internals")]
     pub fn config(&self) -> &FlightConfig {
         &self.config
     }
@@ -357,6 +428,7 @@ impl Flight {
     }
 
     /// The number of entries (messages and ChangeCipherSpec).
+    #[cfg(feature = "unstable-internals")]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -373,6 +445,7 @@ impl Flight {
     }
 
     /// How many transmissions were begun.
+    #[cfg(feature = "unstable-internals")]
     pub fn transmissions(&self) -> u32 {
         self.transmissions
     }
@@ -700,6 +773,7 @@ impl Flight {
     /// The unacknowledged byte ranges of the entry at `index` (in the
     /// order pushed), or `None` if there is no such entry. An empty
     /// message or a ChangeCipherSpec counts as the one unit `0..1`.
+    #[cfg(feature = "unstable-internals")]
     pub fn unacked(&self, index: usize) -> Option<Vec<core::ops::Range<usize>>> {
         let e = self.entries.get(index)?;
         Some(

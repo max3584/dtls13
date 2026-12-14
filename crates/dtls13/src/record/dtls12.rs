@@ -8,9 +8,11 @@ use crate::codec::{ContentType, ProtocolVersion, Writer};
 use crate::crypto::{AeadKey, TAG_LEN, Tls12Suite};
 use crate::keys::{OpenKey, Tls12Keys};
 
+#[cfg(feature = "unstable-internals")]
+use crate::record::config::ReadUsage;
 use crate::record::config::{
     KeyLimits, MAX_CIPHERTEXT_LEN_12, MAX_PLAINTEXT_LEN, MAX_SEQ_48, MIN_RECORD_SIZE_LIMIT,
-    ReadUsage, RecordConfig, Sealed, WriteUsage,
+    RecordConfig, Sealed, WriteUsage,
 };
 use crate::record::dtls13::seal_plaintext_record;
 use crate::record::error::{Discard, Misuse, RecordError};
@@ -98,11 +100,13 @@ impl RecordLayer12 {
     }
 
     /// The cipher suite.
+    #[cfg(feature = "unstable-internals")]
     pub fn suite(&self) -> &'static Tls12Suite {
         self.suite
     }
 
     /// The fatal error that ended this layer, if any.
+    #[cfg(feature = "unstable-internals")]
     pub fn fatal_error(&self) -> Option<RecordError> {
         self.fatal
     }
@@ -139,6 +143,7 @@ impl RecordLayer12 {
     }
 
     /// Whether unprotected records are still passed through.
+    #[cfg(feature = "unstable-internals")]
     pub fn accepts_unprotected(&self) -> bool {
         self.unprotected_ok
     }
@@ -219,6 +224,7 @@ impl RecordLayer12 {
 
     /// The longest payload of a protected record that fits in `space`
     /// bytes.
+    #[cfg(feature = "unstable-internals")]
     pub fn max_payload_within(&self, space: usize) -> usize {
         self.max_payload()
             .min(space.saturating_sub(self.overhead()))
@@ -235,6 +241,7 @@ impl RecordLayer12 {
     }
 
     /// How much the opening key of epoch 1 has been used.
+    #[cfg(feature = "unstable-internals")]
     pub fn read_usage(&self) -> Option<ReadUsage> {
         self.keys.as_ref().map(|k| ReadUsage {
             epoch: u64::from(EPOCH),
@@ -247,6 +254,7 @@ impl RecordLayer12 {
     /// Whether the sealing key is close to its limit
     /// ([`RecordConfig::key_update_after_sealed`]). DTLS 1.2 has no key
     /// update: the connection should be closed and a new one made.
+    #[cfg(feature = "unstable-internals")]
     pub fn nearing_key_limit(&self) -> bool {
         self.keys
             .as_ref()
@@ -484,6 +492,7 @@ impl RecordLayer12 {
     }
 
     /// Opens every record of `datagram`; see [`RecordLayer12::open_next`].
+    #[cfg(feature = "unstable-internals")]
     pub fn open_datagram<'a>(&'a mut self, datagram: &'a mut [u8]) -> OpenDatagram12<'a> {
         OpenDatagram12 {
             layer: self,
@@ -607,19 +616,23 @@ fn additional_data(
 
 /// The records of one datagram, opened in order by a [`RecordLayer12`]
 /// ([`RecordLayer12::open_datagram`]).
+#[cfg(feature = "unstable-internals")]
 pub struct OpenDatagram12<'a> {
     layer: &'a mut RecordLayer12,
     datagram: &'a mut [u8],
     cursor: DatagramCursor,
 }
 
+#[cfg(feature = "unstable-internals")]
 impl OpenDatagram12<'_> {
     /// The datagram, with the records opened so far deprotected in place.
+    #[cfg(feature = "unstable-internals")]
     pub fn datagram(&self) -> &[u8] {
         self.datagram
     }
 }
 
+#[cfg(feature = "unstable-internals")]
 impl Iterator for OpenDatagram12<'_> {
     type Item = Result<Opened, RecordError>;
 
@@ -628,6 +641,7 @@ impl Iterator for OpenDatagram12<'_> {
     }
 }
 
+#[cfg(feature = "unstable-internals")]
 impl fmt::Debug for OpenDatagram12<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenDatagram12")

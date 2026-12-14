@@ -25,7 +25,7 @@
 //! # Example: a DTLS 1.3 server
 //!
 //! ```
-//! # #[cfg(feature = "aws-lc-rs")]
+//! # #[cfg(all(feature = "aws-lc-rs", feature = "unstable-internals"))]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use dtls13::codec::HandshakeType;
 //! use dtls13::crypto::{aws_lc_rs, SharedSecret};
@@ -60,13 +60,14 @@
 //! exporter.export(b"EXTRACTOR-dtls_srtp", b"", &mut srtp)?;
 //! # let _ = read_keys;
 //! # Ok(()) }
-//! # #[cfg(not(feature = "aws-lc-rs"))]
+//! # #[cfg(not(all(feature = "aws-lc-rs", feature = "unstable-internals")))]
 //! # fn main() {}
 //! ```
 //!
 //! # Features
 //!
-//! Neither is on by default; both are for tests and debugging only.
+//! Neither is on by default; both are for tests and debugging only, and
+//! both turn on `unstable-internals` (this module is internal).
 //!
 //! - `dangerous-keylog`: `dangerous_secret()` (read a secret's bytes, for
 //!   NSS key logs) and `dangerous_from_secret()` (build a secret from its
@@ -114,6 +115,13 @@
 //! [RFC 6347]: https://www.rfc-editor.org/rfc/rfc6347
 
 #![forbid(unsafe_code)]
+// Most of this module serves the handshake only. A build without part of
+// the handshake (no `server`, no `client` or no `dtls12`) leaves some of it
+// without a caller; the full build checks that everything has one.
+#![cfg_attr(
+    not(all(feature = "server", feature = "client", feature = "dtls12")),
+    allow(dead_code, unused_imports)
+)]
 #![deny(missing_docs)]
 #![cfg_attr(
     not(test),
@@ -133,18 +141,22 @@ mod tls12;
 mod traffic_keys;
 mod transcript;
 
-pub use error::{Input, KeyError, Misuse};
-pub use label::{
-    LabelPrefix, MAX_CONTEXT_LEN, MAX_LABEL_LEN, MAX_OUTPUT_LEN, derive_secret, hkdf_expand_label,
+// The module is private (public with `unstable-internals`): these are what
+// the handshake uses, and the rest only the tests.
+pub use error::KeyError;
+internals_only_use!(error::{Input, Misuse});
+pub use label::LabelPrefix;
+internals_only_use!(label::{
+    MAX_CONTEXT_LEN, MAX_LABEL_LEN, MAX_OUTPUT_LEN, derive_secret, hkdf_expand_label,
     hkdf_expand_label_secret,
-};
+});
 pub use schedule::{
     EPOCH_APPLICATION, EPOCH_HANDSHAKE, Exporter, HandshakeSchedule, KeySchedule, Side,
-    TrafficSecret, TrafficSecrets,
+    TrafficSecret,
 };
-pub use tls12::{
-    MASTER_SECRET_LEN, MAX_EXPORTER_CONTEXT_LEN, MasterSecret12, Tls12Keys, VERIFY_DATA_LEN,
-    prf_tls12,
-};
+internals_only_use!(schedule::TrafficSecrets);
+pub use tls12::{MasterSecret12, Tls12Keys};
+internals_only_use!(tls12::{MASTER_SECRET_LEN, MAX_EXPORTER_CONTEXT_LEN, VERIFY_DATA_LEN, prf_tls12});
 pub use traffic_keys::{OpenKey, ReadKeys, WriteKeys};
-pub use transcript::{ClientHello1Hash, MAX_MESSAGE_LEN, Transcript, Transcript12};
+pub use transcript::{ClientHello1Hash, Transcript, Transcript12};
+internals_only_use!(transcript::MAX_MESSAGE_LEN);

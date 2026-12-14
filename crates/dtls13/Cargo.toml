@@ -69,16 +69,26 @@ conformance = []
 # Read and inject secret bytes (`dtls13::keys`: `dangerous_secret`,
 # `dangerous_from_secret`), for NSS key logs and tests. Never on in
 # production: a secret built from its bytes can be built twice, and so can
-# its sealing keys.
-dangerous-keylog = []
+# its sealing keys. The key schedule is internal, so this turns on
+# `unstable-internals` and is, like it, outside the stable API.
+dangerous-keylog = ["unstable-internals"]
 # `dtls13::keys::LabelPrefix::TLS13` ("tls13 "), to check the key schedule
 # against the TLS 1.3 vectors of RFC 8448. A DTLS connection must never use
-# it.
-tls13-prefix = []
+# it. Turns on `unstable-internals`, outside the stable API.
+tls13-prefix = ["unstable-internals"]
+# The internals of the crate (the record layer, fragmentation, the key
+# schedule, the wire formats of the handshake messages), reachable for this
+# repository's integration tests and fuzz targets only. NOT part of the
+# stable API: anything behind it may change or go away in any release, and
+# semver does not apply to it (docs/DESIGN.md §3.13).
+unstable-internals = []
 
 [dev-dependencies]
-# The deterministic network simulator of the handshake tests.
-dtls13-sim = { version = "0.0.0", path = "../dtls13-sim" }
+# The deterministic network simulator of the handshake tests. Path only,
+# without a version: `dtls13-sim` is never published, and cargo drops a
+# path-only dev-dependency when it packages `dtls13` (with a version it
+# would look the crate up on crates.io and refuse to publish).
+dtls13-sim = { path = "../dtls13-sim" }
 proptest = { version = "1", default-features = false, features = ["std"] }
 # For the tests that need aws-lc-rs directly: the known-answer tests with
 # static ECDH keys and ML-KEM decapsulation keys from the vectors (which the
@@ -100,32 +110,41 @@ required-features = ["client", "aws-lc-rs", "webpki"]
 # The integration tests, by module: tests/<module>/<name>.rs is the test
 # <module>_<name>, with the helpers of that module in tests/<module>/common/.
 # Each test names the features it needs; `cargo test --all-features` runs
-# them all.
+# them all. Most test the layers under the handshake, or build messages a
+# peer would send, through the crate's internals, so they need
+# `unstable-internals`; the tests of the crypto provider need only the
+# public API.
 
 # the wire formats (src/codec)
 [[test]]
 name = "codec_extensions"
 path = "tests/codec/extensions.rs"
+required-features = ["unstable-internals"]
 
 [[test]]
 name = "codec_messages"
 path = "tests/codec/messages.rs"
+required-features = ["unstable-internals"]
 
 [[test]]
 name = "codec_properties"
 path = "tests/codec/properties.rs"
+required-features = ["unstable-internals"]
 
 [[test]]
 name = "codec_records"
 path = "tests/codec/records.rs"
+required-features = ["unstable-internals"]
 
 [[test]]
 name = "codec_regressions"
 path = "tests/codec/regressions.rs"
+required-features = ["unstable-internals"]
 
 [[test]]
 name = "codec_vectors"
 path = "tests/codec/vectors.rs"
+required-features = ["unstable-internals"]
 
 # the crypto provider traits and the aws-lc-rs provider (src/crypto)
 [[test]]
@@ -161,7 +180,7 @@ required-features = ["aws-lc-rs"]
 [[test]]
 name = "keys_dimpl"
 path = "tests/keys/dimpl.rs"
-required-features = ["aws-lc-rs"]
+required-features = ["aws-lc-rs", "unstable-internals"]
 
 [[test]]
 name = "keys_dtls13_derived"
@@ -176,7 +195,7 @@ required-features = ["aws-lc-rs", "dangerous-keylog"]
 [[test]]
 name = "keys_negative"
 path = "tests/keys/negative.rs"
-required-features = ["aws-lc-rs"]
+required-features = ["aws-lc-rs", "unstable-internals"]
 
 [[test]]
 name = "keys_properties"
@@ -228,229 +247,238 @@ required-features = ["aws-lc-rs", "dangerous-keylog", "tls13-prefix"]
 [[test]]
 name = "fragment_captures"
 path = "tests/fragment/captures.rs"
+required-features = ["unstable-internals"]
 
 [[test]]
 name = "fragment_flight"
 path = "tests/fragment/flight.rs"
+required-features = ["unstable-internals"]
 
 [[test]]
 name = "fragment_properties"
 path = "tests/fragment/properties.rs"
+required-features = ["unstable-internals"]
 
 [[test]]
 name = "fragment_reassembly"
 path = "tests/fragment/reassembly.rs"
+required-features = ["unstable-internals"]
 
 [[test]]
 name = "fragment_simulation"
 path = "tests/fragment/simulation.rs"
+required-features = ["unstable-internals"]
 
 [[test]]
 name = "fragment_timer"
 path = "tests/fragment/timer.rs"
+required-features = ["unstable-internals"]
 
 [[test]]
 name = "fragment_unprotected"
 path = "tests/fragment/unprotected.rs"
+required-features = ["unstable-internals"]
 
 # the stateless cookies (src/cookie)
 [[test]]
 name = "cookie_allocation"
 path = "tests/cookie/allocation.rs"
-required-features = ["aws-lc-rs"]
+required-features = ["aws-lc-rs", "unstable-internals"]
 
 [[test]]
 name = "cookie_captures"
 path = "tests/cookie/captures.rs"
-required-features = ["aws-lc-rs"]
+required-features = ["aws-lc-rs", "unstable-internals"]
 
 [[test]]
 name = "cookie_dtls12"
 path = "tests/cookie/dtls12.rs"
-required-features = ["aws-lc-rs"]
+required-features = ["aws-lc-rs", "unstable-internals"]
 
 [[test]]
 name = "cookie_dtls13"
 path = "tests/cookie/dtls13.rs"
-required-features = ["aws-lc-rs"]
+required-features = ["aws-lc-rs", "unstable-internals"]
 
 [[test]]
 name = "cookie_properties"
 path = "tests/cookie/properties.rs"
-required-features = ["aws-lc-rs"]
+required-features = ["aws-lc-rs", "unstable-internals"]
 
 [[test]]
 name = "cookie_rotation"
 path = "tests/cookie/rotation.rs"
-required-features = ["aws-lc-rs"]
+required-features = ["aws-lc-rs", "unstable-internals"]
 
 # certificates and signatures (src/cert)
 [[test]]
 name = "cert_errors"
 path = "tests/cert/errors.rs"
-required-features = ["aws-lc-rs"]
+required-features = ["aws-lc-rs", "unstable-internals"]
 
 [[test]]
 name = "cert_properties"
 path = "tests/cert/properties.rs"
-required-features = ["aws-lc-rs"]
+required-features = ["aws-lc-rs", "unstable-internals"]
 
 [[test]]
 name = "cert_server"
 path = "tests/cert/server.rs"
-required-features = ["aws-lc-rs"]
+required-features = ["aws-lc-rs", "unstable-internals"]
 
 [[test]]
 name = "cert_server_verify"
 path = "tests/cert/server_verify.rs"
-required-features = ["aws-lc-rs", "webpki"]
+required-features = ["aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "cert_signatures"
 path = "tests/cert/signatures.rs"
-required-features = ["aws-lc-rs"]
+required-features = ["aws-lc-rs", "unstable-internals"]
 
 [[test]]
 name = "cert_webpki"
 path = "tests/cert/webpki.rs"
-required-features = ["aws-lc-rs", "webpki"]
+required-features = ["aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "cert_x509"
 path = "tests/cert/x509.rs"
-required-features = ["aws-lc-rs"]
+required-features = ["aws-lc-rs", "unstable-internals"]
 
 # the server and the client (src/handshake)
 [[test]]
 name = "handshake_acceptor"
 path = "tests/handshake/acceptor.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_allocation"
 path = "tests/handshake/allocation.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_app_data"
 path = "tests/handshake/app_data.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_captures"
 path = "tests/handshake/captures.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_client"
 path = "tests/handshake/client.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_client12"
 path = "tests/handshake/client12.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_client_auth"
 path = "tests/handshake/client_auth.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_client_rules"
 path = "tests/handshake/client_rules.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_client_simulation"
 path = "tests/handshake/client_simulation.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_deferred"
 path = "tests/handshake/deferred.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_dtls12"
 path = "tests/handshake/dtls12.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_dtls12_state"
 path = "tests/handshake/dtls12_state.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_handshake"
 path = "tests/handshake/handshake.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_key_update"
 path = "tests/handshake/key_update.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_openssl"
 path = "tests/handshake/openssl.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_openssl_client"
 path = "tests/handshake/openssl_client.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_pion"
 path = "tests/handshake/pion.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_wolfssl"
 path = "tests/handshake/wolfssl.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_pool"
 path = "tests/handshake/pool.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_pool_memory"
 path = "tests/handshake/pool_memory.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_properties"
 path = "tests/handshake/properties.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_properties12"
 path = "tests/handshake/properties12.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_recorded"
 path = "tests/handshake/recorded.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_simulation"
 path = "tests/handshake/simulation.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_simulation12"
 path = "tests/handshake/simulation12.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
 [[test]]
 name = "handshake_state_machine"
 path = "tests/handshake/state_machine.rs"
-required-features = ["server", "client", "aws-lc-rs", "webpki"]
+required-features = ["server", "client", "aws-lc-rs", "webpki", "unstable-internals"]
 
+# docs.rs: every feature, with the `doc_cfg` labels. The internals that
+# `unstable-internals` makes reachable are hidden from the documentation.
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]

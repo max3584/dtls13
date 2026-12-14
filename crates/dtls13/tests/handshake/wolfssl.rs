@@ -39,8 +39,9 @@ use common::peer::{
 };
 use common::real_client::{ALL_GROUPS, full_key, real_builder};
 use common::{FixedTime, NOW_UNIX};
+use dtls13::client::ClientConfigBuilder;
 use dtls13::codec::{CipherSuite, DtlsVersion, NamedGroup, SignatureScheme};
-use dtls13::server::{ClientConfigBuilder, KeyUpdateDirection, ServerConfig};
+use dtls13::server::{KeyUpdateDirection, ServerConfig};
 
 fn bin(var: &str) -> Option<String> {
     let bin = std::env::var(var).ok()?;

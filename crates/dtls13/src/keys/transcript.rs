@@ -93,6 +93,7 @@ impl ClientHello1Hash {
     }
 
     /// The cipher suite whose hash function made it.
+    #[cfg(feature = "unstable-internals")]
     pub fn suite(&self) -> CipherSuite {
         self.suite
     }
@@ -185,6 +186,7 @@ impl Transcript {
     }
 
     /// The cipher suite.
+    #[cfg(feature = "unstable-internals")]
     pub fn suite(&self) -> &'static Tls13Suite {
         self.suite
     }
@@ -233,6 +235,7 @@ impl Transcript {
     ///
     /// [`KeyError::InvalidLength`] when the header is missing or its length
     /// does not match the body; the errors of [`Transcript::add`].
+    #[cfg(feature = "unstable-internals")]
     pub fn add_message(&mut self, message: &[u8]) -> Result<(), KeyError> {
         let bad = KeyError::length(Input::HandshakeMessage, message.len());
         let (header, body) = message.split_first_chunk::<4>().ok_or(bad)?;
@@ -306,6 +309,7 @@ impl Transcript {
 
     /// The final transcript hash. Consumes the transcript, so nothing can
     /// be added after it.
+    #[cfg(feature = "unstable-internals")]
     pub fn finish(self) -> HashOutput {
         self.ctx.finish()
     }
@@ -366,6 +370,7 @@ impl Transcript12 {
     }
 
     /// The cipher suite.
+    #[cfg(feature = "unstable-internals")]
     pub fn suite(&self) -> &'static Tls12Suite {
         self.suite
     }
@@ -430,6 +435,7 @@ impl Transcript12 {
     }
 
     /// The final hash. Consumes the transcript.
+    #[cfg(feature = "unstable-internals")]
     pub fn finish(self) -> HashOutput {
         self.ctx.finish()
     }

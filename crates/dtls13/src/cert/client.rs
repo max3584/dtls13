@@ -103,9 +103,10 @@ pub trait ClientCertVerifier: Send + Sync + fmt::Debug {
     ) -> Result<ClientCertVerified, CertError>;
 
     /// Verifies the client's CertificateVerify. `message` is what the
-    /// signature covers ([`tls13_signed_content`](crate::cert::tls13_signed_content)
-    /// with [`Side::Client`](crate::cert::Side::Client) for DTLS 1.3, the
-    /// handshake messages for DTLS 1.2).
+    /// signature covers, built by the handshake (for DTLS 1.3: 64 spaces,
+    /// "TLS 1.3, client CertificateVerify", a 0 byte and the transcript
+    /// hash, RFC 8446 §4.4.3; for DTLS 1.2: the handshake messages).
+    /// [`verify_signature`](crate::cert::verify_signature) does the checks.
     ///
     /// # Errors
     ///

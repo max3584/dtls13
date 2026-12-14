@@ -101,9 +101,7 @@ pub enum Misuse {
     RetireInUse,
     /// A sequence number may only move forward.
     SequenceBackwards,
-    /// A replay window size outside
-    /// [`MIN_REPLAY_WINDOW`](crate::record::MIN_REPLAY_WINDOW) to
-    /// [`MAX_REPLAY_WINDOW`](crate::record::MAX_REPLAY_WINDOW).
+    /// A replay window size outside 32 to 1024 records.
     ReplayWindowSize(usize),
     /// The cipher suite's parts do not match its code point.
     InvalidSuite,
@@ -146,12 +144,13 @@ pub enum Disposition {
 
 /// An error of the record layer.
 ///
-/// [`RecordError::disposition`] says what to do: most errors on received
-/// records are [`Disposition::Discard`], because invalid records are
-/// silently discarded in DTLS (RFC 9147 §4.5.2). No error carries secret
-/// material or says why an AEAD open failed beyond "it failed".
+/// [`RecordError::is_discard`] and [`RecordError::is_fatal`] say what to
+/// do: most errors on received records are discards, because invalid
+/// records are silently discarded in DTLS (RFC 9147 §4.5.2). No error
+/// carries secret material or says why an AEAD open failed beyond "it
+/// failed".
 ///
-/// After a [`Disposition::Fatal`] error the layer is spent: every later
+/// After a fatal error the layer is spent: every later
 /// call returns the same error (only an alert may still be sealed, to
 /// send the fatal alert).
 ///
@@ -240,23 +239,25 @@ pub enum RecordError {
 }
 
 impl RecordError {
-    /// What the caller must do.
-    pub fn disposition(&self) -> Disposition {
-        match self {
-            Self::Discarded(_) => Disposition::Discard,
-            Self::AuthFailureLimit { .. }
-            | Self::MissingContentType { .. }
-            | Self::EpochExhausted
-            | Self::InvalidRecordSizeLimit(_)
-            | Self::Crypto(CryptoError::SequenceReused) => Disposition::Fatal,
-            Self::KeyExhausted { .. }
-            | Self::SequenceExhausted
-            | Self::UnknownWriteEpoch { .. }
-            | Self::PayloadTooLong { .. }
-            | Self::BufferTooSmall { .. }
-            | Self::IllegalContentType(_)
-            | Self::Misuse(_)
-            | Self::Crypto(_) => Disposition::Refused,
+    internal! {
+        /// What the caller must do.
+        pub fn disposition(&self) -> Disposition {
+            match self {
+                Self::Discarded(_) => Disposition::Discard,
+                Self::AuthFailureLimit { .. }
+                | Self::MissingContentType { .. }
+                | Self::EpochExhausted
+                | Self::InvalidRecordSizeLimit(_)
+                | Self::Crypto(CryptoError::SequenceReused) => Disposition::Fatal,
+                Self::KeyExhausted { .. }
+                | Self::SequenceExhausted
+                | Self::UnknownWriteEpoch { .. }
+                | Self::PayloadTooLong { .. }
+                | Self::BufferTooSmall { .. }
+                | Self::IllegalContentType(_)
+                | Self::Misuse(_)
+                | Self::Crypto(_) => Disposition::Refused,
+            }
         }
     }
 

@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+#[cfg(feature = "unstable-internals")]
 use crate::codec::AlertDescription;
 use crate::crypto::CryptoError;
 
@@ -80,7 +81,9 @@ pub enum Input {
     /// A derived secret of zero bytes or more than
     /// [`MAX_HASH_LEN`](crate::crypto::MAX_HASH_LEN).
     DerivedSecret,
-    /// A traffic, exporter or DTLS 1.2 master secret of the wrong size.
+    /// A traffic, exporter or DTLS 1.2 master secret of the wrong size
+    /// (only secrets built from their bytes can have one).
+    #[cfg(any(all(test, feature = "aws-lc-rs"), feature = "unstable-internals"))]
     Secret,
     /// A hash of ClientHello1 that is not the suite's hash length.
     ClientHello1Hash,
@@ -101,6 +104,7 @@ impl fmt::Display for Input {
             Self::TranscriptHash => "transcript hash",
             Self::Prk => "HKDF PRK",
             Self::DerivedSecret => "derived secret",
+            #[cfg(any(all(test, feature = "aws-lc-rs"), feature = "unstable-internals"))]
             Self::Secret => "secret",
             Self::ClientHello1Hash => "ClientHello1 hash",
             Self::HandshakeMessage => "handshake message",
@@ -141,7 +145,9 @@ pub enum Misuse {
     /// authentication is not supported).
     FinishedFromApplicationSecret,
     /// Traffic secrets start at epoch 2: epoch 0 has no keys and epoch 1 is
-    /// early data, which is not supported.
+    /// early data, which is not supported (only secrets built from their
+    /// bytes can have another epoch).
+    #[cfg(any(all(test, feature = "aws-lc-rs"), feature = "unstable-internals"))]
     EpochBeforeHandshake,
     /// The sealing keys of this secret (or this master secret) were already
     /// taken: a second sealing key would restart the sequence number check
@@ -172,6 +178,7 @@ impl fmt::Display for Misuse {
             Self::SuiteMismatch => "the ClientHello1 hash is for another cipher suite",
             Self::KeyUpdateOfHandshakeSecret => "KeyUpdate of a handshake traffic secret",
             Self::FinishedFromApplicationSecret => "Finished from an application traffic secret",
+            #[cfg(any(all(test, feature = "aws-lc-rs"), feature = "unstable-internals"))]
             Self::EpochBeforeHandshake => "traffic secrets start at epoch 2",
             Self::WriteKeysTaken => "the sealing keys were already taken",
             Self::NotInTranscript12 => "not part of the DTLS 1.2 transcript",
@@ -187,6 +194,7 @@ impl KeyError {
     /// A Finished value that does not verify is `decrypt_error` (RFC 8446
     /// §4.4.4, §6.2; RFC 5246 §7.4.9). Everything else is a local failure:
     /// `internal_error`.
+    #[cfg(feature = "unstable-internals")]
     pub fn alert(&self) -> AlertDescription {
         match self {
             Self::BadFinished => AlertDescription::DECRYPT_ERROR,

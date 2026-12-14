@@ -74,23 +74,26 @@ pub enum CookieError {
 }
 
 impl CookieError {
-    /// What the caller must do.
-    pub fn disposition(&self) -> Disposition {
-        match self {
-            Self::Malformed
-            | Self::UnknownKey
-            | Self::Expired
-            | Self::FromFuture
-            | Self::BadTag => Disposition::Invalid,
-            Self::BufferTooSmall { .. }
-            | Self::InvalidInput(_)
-            | Self::InvalidConfig(_)
-            | Self::Misuse(_)
-            | Self::Crypto(_) => Disposition::Refused,
+    internal! {
+        /// What the caller must do.
+        pub fn disposition(&self) -> Disposition {
+            match self {
+                Self::Malformed
+                | Self::UnknownKey
+                | Self::Expired
+                | Self::FromFuture
+                | Self::BadTag => Disposition::Invalid,
+                Self::BufferTooSmall { .. }
+                | Self::InvalidInput(_)
+                | Self::InvalidConfig(_)
+                | Self::Misuse(_)
+                | Self::Crypto(_) => Disposition::Refused,
+            }
         }
     }
 
-    /// True for [`Disposition::Invalid`]: the client's cookie is not valid.
+    /// True when the client's cookie is not valid (as opposed to a local
+    /// error).
     pub fn is_invalid(&self) -> bool {
         self.disposition() == Disposition::Invalid
     }
@@ -99,8 +102,7 @@ impl CookieError {
     /// illegal_parameter (RFC 9147 §5.1, MUST). `None` for local errors.
     ///
     /// A DTLS 1.2 server sends no alert for an invalid cookie; it answers
-    /// with a new HelloVerifyRequest (RFC 6347 §4.2.1, see
-    /// [`Disposition::Invalid`]).
+    /// with a new HelloVerifyRequest (RFC 6347 §4.2.1).
     pub fn alert(&self) -> Option<AlertDescription> {
         match self.disposition() {
             Disposition::Invalid => Some(AlertDescription::ILLEGAL_PARAMETER),

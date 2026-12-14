@@ -24,7 +24,9 @@ pub const DEFAULT_MAX_RETRANSMISSIONS: u32 = 7;
 /// `now + timeout` never overflows an `Instant`.
 pub const MAX_TIMEOUT_LIMIT: Duration = Duration::from_secs(3600);
 
-/// Settings of a [`RetransmitTimer`].
+/// Settings of the retransmission timer (RFC 9147 §5.8.2, RFC 6347
+/// §4.2.4.1). The defaults: 1 s initial, doubling to 60 s, a 100 ms floor,
+/// 7 retransmissions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TimerConfig {
@@ -37,7 +39,7 @@ pub struct TimerConfig {
     /// The cap of the doubling. RFC 9147 asks for no less than 60 s
     /// (SHOULD); a shorter cap is allowed for deployments that need it.
     pub max: Duration,
-    /// Retransmissions of one flight before [`TimerAction::GiveUp`].
+    /// Retransmissions of one flight before the handshake gives up.
     pub max_retransmissions: u32,
 }
 
@@ -53,20 +55,22 @@ impl Default for TimerConfig {
 }
 
 impl TimerConfig {
-    /// Checks `0 < min <= initial <= max <= 1 hour`.
-    pub fn validate(&self) -> Result<(), FragmentError> {
-        if self.min.is_zero() {
-            return Err(FragmentError::InvalidConfig("timer min is zero"));
+    internal! {
+        /// Checks `0 < min <= initial <= max <= 1 hour`.
+        pub fn validate(&self) -> Result<(), FragmentError> {
+            if self.min.is_zero() {
+                return Err(FragmentError::InvalidConfig("timer min is zero"));
+            }
+            if !(self.min <= self.initial && self.initial <= self.max) {
+                return Err(FragmentError::InvalidConfig(
+                    "timer values must be min <= initial <= max",
+                ));
+            }
+            if self.max > MAX_TIMEOUT_LIMIT {
+                return Err(FragmentError::InvalidConfig("timer max is above 1 hour"));
+            }
+            Ok(())
         }
-        if !(self.min <= self.initial && self.initial <= self.max) {
-            return Err(FragmentError::InvalidConfig(
-                "timer values must be min <= initial <= max",
-            ));
-        }
-        if self.max > MAX_TIMEOUT_LIMIT {
-            return Err(FragmentError::InvalidConfig("timer max is above 1 hour"));
-        }
-        Ok(())
     }
 }
 
@@ -135,11 +139,13 @@ impl RetransmitTimer {
     }
 
     /// The configuration.
+    #[cfg(feature = "unstable-internals")]
     pub fn config(&self) -> &TimerConfig {
         &self.config
     }
 
     /// The current timer value.
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub fn current(&self) -> Duration {
         self.current
     }
@@ -150,11 +156,13 @@ impl RetransmitTimer {
     }
 
     /// True while armed.
+    #[cfg(feature = "unstable-internals")]
     pub fn is_armed(&self) -> bool {
         self.deadline.is_some()
     }
 
     /// Retransmissions of the current flight so far.
+    #[cfg(feature = "unstable-internals")]
     pub fn retransmissions(&self) -> u32 {
         self.retransmissions
     }
@@ -224,6 +232,7 @@ impl RetransmitTimer {
     }
 
     /// Back to the initial value (DTLS 1.2, after a flight without loss).
+    #[cfg(feature = "unstable-internals")]
     pub fn reset(&mut self) {
         self.current = self.config.initial;
     }

@@ -17,13 +17,14 @@ use common::real_client::*;
 use common::*;
 use dtls13::cert::pki_types::CertificateDer;
 use dtls13::cert::{CertifiedKey, ClientCertVerifier, WebPkiClientVerifier};
+use dtls13::client::{ClientConfig, ClientConfigBuilder};
 use dtls13::codec::{
     AlertDescription, CipherSuite, ContentType, Decode, DtlsVersion, Encode, Extension,
     ExtensionType, Extensions, HandshakeType, NamedGroup, ProtocolVersion, ServerHello,
     SignatureScheme,
 };
 use dtls13::crypto::PrivateKeyDer;
-use dtls13::server::{ClientConfig, ClientConfigBuilder, Error, Event, ServerConfig};
+use dtls13::server::{Error, Event, ServerConfig};
 
 type RealPair = Pair<RealClient>;
 

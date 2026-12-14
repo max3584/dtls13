@@ -35,6 +35,7 @@ pub enum Side {
 
 impl Side {
     /// The other end.
+    #[cfg(feature = "unstable-internals")]
     pub const fn peer(self) -> Self {
         match self {
             Self::Client => Self::Server,
@@ -119,6 +120,7 @@ impl KeySchedule {
     }
 
     /// The cipher suite.
+    #[cfg(feature = "unstable-internals")]
     pub fn suite(&self) -> &'static Tls13Suite {
         self.suite
     }
@@ -424,11 +426,13 @@ impl TrafficSecret {
     }
 
     /// The cipher suite.
+    #[cfg(feature = "unstable-internals")]
     pub fn suite(&self) -> &'static Tls13Suite {
         self.suite
     }
 
     /// The label prefix.
+    #[cfg(feature = "unstable-internals")]
     pub fn prefix(&self) -> LabelPrefix {
         self.prefix
     }

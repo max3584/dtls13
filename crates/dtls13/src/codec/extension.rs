@@ -62,6 +62,7 @@ pub struct KeyShareEntry<'a> {
 impl KeyShareEntry<'_> {
     /// False if the group is known and the share is not the length a client
     /// share for it must have (for X25519MLKEM768, 1216 bytes).
+    #[cfg(feature = "unstable-internals")]
     pub fn client_len_ok(&self) -> bool {
         self.group
             .client_share_len()
@@ -70,6 +71,7 @@ impl KeyShareEntry<'_> {
 
     /// False if the group is known and the share is not the length a server
     /// share for it must have (for X25519MLKEM768, 1120 bytes).
+    #[cfg(feature = "unstable-internals")]
     pub fn server_len_ok(&self) -> bool {
         self.group
             .server_share_len()
@@ -593,6 +595,7 @@ impl<'a> Extensions<'a> {
     }
 
     /// True if an extension of type `t` is present.
+    #[cfg(feature = "unstable-internals")]
     pub fn contains(&self, t: ExtensionType) -> bool {
         self.get(t).is_some()
     }
@@ -606,6 +609,7 @@ impl<'a> Extensions<'a> {
     }
 
     /// True if the block is empty.
+    #[cfg(feature = "unstable-internals")]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

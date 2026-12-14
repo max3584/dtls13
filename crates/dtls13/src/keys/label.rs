@@ -9,10 +9,12 @@ use crate::keys::error::{Input, KeyError};
 
 /// The longest `HkdfLabel.label`, prefix included (`opaque label<7..255>`,
 /// RFC 8446 §7.1).
+#[cfg(feature = "unstable-internals")]
 pub const MAX_LABEL_LEN: usize = 255;
 
 /// The longest `HkdfLabel.context` (`opaque context<0..255>`, RFC 8446
 /// §7.1).
+#[cfg(feature = "unstable-internals")]
 pub const MAX_CONTEXT_LEN: usize = 255;
 
 /// The longest output of any derivation in this crate: the `uint16 length`
@@ -48,6 +50,7 @@ impl LabelPrefix {
     pub const TLS13: Self = Self(b"tls13 ");
 
     /// The prefix bytes.
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn as_bytes(self) -> &'static [u8] {
         self.0
     }

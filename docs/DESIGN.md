@@ -2960,6 +2960,76 @@ publish one crate (§11), so the eight library crates became modules of
   the six main features (clippy with all targets, doctests, docs), and
   the tests without `mlkem` and without `dtls12`. The changelogs of the
   crates are merged into `crates/dtls13/CHANGELOG.md`.
+
+**As implemented (M14): the public API of 0.1.0.** One crate left every
+item `pub` that a sibling crate used to need. Before the first release the
+API was cut to what a user of a sans-I/O DTLS library needs; 0.x may still
+change it, but every public item is now one we mean to keep:
+
+| Path | Public | Why |
+|---|---|---|
+| `dtls13::server`, `dtls13::client`, `Error`, `Event`, `ServerConfig` at the root | all of it | the configurations, connections, events, errors and the acceptor are the product |
+| `dtls13::crypto` | the provider traits, the aws-lc-rs provider, the secret types, the input checks of §6 for providers, `conformance` (feature) | a third party must be able to write a provider and check it |
+| `dtls13::cert` | `CertifiedKey`, the resolvers and `choose_key`, the client and server certificate verifiers (webpki and `danger`), `verify_signature` (for custom verifiers), the errors, `pki_types` | certificates are configuration, and verifiers are extension points |
+| `dtls13::cookie` | `CookieKeys`, `CookieSecret`, `CookieConfig`, `ClientAddress`, `UnixTime`, `CookieError` and the config bounds | the acceptor's keys are configured (rotation, shared seed) |
+| `dtls13::codec` | the code points, `DtlsVersion`, `Limits`, `DistinguishedName`, `DecodeErrorKind` | they appear in the signatures above (`Negotiated`, `Limits`, `ClientHelloInfo`, `record::Discard`) |
+| `dtls13::record` | `RecordConfig`, `RecordError`, `Discard`, `Misuse` | `with_record_config` and `Error::Record` |
+| `dtls13::fragment` | `TimerConfig`, `ReassemblyLimits` | `with_timer` and `Limits::reassembly` |
+
+Everything else is internal (`pub(crate)`): the record layers, the replay
+window and the sequence number reconstruction; fragmentation, flights, the
+reassembler, the retransmission timer and the ACK tracker; the key
+schedule (`keys` is a private module); the encoding and decoding of
+records, handshake messages and extensions; cookie minting and checking
+(`mint_dtls13`, `HrrState`, `ClientHelloParams`, ...); the signature
+contents and scheme rules (`tls13_signed_content`, `select_scheme`,
+`usable_for_handshake`, the context strings), the X.509 field reader
+(`CertInfo`, `KeyType`), `CertifiedKey::suitability` and the
+`disposition` methods of the error types. `dtls13::server` re-exports
+the server's part of the handshake only: the client's types are in
+`dtls13::client`, and the client's code is built only with the `client`
+feature.
+
+- **`unstable-internals`.** The integration tests test the layers under
+  the handshake directly, or build the messages a peer would send, and
+  the fuzz targets fuzz the codec, the record layer, fragmentation and
+  cookies. Rewriting them against the public API would lose most of what
+  they check, so the feature `unstable-internals` makes the internals
+  reachable again: the private items are re-exported `pub` with
+  `#[doc(hidden)]` (the macros `internal_use!`, `internals_only_use!` and
+  `internal!` in `lib.rs`), `keys` becomes a hidden public module, and the
+  few items only the tests use exist only with it (or in unit tests). **It
+  is not part of the stable API**: semver does not apply to it, and
+  anything behind it may change or go away in any release. The tests that
+  need it say so in `required-features`; the fuzz workspace turns it on.
+  The tests of the crypto provider and the examples need only the public
+  API. `dangerous-keylog` and `tls13-prefix` act on the key schedule, so
+  they turn on `unstable-internals` and are outside the stable API too:
+  there is no key log of a connection yet (a `KeyLog` callback would be a
+  later, additive feature).
+- **Lints.** In the full build (`server`, `client`, `dtls12`, without the
+  internals) `dead_code` applies to the internal layers, so code that
+  nothing but a test uses is found (and gated as above). A build without
+  part of the handshake leaves parts of them without a caller; there the
+  internal modules allow `dead_code` and `unused_imports`, as the
+  handshake module already did without `server`. `unreachable_pub` is
+  not enabled: with `unstable-internals` the internal items must be `pub`,
+  and without it their effective visibility is the crate's. Checked with
+  `unnameable_types` that no public signature names an internal type.
+- **Documentation.** The overview of the state machines that was the
+  documentation of `dtls13-handshake` is now that of `dtls13::server` and
+  `dtls13::client`; the module documentation of `codec`, `record`,
+  `fragment`, `cookie` and `cert` describes the public part, and the
+  examples of the internal layers moved to the internal items they show
+  (doctests that run with `unstable-internals`). docs.rs builds with
+  every feature (`[package.metadata.docs.rs]`); the internals stay hidden
+  there.
+- **CI.** The `test` and `clippy` jobs run with all features, internals
+  included. The `features` job runs the tests without `mlkem` and without
+  `dtls12` with `unstable-internals`, checks the library with it alone,
+  and checks the sixty-four combinations without it (the library as users
+  build it: clippy on the library, the unit tests and examples, the
+  doctests and the documentation with `-D warnings`).
 ---
 
 ## 4. The sans-I/O API

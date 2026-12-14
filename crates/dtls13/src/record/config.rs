@@ -92,14 +92,13 @@ pub const DEFAULT_MAX_FAILURES_PER_DATAGRAM: usize = 4;
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RecordConfig {
-    /// Replay window size per epoch, in records
-    /// ([`DEFAULT_REPLAY_WINDOW`] by default).
+    /// Replay window size per epoch, in records (128 by default).
     pub replay_window: usize,
-    /// Sealed records per key after which a KeyUpdate is advised
-    /// ([`DEFAULT_KEY_UPDATE_AFTER_SEALED`]).
+    /// Sealed records per key after which a KeyUpdate is advised (2^23 by
+    /// default).
     pub key_update_after_sealed: u64,
     /// Failed records per key after which an update_requested KeyUpdate is
-    /// advised ([`DEFAULT_KEY_UPDATE_AFTER_FAILED`]).
+    /// advised (2^35 by default).
     pub key_update_after_failed: u64,
     /// A lower confidentiality limit than the AEAD's, if any: the most
     /// records sealed per key.
@@ -107,12 +106,12 @@ pub struct RecordConfig {
     /// A lower integrity limit than the AEAD's, if any: the most records
     /// that may fail authentication per key.
     pub max_failed: Option<u64>,
-    /// Records opened from one datagram at most
-    /// ([`DEFAULT_MAX_RECORDS_PER_DATAGRAM`]); the rest of the datagram is
+    /// Records opened from one datagram at most (32 by default); the rest
+    /// of the datagram is
     /// discarded ([`Discard::DatagramLimit`](crate::record::Discard::DatagramLimit)).
     pub max_records_per_datagram: usize,
-    /// Records of one datagram that may fail deprotection
-    /// ([`DEFAULT_MAX_FAILURES_PER_DATAGRAM`]); after that many the rest of
+    /// Records of one datagram that may fail deprotection (4 by default);
+    /// after that many the rest of
     /// the datagram is discarded without further AEAD work.
     pub max_failures_per_datagram: usize,
 }
@@ -132,8 +131,8 @@ impl Default for RecordConfig {
 }
 
 impl RecordConfig {
-    /// The replay window size, from [`MIN_REPLAY_WINDOW`] to
-    /// [`MAX_REPLAY_WINDOW`] (checked when the layer is built).
+    /// The replay window size, from 32 to 1024 records (checked when the
+    /// layer is built).
     pub fn with_replay_window(mut self, records: usize) -> Self {
         self.replay_window = records;
         self
@@ -252,18 +251,21 @@ impl Default for SealOptions {
 
 impl SealOptions {
     /// An 8-bit sequence number field.
+    #[cfg(feature = "unstable-internals")]
     pub fn with_short_sequence(mut self) -> Self {
         self.seq_len = SeqLen::Eight;
         self
     }
 
     /// No length field: the record must be the last in its datagram.
+    #[cfg(feature = "unstable-internals")]
     pub fn without_length(mut self) -> Self {
         self.length_present = false;
         self
     }
 
     /// `padding` zero bytes after the content type.
+    #[cfg(feature = "unstable-internals")]
     pub fn with_padding(mut self, padding: usize) -> Self {
         self.padding = padding;
         self
@@ -294,6 +296,7 @@ pub struct WriteUsage {
 }
 
 /// How much the opening keys of an epoch have been used.
+#[cfg(feature = "unstable-internals")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ReadUsage {

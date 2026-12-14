@@ -17,11 +17,12 @@ use std::time::{Duration, Instant};
 
 use dtls13::cert::pki_types::ServerName;
 use dtls13::cert::{CertifiedKey, ClientCertVerifier, WebPkiClientVerifier};
+use dtls13::client::{ClientConfig, ClientConnection};
 use dtls13::cookie::ClientAddress;
 use dtls13::crypto::PrivateKeyDer;
 use dtls13::server::{
-    Accept, Acceptor, ClientConfig, ClientConnection, CookiePolicy, Event, KeyUpdateDirection,
-    Route, ServerConfig, ServerConnection,
+    Accept, Acceptor, CookiePolicy, Event, KeyUpdateDirection, Route, ServerConfig,
+    ServerConnection,
 };
 
 use super::{FixedTime, NOW_UNIX, cert, cookie_keys, fixture, provider};

@@ -294,24 +294,44 @@
 //! can still be configured with `ServerConfigBuilder::with_groups`. Without
 //! `dtls12`, the server and the client speak DTLS 1.3 only.
 //!
-//! Three more features are off by default and not for production:
+//! Four more features are off by default and not for production:
 //! `conformance` (the provider conformance suite, `crypto::conformance`,
-//! for provider authors), `dangerous-keylog` (read and inject secret bytes
-//! in [`keys`], for NSS key logs and tests) and `tls13-prefix` (the TLS 1.3
-//! label prefix in [`keys`], to check the key schedule against RFC 8448).
+//! for provider authors), and three that are not part of the stable API
+//! (see below): `unstable-internals`, `dangerous-keylog` (read and inject
+//! the bytes of the key schedule's secrets, for NSS key logs and tests) and
+//! `tls13-prefix` (the TLS 1.3 label prefix, to check the key schedule
+//! against RFC 8448); the last two turn on `unstable-internals`.
 //!
-//! # The modules
+//! # The public API
 //!
-//! Each part of the protocol is a module, which can also be used on its
-//! own (for example the codec in a sniffer):
-//! [`codec`] (wire formats), [`crypto`] (the provider traits), [`keys`]
-//! (the key schedule), [`record`] (record protection), [`fragment`]
-//! (fragmentation, flights, retransmission, ACKs), [`cookie`] (stateless
-//! cookies), [`cert`] (certificates and signatures) and, with `server`,
-//! [`server`][server] (the handshake), with `client`, `client`. To test an
-//! integration without a network, `dtls13-sim` (in this crate's
-//! repository, not published) is a deterministic simulator with loss,
-//! duplication, reordering and MTU changes.
+//! The API is what an application of a sans-I/O DTLS library needs, and no
+//! more ([docs/DESIGN.md §3.13](https://github.com/max3584/dtls13/blob/main/docs/DESIGN.md)):
+//!
+//! - [`server`][server] and `client` (feature `client`): the
+//!   configurations, the connections, their events and errors, and the
+//!   acceptor;
+//! - [`crypto`]: the provider traits and the aws-lc-rs provider (and, with
+//!   `conformance`, the conformance suite);
+//! - [`cert`]: certificates and keys, the certificate resolvers and
+//!   verifiers, signature checks for custom verifiers, and the certificate
+//!   types of rustls-pki-types (`cert::pki_types`);
+//! - [`cookie`]: the cookie keys of the acceptor;
+//! - [`codec`]: the code points and the few wire types the rest of the API
+//!   names (versions, cipher suites, groups, signature schemes, alerts,
+//!   decoding limits);
+//! - [`record`] and [`fragment`]: the settings and errors of the record
+//!   layer, the retransmission timer and the reassembly limits.
+//!
+//! The layers under the handshake (the record layer, fragmentation and
+//! flights, the key schedule, the encoding and decoding of handshake
+//! messages, cookie minting) are internal. The `unstable-internals`
+//! feature makes them reachable, hidden from the documentation, for this
+//! repository's integration tests and fuzz targets: **it is not part of
+//! the stable API**, semver does not apply to it, and anything behind it
+//! may change or go away in any release. To test an integration without a
+//! network, `dtls13-sim` (in this crate's repository, not published) is a
+//! deterministic simulator with loss, duplication, reordering and MTU
+//! changes.
 //!
 //! [RFC 9147]: https://www.rfc-editor.org/rfc/rfc9147
 //! [RFC 6347]: https://www.rfc-editor.org/rfc/rfc6347
@@ -379,31 +399,182 @@
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+/// Re-exports items the crate uses internally: `pub(crate)` in a normal
+/// build, and `pub` but hidden with the `unstable-internals` feature, for
+/// this repository's integration tests and fuzz targets. Nothing reached
+/// through that feature is part of the stable API (docs/DESIGN.md §3.13).
+macro_rules! internal_use {
+    ($($tree:tt)*) => {
+        #[cfg(feature = "unstable-internals")]
+        #[doc(hidden)]
+        pub use $($tree)*;
+        #[cfg(not(feature = "unstable-internals"))]
+        pub(crate) use $($tree)*;
+    };
+}
+
+/// Re-exports items that only this repository's integration tests and fuzz
+/// targets use (the crate reaches them by their own path, or not at all):
+/// with the `unstable-internals` feature only, hidden, like `internal_use`.
+macro_rules! internals_only_use {
+    ($($tree:tt)*) => {
+        #[cfg(feature = "unstable-internals")]
+        #[doc(hidden)]
+        pub use $($tree)*;
+    };
+}
+
+/// Declares an item (typically a method of a public type) that the crate
+/// uses internally: written `pub`, it is `pub(crate)` in a normal build and
+/// `pub` but hidden with the `unstable-internals` feature, like
+/// `internal_use`.
+macro_rules! internal {
+    ($(#[$meta:meta])* pub $($item:tt)*) => {
+        $(#[$meta])*
+        #[cfg(feature = "unstable-internals")]
+        #[doc(hidden)]
+        pub $($item)*
+        $(#[$meta])*
+        #[cfg(not(feature = "unstable-internals"))]
+        pub(crate) $($item)*
+    };
+}
+
 pub mod cert;
 pub mod codec;
 pub mod cookie;
 pub mod crypto;
 pub mod fragment;
-pub mod keys;
 pub mod record;
 
+// The key schedule: used by the handshake only, so private. The
+// `unstable-internals` feature makes it reachable for the tests and fuzz
+// targets of this repository, outside the stable API.
+#[cfg(feature = "unstable-internals")]
+#[doc(hidden)]
+pub mod keys;
+#[cfg(not(feature = "unstable-internals"))]
+mod keys;
+
 // The handshake state machines (the server and the client of both
-// versions). The module is private: `server` re-exports all of it and
-// `client` the client's part. With `client` alone, the server's part is
-// built (the two share the connection code) but not reachable.
+// versions). The module is private: `server` re-exports the server's part
+// and `client` the client's (built only with the `client` feature). With
+// `client` alone, the server's part is built (the two share the connection
+// code) but not reachable.
 #[cfg(any(feature = "server", feature = "client"))]
 #[cfg_attr(not(feature = "server"), allow(dead_code, unused_imports))]
 mod handshake;
 
-/// The server: the stateless [`Acceptor`](server::Acceptor) with
-/// HelloRetryRequest (DTLS 1.3) and HelloVerifyRequest (DTLS 1.2) cookies,
-/// the [`ServerConfig`]
-/// and the [`ServerConnection`](server::ServerConnection), with the
-/// cookie and certificate types a server needs.
+/// The sans-I/O DTLS 1.3 ([RFC 9147]) and DTLS 1.2 ([RFC 6347], feature
+/// `dtls12`) server: a stateless [`Acceptor`](crate::server::Acceptor) that
+/// validates the client's address with a HelloRetryRequest or
+/// HelloVerifyRequest cookie before it allocates anything, and the
+/// [`ServerConnection`](crate::server::ServerConnection) state machine that
+/// runs the rest of the handshake and carries application data, the same
+/// type for both versions; with the [`ServerConfig`](crate::server::ServerConfig)
+/// and the cookie and certificate types a server needs.
+///
+/// Nothing here opens a socket, reads a clock or spawns a thread: the
+/// caller passes datagrams and the current `Instant` in, and sends what
+/// comes out (docs/DESIGN.md §4). The crate documentation has a complete
+/// server loop and the routing rules.
+///
+/// # Shape
+///
+/// - [`Acceptor::accept`](crate::server::Acceptor::accept) takes a datagram
+///   from an address that has no connection (or a ClientHello that starts
+///   a new association). A ClientHello without a cookie gets a
+///   HelloRetryRequest whose cookie carries what the server needs to
+///   continue ([`CookieKeys`](crate::server::CookieKeys)); a ClientHello
+///   with a valid cookie becomes a `ServerConnection`
+///   ([`Accept::New`](crate::server::Accept::New)); an invalid cookie gets
+///   illegal_parameter (RFC 9147 §5.1).
+///   [`ChooseConfig`](crate::server::ChooseConfig) picks the `ServerConfig`
+///   per ClientHello (for example by server name). A ClientHello in several
+///   fragments (an X25519MLKEM768 hello on a 1500-byte path) waits in a
+///   bounded pool until it is whole ([`Accept::Pending`](crate::server::Accept::Pending),
+///   [`PoolConfig`](crate::server::PoolConfig)), then is answered the same
+///   way. [`Acceptor::validate`](crate::server::Acceptor::validate) splits
+///   the cookie check from the public-key work, for admission control.
+/// - `ServerConnection` sends its flight (ServerHello, then
+///   EncryptedExtensions, Certificate, CertificateVerify and Finished in
+///   epoch 2), retransmits it on timeout or partial ACK (RFC 9147 §5.8),
+///   verifies the client's Finished, acknowledges the client's final
+///   flight (§7), and then carries application data in epoch 3 and up.
+///   With a [`ClientCertVerifier`](crate::server::ClientCertVerifier) it
+///   asks for and checks client certificates (RFC 8446 §4.3.2, §4.4.2);
+///   KeyUpdates in both directions follow RFC 9147 §8. It reports what
+///   happened as [`Event`](crate::server::Event)s and fails with an
+///   [`Error`](crate::server::Error).
+/// - DTLS 1.2 (feature `dtls12`, on by default; RFC 6347, RFC 5246, RFC
+///   8422): a client that does not offer DTLS 1.3 (or a configuration
+///   without it, [`ServerConfigBuilder::with_versions`](crate::server::ServerConfigBuilder::with_versions))
+///   gets a HelloVerifyRequest, then the DTLS 1.2 flights (ServerHello,
+///   Certificate, ServerKeyExchange, CertificateRequest, ServerHelloDone;
+///   ChangeCipherSpec and Finished), ECDHE_ECDSA with AEAD suites only and
+///   the extended master secret (RFC 7627) required. A server that also
+///   speaks DTLS 1.3 sets the downgrade sentinel (RFC 8446 §4.1.3).
+///
+/// The configuration's tuning knobs come from the layers underneath:
+/// [`TimerConfig`](crate::fragment::TimerConfig) and
+/// [`ReassemblyLimits`](crate::fragment::ReassemblyLimits) (in
+/// [`Limits`](crate::server::Limits)) from `dtls13::fragment`,
+/// [`RecordConfig`](crate::record::RecordConfig) from `dtls13::record`.
+///
+/// # Example
+///
+/// ```no_run
+/// # #[cfg(feature = "aws-lc-rs")]
+/// # mod example {
+/// use std::net::UdpSocket;
+/// use std::sync::Arc;
+/// use std::time::Instant;
+///
+/// use dtls13::server::{Accept, Acceptor, CookiePolicy, Event, ServerConfig};
+/// # fn run(key: Arc<dtls13::cert::CertifiedKey>) -> Result<(), Box<dyn std::error::Error>> {
+/// let config = Arc::new(ServerConfig::builder().with_single_cert(key).build()?);
+/// let cookies = dtls13::cookie::CookieKeys::new(config.provider().clone(), Default::default())?;
+/// let mut acceptor = Acceptor::with_config(config, CookiePolicy::Always(cookies));
+///
+/// let socket = UdpSocket::bind("0.0.0.0:4433")?;
+/// let (mut buf, mut out) = ([0u8; 2048], [0u8; 1500]);
+/// let (n, peer) = socket.recv_from(&mut buf)?;
+/// match acceptor.accept(Instant::now(), &peer.into(), &buf[..n], &mut out) {
+///     Accept::Reply(len) => { socket.send_to(&out[..len], peer)?; }
+///     Accept::New { mut conn, hello } => {
+///         println!("new client for {:?}", hello.server_name);
+///         while let Some(len) = conn.poll_transmit(Instant::now(), &mut out) {
+///             socket.send_to(&out[..len], peer)?;
+///         }
+///         // ... keep `conn` in a table keyed by `peer`, feed it the
+///         // client's datagrams with `handle_datagram`, its timer with
+///         // `handle_timeout`, and watch `poll_event` for
+///         // `Event::HandshakeComplete`.
+///         # let _ = Event::HandshakeComplete;
+///     }
+///     _ => {} // dropped: nothing was kept
+/// }
+/// # Ok(()) }
+/// # }
+/// ```
+///
+/// [RFC 9147]: https://www.rfc-editor.org/rfc/rfc9147
+/// [RFC 6347]: https://www.rfc-editor.org/rfc/rfc6347
 #[cfg(feature = "server")]
 #[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub mod server {
-    pub use crate::handshake::*;
+    pub use crate::handshake::{
+        Accept, AcceptedHello, Acceptor, ChooseConfig, CookiePolicy, DEFAULT_CIPHER_SUITES,
+        DEFAULT_DTLS12_CIPHER_SUITES, DEFAULT_FINAL_FLIGHT_LINGER, DEFAULT_GROUPS,
+        DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_HRR_CACHE_LIFETIME, DEFAULT_KEY_UPDATE_ANSWER_INTERVAL,
+        DEFAULT_MTU, DEFAULT_OLD_EPOCH_LINGER, DEFAULT_POOL_BYTES, DEFAULT_POOL_BYTES_PER_ADDRESS,
+        DEFAULT_POOL_HELLO_LEN, DEFAULT_POOL_HELLOS_PER_ADDRESS, DEFAULT_POOL_LIFETIME,
+        DEFAULT_POOL_MIN_HELLO_LEN, DEFAULT_POOL_OUT_OF_ORDER_BYTES, DEFAULT_VERSIONS, Disposition,
+        DropReason, ENTRY_OVERHEAD, Error, Event, Incoming, KEY_UPDATE_RESERVE, KeyUpdateDirection,
+        Limits, MAX_CLIENT_HELLO_LEN, MAX_INCOMING_RECORDS, MAX_RECORD_LEN, MIN_MTU, Negotiated,
+        PoolConfig, PoolTuning, Route, STALE_AFTER, ServerConfig, ServerConfigBuilder,
+        ServerConnection, Stats, SystemTimeProvider, TimeProvider, ValidatedHello,
+    };
 
     pub use crate::cert::{CertifiedKey, ClientCertVerifier, ResolvesServerCert};
     pub use crate::cookie::{ClientAddress, CookieConfig, CookieKeys, CookieSecret};
@@ -417,12 +588,29 @@ pub use handshake::ServerConfig;
 #[cfg_attr(docsrs, doc(cfg(any(feature = "server", feature = "client"))))]
 pub use handshake::{Error, Event};
 
-/// The client (milestone M13): the `ClientConfig`, the `ClientConnection`
-/// for one server (DTLS 1.3, or DTLS 1.2 with the `dtls12` feature when the
-/// server has only that), and the verification of the server's
-/// certificate (`ServerCertVerifier`; `WebPkiServerVerifier` with the
-/// `webpki` feature). The same sans-I/O shape as the server's connection:
-/// datagrams and the current `Instant` in, datagrams and events out.
+/// The client (milestone M13): the [`ClientConfig`](crate::client::ClientConfig),
+/// the [`ClientConnection`](crate::client::ClientConnection) for one server
+/// (DTLS 1.3, or DTLS 1.2 with the `dtls12` feature when the server has
+/// only that), and the verification of the server's certificate
+/// ([`ServerCertVerifier`](crate::client::ServerCertVerifier);
+/// `WebPkiServerVerifier` with the `webpki` feature). The same sans-I/O
+/// shape as the server's connection: datagrams and the current `Instant`
+/// in, datagrams and [`Event`](crate::client::Event)s out.
+///
+/// `ClientConnection` sends the ClientHello (and ClientHello2 after a
+/// HelloRetryRequest or, from a DTLS 1.2 server, a HelloVerifyRequest;
+/// with `dtls12` it offers both versions and refuses a downgrade by the
+/// sentinel, RFC 8446 §4.1.3), checks the server's certificate for the
+/// name it connects to ([`ServerName`](crate::client::ServerName)) with the
+/// configured `ServerCertVerifier`, answers a CertificateRequest with a
+/// [`CertifiedKey`](crate::client::CertifiedKey), retransmits its flights
+/// (RFC 9147 §5.8), and then carries application data and KeyUpdates like
+/// the server's connection (DTLS 1.2: no KeyUpdate). Nothing the server
+/// sends unprotected (the HelloRetryRequest, the ServerHello, alerts, a
+/// DTLS 1.2 server's whole first flight) can end its handshake
+/// (docs/DESIGN.md §3.12 "As implemented (M13)").
+///
+/// # Example
 ///
 /// ```no_run
 /// use std::net::UdpSocket;

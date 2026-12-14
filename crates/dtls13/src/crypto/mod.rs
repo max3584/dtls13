@@ -3,7 +3,8 @@
 //!
 //! This module is the boundary to the cryptographic library. It defines what
 //! the protocol modules call, and nothing of the protocol itself: nonces,
-//! labels and the key schedule belong to `dtls13::record` and `dtls13::keys`.
+//! labels and the key schedule belong to the crate's record layer and key
+//! schedule, which are internal.
 //! No primitive is implemented here; the hybrid group only combines a
 //! provider's ML-KEM and X25519, and the checks here are input validation
 //! on public values.
@@ -131,7 +132,7 @@ pub use sign::{
     PrivateKeyDer, SUPPORTED_SCHEMES, SignatureVerifier, SigningKey, check_ed25519_public_key,
     check_signature_public_key, ecdsa_scheme_of_key,
 };
-pub use suite::{Tls12Suite, Tls13Suite, tls12_suite_params, tls13_suite_params};
+pub use suite::{Tls12Suite, Tls13Suite};
 
 /// The zeroize crate, re-exported so that providers wrap secrets the same
 /// way.

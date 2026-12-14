@@ -58,6 +58,57 @@ pub const MAX_DTLS13_COOKIE_LEN: usize = 1 + 4 + 2 + 1 + 2 + 1 + 48 + 1 + MAX_EX
 ///
 /// None of this is secret: the client knows ClientHello1. The tag keeps
 /// the client from choosing any of it.
+///
+/// # Example
+///
+/// What the acceptor does: a cookie minted for a HelloRetryRequest, verified
+/// when ClientHello2 echoes it, refused from another port, and accepted
+/// under the previous key after one rotation only.
+///
+/// ```
+/// # #[cfg(all(feature = "aws-lc-rs", feature = "unstable-internals"))]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use std::net::SocketAddr;
+/// use dtls13::codec::{CipherSuite, NamedGroup};
+/// use dtls13::cookie::{ClientAddress, CookieConfig, CookieError, CookieKeys, HrrState, UnixTime};
+///
+/// let mut keys = CookieKeys::new(dtls13::crypto::aws_lc_rs::provider(), CookieConfig::default())?;
+/// let client = ClientAddress::from("198.51.100.7:40000".parse::<SocketAddr>()?);
+/// let now = UnixTime::from_secs(1_800_000_000);
+///
+/// // ClientHello1 offered no X25519 share: ask for one, keep no state
+/// let ch1_hash = [0x5a; 32]; // Transcript::client_hello1_hash() in `dtls13::keys`
+/// let state = HrrState {
+///     cipher_suite: CipherSuite::TLS_AES_128_GCM_SHA256,
+///     selected_group: Some(NamedGroup::X25519),
+///     client_hello1_hash: &ch1_hash,
+///     extra: &[],
+/// };
+/// let mut cookie = [0u8; dtls13::cookie::MAX_DTLS13_COOKIE_LEN];
+/// let n = keys.mint_dtls13(now, &client, &state, &mut cookie)?;
+/// // ... HelloRetryRequest with this cookie; ClientHello2 echoes it ...
+///
+/// let later = now.saturating_add_secs(1);
+/// assert_eq!(keys.verify_dtls13(later, &client, &cookie[..n])?, state);
+///
+/// // from another port: refused (illegal_parameter in DTLS 1.3)
+/// let other = ClientAddress::from("198.51.100.7:40001".parse::<SocketAddr>()?);
+/// let e = keys.verify_dtls13(later, &other, &cookie[..n]).unwrap_err();
+/// assert_eq!(e, CookieError::BadTag);
+/// assert!(e.is_invalid());
+///
+/// // after a rotation the previous key is still accepted, for the lifetime
+/// keys.rotate()?;
+/// assert!(keys.verify_dtls13(later, &client, &cookie[..n]).is_ok());
+/// let expired = now.saturating_add_secs(31);
+/// assert_eq!(keys.verify_dtls13(expired, &client, &cookie[..n]), Err(CookieError::Expired));
+/// // a second rotation drops it
+/// keys.rotate()?;
+/// assert_eq!(keys.verify_dtls13(later, &client, &cookie[..n]), Err(CookieError::UnknownKey));
+/// # Ok(()) }
+/// # #[cfg(not(all(feature = "aws-lc-rs", feature = "unstable-internals")))]
+/// # fn main() {}
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HrrState<'a> {
     /// The cipher suite of the HelloRetryRequest; the server continues
@@ -154,97 +205,101 @@ fn parse(cookie: &[u8]) -> Option<Parsed<'_>> {
 }
 
 impl CookieKeys {
-    /// Makes the `cookie` extension value of a HelloRetryRequest for the
-    /// client at `client`, carrying `state`, issued at `now`, into `out`.
-    /// Returns its length ([`HrrState::cookie_len`], at most
-    /// [`MAX_DTLS13_COOKIE_LEN`]).
-    ///
-    /// Layout: `key_id (1) || issued_at (4) || cipher_suite (2) || flags
-    /// (1) || [selected_group (2)] || hash_len (1) || Hash(ClientHello1) ||
-    /// extra_len (1) || extra || tag (16)`, with `tag` the first 16 bytes
-    /// of `HMAC-SHA256(key, "dtls13 cookie hrr v1" || client address ||
-    /// everything before the tag)`.
-    ///
-    /// # Errors
-    ///
-    /// [`CookieError::InvalidInput`] for a hash that is not 32 or 48 bytes
-    /// or not the length of the suite's hash, a suite the provider does
-    /// not have, or `extra` over [`MAX_EXTRA_LEN`] bytes;
-    /// [`CookieError::BufferTooSmall`].
-    pub fn mint_dtls13(
-        &self,
-        now: UnixTime,
-        client: &ClientAddress,
-        state: &HrrState<'_>,
-        out: &mut [u8],
-    ) -> Result<usize, CookieError> {
-        state.check()?;
-        let suite =
-            self.provider()
-                .tls13_suite(state.cipher_suite)
-                .ok_or(CookieError::InvalidInput(
-                    "the provider has no such TLS 1.3 cipher suite",
-                ))?;
-        if suite.hash().algorithm().output_len() != state.client_hello1_hash.len() {
-            return Err(CookieError::InvalidInput(
-                "ClientHello1 hash length does not match the suite",
-            ));
+    internal! {
+        /// Makes the `cookie` extension value of a HelloRetryRequest for the
+        /// client at `client`, carrying `state`, issued at `now`, into `out`.
+        /// Returns its length ([`HrrState::cookie_len`], at most
+        /// [`MAX_DTLS13_COOKIE_LEN`]).
+        ///
+        /// Layout: `key_id (1) || issued_at (4) || cipher_suite (2) || flags
+        /// (1) || [selected_group (2)] || hash_len (1) || Hash(ClientHello1) ||
+        /// extra_len (1) || extra || tag (16)`, with `tag` the first 16 bytes
+        /// of `HMAC-SHA256(key, "dtls13 cookie hrr v1" || client address ||
+        /// everything before the tag)`.
+        ///
+        /// # Errors
+        ///
+        /// [`CookieError::InvalidInput`] for a hash that is not 32 or 48 bytes
+        /// or not the length of the suite's hash, a suite the provider does
+        /// not have, or `extra` over [`MAX_EXTRA_LEN`] bytes;
+        /// [`CookieError::BufferTooSmall`].
+        pub fn mint_dtls13(
+            &self,
+            now: UnixTime,
+            client: &ClientAddress,
+            state: &HrrState<'_>,
+            out: &mut [u8],
+        ) -> Result<usize, CookieError> {
+            state.check()?;
+            let suite =
+                self.provider()
+                    .tls13_suite(state.cipher_suite)
+                    .ok_or(CookieError::InvalidInput(
+                        "the provider has no such TLS 1.3 cipher suite",
+                    ))?;
+            if suite.hash().algorithm().output_len() != state.client_hello1_hash.len() {
+                return Err(CookieError::InvalidInput(
+                    "ClientHello1 hash length does not match the suite",
+                ));
+            }
+            let len = state.cookie_len();
+            let out = out
+                .get_mut(..len)
+                .ok_or(CookieError::BufferTooSmall { needed: len })?;
+            let (key_id, key) = self.minting_key(now)?;
+            let body_len = len.saturating_sub(TAG_LEN);
+            let (body, tag_out) = out
+                .split_at_mut_checked(body_len)
+                .ok_or(CookieError::BufferTooSmall { needed: len })?;
+            write_body(body, key_id, now.stamp(), state)
+                .ok_or(CookieError::BufferTooSmall { needed: len })?;
+            let mut tag = [0u8; TAG_LEN];
+            Self::tag(key.get(), LABEL, client, &[body], &mut tag);
+            tag_out.copy_from_slice(&tag);
+            Ok(len)
         }
-        let len = state.cookie_len();
-        let out = out
-            .get_mut(..len)
-            .ok_or(CookieError::BufferTooSmall { needed: len })?;
-        let (key_id, key) = self.minting_key(now)?;
-        let body_len = len.saturating_sub(TAG_LEN);
-        let (body, tag_out) = out
-            .split_at_mut_checked(body_len)
-            .ok_or(CookieError::BufferTooSmall { needed: len })?;
-        write_body(body, key_id, now.stamp(), state)
-            .ok_or(CookieError::BufferTooSmall { needed: len })?;
-        let mut tag = [0u8; TAG_LEN];
-        Self::tag(key.get(), LABEL, client, &[body], &mut tag);
-        tag_out.copy_from_slice(&tag);
-        Ok(len)
     }
 
-    /// Checks the cookie a ClientHello2 carries in its `cookie` extension,
-    /// from the client at `client`, at `now`, and returns the state the
-    /// server put in it.
-    ///
-    /// The checks, cheapest first: the layout, the key id (a key this set
-    /// still accepts), the age (at most
-    /// [`lifetime`](crate::cookie::CookieConfig::lifetime) old, at most
-    /// [`max_skew`](crate::cookie::CookieConfig::max_skew) in the future), and the
-    /// tag, compared with the provider's constant-time `ct_eq`. A cookie
-    /// made for another address or port, by another key, or changed in any
-    /// byte, fails.
-    ///
-    /// The returned `cipher_suite` is the one [`mint_dtls13`](Self::mint_dtls13)
-    /// checked against the provider; the handshake still looks it up
-    /// again (`ClientHello1Hash::new` refuses a hash of the wrong length).
-    ///
-    /// # Errors
-    ///
-    /// An error with [`Disposition::Invalid`](crate::cookie::Disposition::Invalid):
-    /// [`CookieError::Malformed`], [`CookieError::UnknownKey`],
-    /// [`CookieError::Expired`], [`CookieError::FromFuture`] or
-    /// [`CookieError::BadTag`]. RFC 9147 §5.1: the server "MUST terminate
-    /// the handshake with an "illegal_parameter" alert"
-    /// ([`CookieError::alert`]).
-    pub fn verify_dtls13<'c>(
-        &self,
-        now: UnixTime,
-        client: &ClientAddress,
-        cookie: &'c [u8],
-    ) -> Result<HrrState<'c>, CookieError> {
-        let p = parse(cookie).ok_or(CookieError::Malformed)?;
-        let key = self.verifying_key(now, p.key_id, p.stamp)?;
-        let mut expected = [0u8; TAG_LEN];
-        Self::tag(key.get(), LABEL, client, &[p.body], &mut expected);
-        if !self.tags_equal(&expected, p.tag) {
-            return Err(CookieError::BadTag);
+    internal! {
+        /// Checks the cookie a ClientHello2 carries in its `cookie` extension,
+        /// from the client at `client`, at `now`, and returns the state the
+        /// server put in it.
+        ///
+        /// The checks, cheapest first: the layout, the key id (a key this set
+        /// still accepts), the age (at most
+        /// [`lifetime`](crate::cookie::CookieConfig::lifetime) old, at most
+        /// [`max_skew`](crate::cookie::CookieConfig::max_skew) in the future), and the
+        /// tag, compared with the provider's constant-time `ct_eq`. A cookie
+        /// made for another address or port, by another key, or changed in any
+        /// byte, fails.
+        ///
+        /// The returned `cipher_suite` is the one [`mint_dtls13`](Self::mint_dtls13)
+        /// checked against the provider; the handshake still looks it up
+        /// again (`ClientHello1Hash::new` refuses a hash of the wrong length).
+        ///
+        /// # Errors
+        ///
+        /// An error with [`Disposition::Invalid`](crate::cookie::Disposition::Invalid):
+        /// [`CookieError::Malformed`], [`CookieError::UnknownKey`],
+        /// [`CookieError::Expired`], [`CookieError::FromFuture`] or
+        /// [`CookieError::BadTag`]. RFC 9147 §5.1: the server "MUST terminate
+        /// the handshake with an "illegal_parameter" alert"
+        /// ([`CookieError::alert`]).
+        pub fn verify_dtls13<'c>(
+            &self,
+            now: UnixTime,
+            client: &ClientAddress,
+            cookie: &'c [u8],
+        ) -> Result<HrrState<'c>, CookieError> {
+            let p = parse(cookie).ok_or(CookieError::Malformed)?;
+            let key = self.verifying_key(now, p.key_id, p.stamp)?;
+            let mut expected = [0u8; TAG_LEN];
+            Self::tag(key.get(), LABEL, client, &[p.body], &mut expected);
+            if !self.tags_equal(&expected, p.tag) {
+                return Err(CookieError::BadTag);
+            }
+            Ok(p.state)
         }
-        Ok(p.state)
     }
 }
 

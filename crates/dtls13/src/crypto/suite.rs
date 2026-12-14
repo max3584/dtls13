@@ -10,7 +10,7 @@ use crate::crypto::hash::{Hash, HashAlgorithm, Hkdf, Hmac};
 
 /// The AEAD and hash a TLS 1.3 cipher suite uses (RFC 8446 Appendix B.4),
 /// for the suites this project supports.
-pub fn tls13_suite_params(suite: CipherSuite) -> Option<(AeadId, HashAlgorithm)> {
+pub(crate) fn tls13_suite_params(suite: CipherSuite) -> Option<(AeadId, HashAlgorithm)> {
     match suite {
         CipherSuite::TLS_AES_128_GCM_SHA256 => Some((AeadId::Aes128Gcm, HashAlgorithm::Sha256)),
         CipherSuite::TLS_AES_256_GCM_SHA384 => Some((AeadId::Aes256Gcm, HashAlgorithm::Sha384)),
@@ -23,7 +23,7 @@ pub fn tls13_suite_params(suite: CipherSuite) -> Option<(AeadId, HashAlgorithm)>
 
 /// The AEAD and PRF hash a DTLS 1.2 cipher suite uses (RFC 5289 §3.2, RFC
 /// 7905 §2), for the suites this project supports.
-pub fn tls12_suite_params(suite: CipherSuite) -> Option<(AeadId, HashAlgorithm)> {
+pub(crate) fn tls12_suite_params(suite: CipherSuite) -> Option<(AeadId, HashAlgorithm)> {
     match suite {
         CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => {
             Some((AeadId::Aes128Gcm, HashAlgorithm::Sha256))

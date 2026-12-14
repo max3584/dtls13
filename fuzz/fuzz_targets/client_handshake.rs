@@ -28,12 +28,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dtls13::cert::pki_types::{CertificateDer, ServerName};
+use dtls13::client::{ClientConfig, ClientConnection};
 use dtls13::codec::DtlsVersion;
 use dtls13::codec::{ContentType, Encode, HandshakeFragment, HandshakeType, NamedGroup};
-use dtls13::server::{
-    Accept, Acceptor, ClientConfig, ClientConnection, Error, Event, Route, ServerConfig,
-    ServerConnection,
-};
+use dtls13::server::{Accept, Acceptor, Error, Event, Route, ServerConfig, ServerConnection};
 use handshake::{Fixed, acceptor, config, peer};
 use libfuzzer_sys::fuzz_target;
 

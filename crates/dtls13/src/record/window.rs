@@ -73,12 +73,14 @@ impl ReplayWindow {
     }
 
     /// The window size in records.
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub fn size(&self) -> usize {
         // size <= MAX_REPLAY_WINDOW, so it fits
         usize::try_from(self.size).unwrap_or(MAX_REPLAY_WINDOW)
     }
 
     /// The highest sequence number accepted, if any.
+    #[cfg(feature = "unstable-internals")]
     pub fn highest(&self) -> Option<u64> {
         self.right
     }

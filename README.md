@@ -7,11 +7,10 @@ A DTLS implementation in Rust, written from the specifications: DTLS 1.3
 post-quantum key exchange X25519MLKEM768 ([RFC 10024], formerly
 draft-ietf-tls-ecdhe-mlkem) on top of DTLS 1.3.
 
-**Status: in development. The wire codec (`dtls13::codec`), the crypto
-provider traits with the aws-lc-rs provider (`dtls13::crypto`), key
-derivation (`dtls13::keys`), the record layer (`dtls13::record`), handshake
-fragmentation, flights and retransmission (`dtls13::fragment`), stateless
-cookies (`dtls13::cookie`), certificates (`dtls13::cert`), a DTLS 1.3 and
+**Status: in development. The wire codec, the crypto provider traits with
+the aws-lc-rs provider (`dtls13::crypto`), key derivation, the record layer,
+handshake fragmentation, flights and retransmission, stateless cookies
+(`dtls13::cookie`), certificates (`dtls13::cert`), a DTLS 1.3 and
 DTLS 1.2 server (`dtls13::server`: the stateless acceptor and the server
 connection, X25519MLKEM768 first by default, tested with the network
 simulator `dtls13-sim`) and an echo example exist
@@ -91,23 +90,27 @@ forwarding rules, but the crates are meant to be usable on their own.
 ## The crate
 
 `dtls13` is one crate, meant to be an ordinary dependency for any project and
-published on crates.io (nothing is published yet). Each part of the protocol
-is a public module, so a user who needs one part, such as the codec for a
-sniffer or a proxy, can use that module alone; cargo features choose the
-handshake (`server`, `client`, `dtls12`, `mlkem`) and the defaults
-(`aws-lc-rs`, `webpki`).
+published on crates.io (nothing is published yet). Its public API is what
+an application of a sans-I/O DTLS library needs; the layers under the
+handshake (the record layer, fragmentation and retransmission, the key
+schedule, the encoding of handshake messages) are internal. Cargo features
+choose the handshake (`server`, `client`, `dtls12`, `mlkem`) and the
+defaults (`aws-lc-rs`, `webpki`).
 
 | Module | Scope |
 |---|---|
-| `dtls13::codec` | Encoding and decoding of records and handshake messages (pure functions) |
-| `dtls13::crypto` | The crypto provider traits, with aws-lc-rs as the default provider |
-| `dtls13::record` | Record layer: protection, epochs, the replay window |
-| `dtls13::fragment` | Handshake message fragmentation, reassembly, flights, the retransmission timer and ACKs |
-| `dtls13::cookie` | Stateless cookies (HelloVerifyRequest in 1.2, HelloRetryRequest in 1.3) |
-| `dtls13::keys` | Key derivation: the DTLS 1.2 PRF and the DTLS 1.3 key schedule |
-| `dtls13::cert` | Certificate selection and verification traits, with a webpki verifier |
 | `dtls13::server` | The sans-I/O server: the stateless acceptor and the server connection (feature `server`) |
 | `dtls13::client` | The sans-I/O client (feature `client`) |
+| `dtls13::crypto` | The crypto provider traits, with aws-lc-rs as the default provider |
+| `dtls13::cert` | Certificates, the certificate resolvers and verifiers, with webpki verifiers |
+| `dtls13::cookie` | The keys of the stateless cookies (HelloVerifyRequest in 1.2, HelloRetryRequest in 1.3) |
+| `dtls13::codec` | The code points and wire types the rest of the API names (versions, cipher suites, groups, signature schemes, alerts) |
+| `dtls13::record` | The record layer's settings and errors |
+| `dtls13::fragment` | The retransmission timer's settings and the reassembly limits |
+
+The feature `unstable-internals` exposes the internals for this
+repository's tests and fuzz targets; it is not part of the stable API
+(docs/DESIGN.md §3.13).
 
 The workspace has one more crate, `dtls13-sim`, which is not published: a
 deterministic network simulator for testing sans-I/O endpoints (loss,
