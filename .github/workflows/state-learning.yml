@@ -66,12 +66,35 @@ jobs:
         with:
           java-version: "21"
           distribution: temurin
+      # the built tool, for the pinned commits and our patch
+      - id: tool-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/tool
+          key: dtls-fuzzer-${{ env.DTLS_FUZZER_COMMIT }}-${{ env.TLS_ATTACKER_COMMIT }}-${{ hashFiles('state-learning/patches/**') }}
+      # Maven Central answers 429 (too many requests) at times: its
+      # downloads are cached, and the builds are tried three times
+      - if: steps.tool-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: dtls-fuzzer-m2-${{ env.DTLS_FUZZER_COMMIT }}-${{ env.TLS_ATTACKER_COMMIT }}
+          restore-keys: dtls-fuzzer-m2-
       # what DTLS-Fuzzer's install.sh does (clone TLS-Attacker at v6.3.4,
       # apply DTLS-Fuzzer's patch, install it, build DTLS-Fuzzer), plus our
       # patch to TLS-Attacker
       - name: Build DTLS-Fuzzer
+        if: steps.tool-cache.outputs.cache-hit != 'true'
         run: |
           set -eux
+          mvn_retry() {
+            for attempt in 1 2 3; do
+              mvn -B -q -Daether.connector.http.retryHandler.count=5 "$@" && return 0
+              echo "::warning::mvn $* failed (attempt $attempt)"
+              sleep 60
+            done
+            return 1
+          }
           git clone --quiet https://github.com/assist-project/dtls-fuzzer.git "$RUNNER_TEMP/dtls-fuzzer"
           cd "$RUNNER_TEMP/dtls-fuzzer"
           git checkout --quiet "$DTLS_FUZZER_COMMIT"
@@ -79,11 +102,11 @@ jobs:
           git -C TLS-Attacker checkout --quiet "$TLS_ATTACKER_COMMIT"
           git -C TLS-Attacker apply ../experiments/patches/TLS-Attacker-v6.3.4.patch
           git -C TLS-Attacker apply "$GITHUB_WORKSPACE/state-learning/patches/TLS-Attacker-v6.3.4-record-fragments.patch"
-          (cd TLS-Attacker && mvn -B -q install -DskipTests)
+          (cd TLS-Attacker && mvn_retry install -DskipTests)
           # fetches ProtocolState-Fuzzer (GPL-3.0) as a jar from Maven
           # Central: a black box, see the top of this file
-          mvn -B -q clean install -DskipTests
-          mkdir "$RUNNER_TEMP/tool"
+          mvn_retry clean install -DskipTests
+          mkdir -p "$RUNNER_TEMP/tool"
           cp -r target/dtls-fuzzer.jar target/lib "$RUNNER_TEMP/tool/"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

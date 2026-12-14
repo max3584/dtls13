@@ -99,73 +99,83 @@ def is_alert(out):
     return "Alert" in out
 
 
-def accepted(out):
-    """An answer that is not a refusal: anything but an alert or a
-    closed socket (silence counts as accepted: a message may be held)."""
-    return not is_alert(out) and "SOCKET_CLOSED" not in out
+def required(config):
+    """What the path to an established connection must contain, in this
+    order of facts (see check)."""
+    role, version, *auth = config.split("_")
+    auth = "_".join(auth)
+    if role == "server":
+        if auth == "cert_req":
+            return [{"cert", "cv"}]
+        if auth == "cert_nreq":
+            return [{"cert", "cv"}, {"empty_cert"}]
+        return [set()]
+    if version == "dtls13":
+        return [{"hello", "cert", "cv"}]
+    return [{"hello", "cert", "ske"}]
 
 
 def check(model, config):
-    """Property violations of `model`, as (word, message) pairs."""
-    role, version, *auth = config.split("_")
-    auth = "_".join(auth)
-    server = role == "server"
-    dtls13 = version == "dtls13"
-    # what the path has done so far: a frozenset of facts
+    """Property violations of `model`, as (word, message) pairs.
+
+    Walks the product of the model with the facts a path has gathered:
+    which inputs the SUT took without an alert while its connection was
+    alive (silence counts as taken; the model cannot tell a held message
+    from a dropped one, which is why the established words are also
+    reviewed by hand, see summary), whether the cookie exchange was made,
+    and whether the connection died (an alert was sent). A state where
+    APPLICATION is echoed is an established connection."""
+    server = config.startswith("server")
+    needs = required(config)
     initial = (model.initial, frozenset())
     seen = {initial}
     queue = collections.deque([(initial, [])])
     violations = []
+    reported = set()
 
     def note(word, message):
-        violations.append((" ".join(word), message))
+        if message not in reported:
+            reported.add(message)
+            violations.append((" ".join(word), message))
 
     while queue:
         (state, facts), word = queue.popleft()
         for inp in model.inputs:
             out, nxt = model.step(state, inp)
             w = word + [f"{inp} / {out}"]
+            tokens = out.split("|")
             new = set(facts)
-            ok = accepted(out)
+            if inp == "APPLICATION" and "APPLICATION" in tokens:
+                if "dead" in facts:
+                    note(w, "application data echoed after a fatal alert")
+                if "finished" not in facts:
+                    note(w, "application data echoed before the peer's Finished")
+                if not any(n <= facts for n in needs):
+                    note(w, "application data echoed without the peer's authentication: "
+                         f"needs one of {[sorted(n) for n in needs]}, has {sorted(facts)}")
             if server:
-                tokens = out.split("|")
                 if "SERVER_HELLO(HRR)" in tokens or "HELLO_VERIFY_REQUEST" in tokens:
                     new.add("cookie")
                 if "SERVER_HELLO" in tokens:
                     if "cookie" not in facts:
                         note(w, "ServerHello without a cookie exchange first")
                     new.add("hello")
-                if inp == "CERTIFICATE" and ok:
-                    new.add("cert")
-                if inp == "EMPTY_CERTIFICATE" and ok:
-                    new.add("empty_cert")
-                if inp == "CERTIFICATE_VERIFY" and ok and "cert" in new:
-                    new.add("cv")
-                if inp == "FINISHED" and ok and "hello" in facts:
-                    new.add("finished")
-                    if auth == "cert_req" and "cv" not in facts:
-                        note(w, "Finished accepted without the client's Certificate and CertificateVerify")
-                    if auth == "cert_nreq" and "cv" not in facts and "empty_cert" not in facts:
-                        note(w, "Finished accepted without the client's Certificate (empty or not)")
-                    if "cert" in facts and "cv" not in facts:
-                        note(w, "Finished accepted after a client Certificate without its CertificateVerify")
-            else:
-                if inp == "SERVER_HELLO" and ok:
+            taken = "dead" not in facts and not is_alert(out)
+            if taken and ("hello" in facts or not server):
+                if inp == "SERVER_HELLO":
                     new.add("hello")
-                if inp == "CERTIFICATE" and ok:
+                elif inp == "CERTIFICATE":
                     new.add("cert")
-                if inp == "CERTIFICATE_VERIFY" and ok and "cert" in new:
+                elif inp == "EMPTY_CERTIFICATE":
+                    new.add("empty_cert")
+                elif inp == "CERTIFICATE_VERIFY" and "cert" in facts:
                     new.add("cv")
-                if inp == "SERVER_KEY_EXCHANGE" and ok and "cert" in new:
+                elif inp == "SERVER_KEY_EXCHANGE" and "cert" in facts:
                     new.add("ske")
-                if inp == "FINISHED" and ok and "hello" in facts:
+                elif inp == "FINISHED" and "hello" in facts:
                     new.add("finished")
-                    if dtls13 and "cv" not in facts:
-                        note(w, "Finished accepted without the server's Certificate and CertificateVerify")
-                    if not dtls13 and "ske" not in facts:
-                        note(w, "Finished accepted without the server's Certificate and ServerKeyExchange")
-            if inp == "APPLICATION" and "APPLICATION" in out and "finished" not in facts:
-                note(w, "application data echoed before the peer's Finished was accepted")
+            if is_alert(out) and "Alert(WARNING,CLOSE_NOTIFY)" not in out:
+                new.add("dead")
             key = (nxt, frozenset(new))
             if key not in seen:
                 seen.add(key)

@@ -8,7 +8,7 @@ state-fuzzer-client
 -port
 ${port}
 -startWait
-300
+0
 -responseWait
 100
 -protocol

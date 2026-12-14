@@ -34,9 +34,11 @@
 //!   learner sends while the process starts up waits in the socket's
 //!   buffer. Startup takes about 200 ms, nearly all of it the first
 //!   random bytes from aws-lc (the cookie seed on the server, the
-//!   ClientHello random on the client); the learner's `-startWait` covers
-//!   it. `--start-delay` (milliseconds, default 0) delays the client's
-//!   first ClientHello further if a runner needs it.
+//!   ClientHello random on the client). For the server the learner's
+//!   `-startWait` covers it; when it learns the client, the learner waits
+//!   for the ClientHello in its first input. `--start-delay`
+//!   (milliseconds, default 0) delays the client's first ClientHello
+//!   further if a runner needs it.
 
 use std::collections::HashMap;
 use std::error::Error;
