@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dtls13::cert::pki_types::{CertificateDer, ServerName};
-use dtls13::codec::{ContentType, Encode, HandshakeFragment, HandshakeType, NamedGroup};
 use dtls13::codec::DtlsVersion;
+use dtls13::codec::{ContentType, Encode, HandshakeFragment, HandshakeType, NamedGroup};
 use dtls13::server::{
     Accept, Acceptor, ClientConfig, ClientConnection, Error, Event, Route, ServerConfig,
     ServerConnection,
@@ -38,8 +38,7 @@ use handshake::{Fixed, acceptor, config, peer};
 use libfuzzer_sys::fuzz_target;
 
 const MTU: usize = 600;
-const ROOT_P256: &[u8] =
-    include_bytes!("../../crates/dtls13/tests/cert/fixtures/root-p256.der");
+const ROOT_P256: &[u8] = include_bytes!("../../crates/dtls13/tests/cert/fixtures/root-p256.der");
 
 fn client_config() -> Arc<ClientConfig> {
     let provider = dtls13::crypto::aws_lc_rs::provider();
@@ -61,7 +60,14 @@ fn client_config() -> Arc<ClientConfig> {
 }
 
 /// An unprotected record with one handshake fragment.
-fn fragment_record(t: HandshakeType, seq: u16, length: u32, offset: u32, body: &[u8], rseq: u64) -> Vec<u8> {
+fn fragment_record(
+    t: HandshakeType,
+    seq: u16,
+    length: u32,
+    offset: u32,
+    body: &[u8],
+    rseq: u64,
+) -> Vec<u8> {
     let f = HandshakeFragment {
         msg_type: t,
         length,
@@ -99,7 +105,8 @@ impl Server {
         }
         let mut out = vec![0u8; 2048];
         let r = if route == Route::AcceptRequiringCookie {
-            self.acceptor.accept_requiring_cookie(now, &peer(), d, &mut out)
+            self.acceptor
+                .accept_requiring_cookie(now, &peer(), d, &mut out)
         } else {
             self.acceptor.accept(now, &peer(), d, &mut out)
         };

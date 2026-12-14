@@ -44,17 +44,24 @@ fn rebuild<'b>(bump: &'b Bump, m: HandshakeMessage<'b>) -> HandshakeMessage<'b> 
             sh.extensions = sh.extensions.map(|e| exts(bump, e));
             M::ServerHello(sh)
         }
-        M::EncryptedExtensions(ee) => M::EncryptedExtensions(EncryptedExtensions { extensions: exts(bump, ee.extensions) }),
+        M::EncryptedExtensions(ee) => M::EncryptedExtensions(EncryptedExtensions {
+            extensions: exts(bump, ee.extensions),
+        }),
         M::Certificate(mut c) => {
             let entries: Vec<_> = c
                 .certificate_list
                 .iter()
-                .map(|e| CertificateEntry { cert_data: e.cert_data, extensions: exts(bump, e.extensions) })
+                .map(|e| CertificateEntry {
+                    cert_data: e.cert_data,
+                    extensions: exts(bump, e.extensions),
+                })
                 .collect();
             c.certificate_list = List::from_items(bump.alloc_slice_copy(&entries));
             M::Certificate(c)
         }
-        M::Certificate12(c) => M::Certificate12(Certificate12 { certificate_list: list(bump, c.certificate_list) }),
+        M::Certificate12(c) => M::Certificate12(Certificate12 {
+            certificate_list: list(bump, c.certificate_list),
+        }),
         M::CertificateRequest(mut cr) => {
             cr.extensions = exts(bump, cr.extensions);
             M::CertificateRequest(cr)
@@ -75,7 +82,11 @@ fn rebuild<'b>(bump: &'b Bump, m: HandshakeMessage<'b>) -> HandshakeMessage<'b> 
 fuzz_target!(|data: &[u8]| {
     let [t, v, body @ ..] = data else { return };
     let bump = Bump::new();
-    let version = if v & 1 == 0 { DtlsVersion::Dtls12 } else { DtlsVersion::Dtls13 };
+    let version = if v & 1 == 0 {
+        DtlsVersion::Dtls12
+    } else {
+        DtlsVersion::Dtls13
+    };
     if let Ok(m) = HandshakeMessage::decode(version, HandshakeType(*t), body, Limits::default()) {
         let r = rebuild(&bump, m);
         assert_eq!(r, m);
@@ -83,7 +94,9 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(r.encoded_len().unwrap(), body.len());
     }
     if let Ok(a) = Ack::decode_exact(body) {
-        let r = Ack { record_numbers: list(&bump, a.record_numbers) };
+        let r = Ack {
+            record_numbers: list(&bump, a.record_numbers),
+        };
         assert_eq!(r.encode_to_vec().unwrap(), body);
     }
 });

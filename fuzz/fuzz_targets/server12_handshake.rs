@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use dtls13::codec::{ContentType, Encode, HandshakeFragment, HandshakeType};
 use dtls13::server::{Accept, Event};
-use handshake::{acceptor, auth_config, client12, client_key, config, peer};
+use handshake::{acceptor, auth_config, client_key, client12, config, peer};
 use libfuzzer_sys::fuzz_target;
 
 const MTU: usize = 600;
@@ -140,11 +140,8 @@ fuzz_target!(|data: &[u8]| {
                     }
                     .encode_to_vec()
                     .unwrap();
-                    let mut g = client12::forged_plaintext(
-                        ContentType::HANDSHAKE,
-                        u64::from(bytes[4]),
-                        &f,
-                    );
+                    let mut g =
+                        client12::forged_plaintext(ContentType::HANDSHAKE, u64::from(bytes[4]), &f);
                     let _ = conn.handle_datagram(now, &mut g).count();
                 }
             }
@@ -178,7 +175,11 @@ fuzz_target!(|data: &[u8]| {
             // time passes
             7 => {
                 may_fail = true;
-                let ms = bytes.iter().take(3).fold(0u64, |a, &b| a * 256 + u64::from(b)) % 120_000;
+                let ms = bytes
+                    .iter()
+                    .take(3)
+                    .fold(0u64, |a, &b| a * 256 + u64::from(b))
+                    % 120_000;
                 now += Duration::from_millis(ms);
                 if conn.poll_timeout().is_some_and(|t| t <= now) {
                     conn.handle_timeout(now);
@@ -210,7 +211,10 @@ fuzz_target!(|data: &[u8]| {
         assert!(conn.memory_usage() < 96 * 1024, "{}", conn.memory_usage());
         while let Some(e) = conn.poll_event() {
             if let Event::Failed(err) = e {
-                assert!(may_fail, "unprotected input ended the connection: {err:?} (op {op})");
+                assert!(
+                    may_fail,
+                    "unprotected input ended the connection: {err:?} (op {op})"
+                );
             }
         }
     }

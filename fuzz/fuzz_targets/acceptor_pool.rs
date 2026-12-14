@@ -167,7 +167,10 @@ fuzz_target!(|data: &[u8]| {
                 assert!(*r <= 3 * sent[&who], "replies {r} for {}", sent[&who]);
                 let recs: Vec<_> = dtls13::codec::records(&out[..m]).collect();
                 assert_eq!(recs.len(), 1);
-                assert!(matches!(recs[0], Ok(dtls13::codec::RawRecord::Plaintext(_))));
+                assert!(matches!(
+                    recs[0],
+                    Ok(dtls13::codec::RawRecord::Plaintext(_))
+                ));
             }
             Accept::PendingAck(m) => {
                 let r = replied.entry(who).or_default();
