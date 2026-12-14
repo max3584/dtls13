@@ -61,6 +61,14 @@ examples use RSA). The server always makes the cookie exchange
   1.3 record in an epoch without keys (the learner's Finished before any
   ServerHello, then an ACK) threw an exception that ended the learning
   run. The patch is Apache-2.0, like TLS-Attacker.
+- `patches/DTLS-Fuzzer-message-record-pairs.patch`: DTLS-Fuzzer paired
+  received messages with records one to one; with several messages in a
+  record it threw an exception that ended the learning of the DTLS 1.2
+  client. MIT, like DTLS-Fuzzer.
+- `tests/`: one full handshake per protocol and role, which the learner
+  tries first (`SAMPLED_TESTS`): the client's paths have several silent
+  inputs in a row (ServerHello, Certificate, ServerKeyExchange,
+  ServerHelloDone), too deep for random tests to find.
 - `models/`: the learned models, the reference of the regression.
 - `scripts/models.py`: `compare`, `check` and `summary` of models.
 

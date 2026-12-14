@@ -23,8 +23,12 @@ ${sl}/configs/dtls13_client.config
 ${sl}/alphabets/client_dtls13.xml
 -output
 ${out}/client_dtls13_cert
+# a full handshake first (state-learning/tests/): the paths with several
+# silent inputs in a row are too deep for random tests to find
 -equivalenceAlgorithms
-RANDOM_WP_METHOD,WP_METHOD
+SAMPLED_TESTS,RANDOM_WP_METHOD,WP_METHOD
+-testFile
+${sl}/tests/client_dtls13
 -equivalenceQueryBound
 3000
 -randLength

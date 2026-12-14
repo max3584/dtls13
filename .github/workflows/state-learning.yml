@@ -24,8 +24,8 @@ name: State learning
 # fetched as a binary by DTLS-Fuzzer's Maven build and run as a tool. Its
 # source is never checked out, read or copied here, and nothing of it is
 # linked into dtls13. TLS-Attacker and TLS-Scanner are Apache-2.0; TLS-Attacker
-# is built with DTLS-Fuzzer's patch (MIT) and ours
-# (state-learning/patches/, Apache-2.0).
+# is built with DTLS-Fuzzer's patch (MIT) and ours (Apache-2.0), DTLS-Fuzzer
+# with ours (MIT), both in state-learning/patches/.
 on:
   schedule:
     # weekly
@@ -82,7 +82,7 @@ jobs:
           restore-keys: dtls-fuzzer-m2-
       # what DTLS-Fuzzer's install.sh does (clone TLS-Attacker at v6.3.4,
       # apply DTLS-Fuzzer's patch, install it, build DTLS-Fuzzer), plus our
-      # patch to TLS-Attacker
+      # patches to TLS-Attacker and DTLS-Fuzzer (state-learning/patches/)
       - name: Build DTLS-Fuzzer
         if: steps.tool-cache.outputs.cache-hit != 'true'
         run: |
@@ -98,6 +98,7 @@ jobs:
           git clone --quiet https://github.com/assist-project/dtls-fuzzer.git "$RUNNER_TEMP/dtls-fuzzer"
           cd "$RUNNER_TEMP/dtls-fuzzer"
           git checkout --quiet "$DTLS_FUZZER_COMMIT"
+          git apply "$GITHUB_WORKSPACE/state-learning/patches/DTLS-Fuzzer-message-record-pairs.patch"
           git clone --quiet https://github.com/tls-attacker/TLS-Attacker.git TLS-Attacker
           git -C TLS-Attacker checkout --quiet "$TLS_ATTACKER_COMMIT"
           git -C TLS-Attacker apply ../experiments/patches/TLS-Attacker-v6.3.4.patch

@@ -1,0 +1,32 @@
+DTLS-Fuzzer (MIT, https://github.com/assist-project/dtls-fuzzer):
+TlsStepContext paired the i-th received message with the i-th received
+record, assuming one message per record. dtls13 packs several handshake
+messages into one record (RFC 9147 section 5.5, RFC 6347 section 4.2.3),
+so once TLS-Attacker passes them all up (our TLS-Attacker patch) there
+are more messages than records, and the pairing threw an
+IndexOutOfBoundsException that ended the learning of the DTLS 1.2
+client. The pairs are now made while there are records; the callers
+look for the ClientHello, which has a record of its own.
+
+This patch modifies MIT code and is itself under the MIT licence.
+Apply with: git -C dtls-fuzzer apply <this file>
+
+diff --git a/src/main/java/se/uu/it/dtlsfuzzer/components/sul/mapper/TlsStepContext.java b/src/main/java/se/uu/it/dtlsfuzzer/components/sul/mapper/TlsStepContext.java
+index 2a7953b2..0d5bf0a6 100644
+--- a/src/main/java/se/uu/it/dtlsfuzzer/components/sul/mapper/TlsStepContext.java
++++ b/src/main/java/se/uu/it/dtlsfuzzer/components/sul/mapper/TlsStepContext.java
+@@ -86,8 +86,12 @@ public class TlsStepContext extends StepContext<TlsInput, TlsOutput> {
+     }
+ 
+     public List<Pair<ProtocolMessage, Record>> getReceivedMessageRecordPairs() {
+-        assert receivedRecords.size() == receivedMessages.size();
+-        return IntStream.range(0, receivedMessages.size()).boxed()
++        // A record may carry several handshake messages (RFC 9147 section 5.5,
++        // RFC 6347 section 4.2.3), so there may be fewer records than messages.
++        // Pair them while there are records; a lone ClientHello, the message
++        // the callers look for, has its own record.
++        int pairs = Math.min(receivedRecords.size(), receivedMessages.size());
++        return IntStream.range(0, pairs).boxed()
+                 .map(i -> Pair.<ProtocolMessage, Record>of(receivedMessages.get(i), receivedRecords.get(i)))
+                 .collect(Collectors.toList());
+     }
