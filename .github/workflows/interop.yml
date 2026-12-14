@@ -66,6 +66,19 @@ env:
   # from https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz.sha256
   # and https://www.openssl.org/source/openssl-4.1.1.tar.gz.sha256 (the same)
   OPENSSL_SHA256: cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+  # the GitHub archive of the tag v5.9.4-stable, whose signature
+  # (wolfssl-5.9.4-stable.tar.gz.asc on the release page, key
+  # A2A48E7BCB96C5BECB987314EBC80E415CA29677, wolfSSL <secure@wolfssl.com>)
+  # verifies
+  WOLFSSL_VERSION: 5.9.4
+  WOLFSSL_SHA256: 7256bfc89b183a75183806c7debfa203443873b0b4a562e1b80d68e01b45ac57
+  # each option checked against `./configure --help`
+  WOLFSSL_CONFIGURE: >-
+    --enable-dtls --enable-dtls13 --enable-dtls-frag-ch
+    --enable-curve25519 --enable-ed25519 --enable-mlkem
+    --enable-static --disable-shared
+  ALPINE_IMAGE: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  GOLANG_IMAGE: golang:1.27.5-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868
 
 jobs:
   openssl:
@@ -283,3 +296,110 @@ jobs:
       - name: dimpl and webrtc-rs against the server
         working-directory: interop
         run: cargo test --locked -- --include-ignored
+
+  # wolfSSL (GPL-3.0) as a black-box peer: its example client and server,
+  # built from the release tarball (pinned by SHA-256) in an Alpine
+  # container, linked statically so that they run on the runner, and
+  # cached. Only `./configure --help`, the manual and the programs'
+  # `--help` are read, never the sources (interop/README.md).
+  wolfssl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: cache the wolfSSL build
+        id: cache-wolfssl
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/wolfssl-${{ env.WOLFSSL_VERSION }}
+          # bump the last part when the build steps change
+          key: wolfssl-${{ env.WOLFSSL_VERSION }}-${{ env.WOLFSSL_SHA256 }}-${{ env.WOLFSSL_CONFIGURE }}-alpine-v1
+
+      - name: build wolfSSL from the release tarball
+        if: steps.cache-wolfssl.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/wolfssl-build"
+          out="$HOME/wolfssl-$WOLFSSL_VERSION"
+          mkdir -p "$work" "$out"
+          cd "$work"
+          tarball="wolfssl-$WOLFSSL_VERSION-stable.tar.gz"
+          curl -fsSL --retry 3 -o "$tarball" \
+            "https://github.com/wolfSSL/wolfssl/archive/refs/tags/v$WOLFSSL_VERSION-stable.tar.gz"
+          echo "$WOLFSSL_SHA256  $tarball" | sha256sum -c -
+          tar -xzf "$tarball"
+          docker run --rm -v "$work/wolfssl-$WOLFSSL_VERSION-stable:/src" -v "$out:/out" -w /src \
+            -e WOLFSSL_CONFIGURE "$ALPINE_IMAGE" sh -euc '
+              apk add --no-cache build-base autoconf automake libtool >/dev/null
+              ./autogen.sh >/dev/null
+              ./configure --help > /out/configure-help.txt
+              # unknown options are errors, not warnings
+              ./configure --enable-option-checking=fatal $WOLFSSL_CONFIGURE >/out/configure.log 2>&1 \
+                || { tail -40 /out/configure.log; exit 1; }
+              # libtool: -all-static links the programs fully statically
+              make -j"$(nproc)" LDFLAGS=-all-static examples/client/client examples/server/server \
+                >/out/make.log 2>&1 || { tail -60 /out/make.log; exit 1; }
+              mkdir -p /out/bin
+              cp examples/client/client examples/server/server /out/bin/
+              cp -r certs /out/certs
+              chown -R '"$(id -u):$(id -g)"' /out
+            '
+
+      - name: wolfSSL version and options
+        run: |
+          set -euo pipefail
+          dir="$HOME/wolfssl-$WOLFSSL_VERSION"
+          {
+            echo "WOLFSSL_ROOT=$dir"
+            echo "WOLFSSL_CLIENT=$dir/bin/client"
+            echo "WOLFSSL_SERVER=$dir/bin/server"
+          } >> "$GITHUB_ENV"
+          grep -E -- '--enable-(dtls|dtls13|dtls-frag-ch|curve25519|ed25519|mlkem)[ =]' "$dir/configure-help.txt"
+          file "$dir/bin/client" "$dir/bin/server"
+          cd "$dir"
+          ./bin/client --help || true
+          ./bin/server --help || true
+
+      - name: wolfSSL's client against the server, and the client against wolfSSL's server
+        run: |
+          cargo test --locked -p dtls13 --features client --test handshake_wolfssl -- \
+            --ignored --test-threads 1 --nocapture
+
+  # pion/dtls v4 (MIT, Go): interop/pion/, built in a golang:alpine
+  # container without cgo (a static binary that runs on the runner).
+  pion:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: build the pion peer
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/interop/pion:/src" -v "$RUNNER_TEMP:/out" -w /src \
+            -e CGO_ENABLED=0 -e GOFLAGS=-mod=readonly "$GOLANG_IMAGE" sh -euc '
+              test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+              go vet ./...
+              go build -trimpath -o /out/pion-peer .
+              go version -m /out/pion-peer | grep -E "^\s+(go|dep)\s"
+              chown '"$(id -u):$(id -g)"' /out/pion-peer
+            '
+          echo "PION_PEER=$RUNNER_TEMP/pion-peer" >> "$GITHUB_ENV"
+
+      - name: pion's client against the server, and the client against pion's server
+        run: |
+          cargo test --locked -p dtls13 --features client --test handshake_pion -- \
+            --ignored --test-threads 1 --nocapture

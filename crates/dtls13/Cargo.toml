@@ -402,6 +402,16 @@ path = "tests/handshake/openssl_client.rs"
 required-features = ["server", "client", "aws-lc-rs", "webpki"]
 
 [[test]]
+name = "handshake_pion"
+path = "tests/handshake/pion.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_wolfssl"
+path = "tests/handshake/wolfssl.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
 name = "handshake_pool"
 path = "tests/handshake/pool.rs"
 required-features = ["server", "client", "aws-lc-rs", "webpki"]

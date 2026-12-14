@@ -6,6 +6,7 @@
 pub mod client;
 pub mod client12;
 pub mod interop;
+pub mod peer;
 pub mod real_client;
 pub mod server13;
 
