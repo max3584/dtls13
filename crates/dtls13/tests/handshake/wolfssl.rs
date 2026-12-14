@@ -100,6 +100,9 @@ struct ServerCase {
     expect_fragmented: Option<bool>,
 }
 
+/// wolfSSL's client sends a small first ClientHello; the server's cookie
+/// HelloRetryRequest asks for the hybrid share, and wolfSSL's second
+/// ClientHello comes in fragments (`--enable-dtls-frag-ch`).
 const SERVER: ServerCase = ServerCase {
     version: DtlsVersion::Dtls13,
     wolfssl: &[],
@@ -108,13 +111,16 @@ const SERVER: ServerCase = ServerCase {
     client_cert: None,
     client_key_update: false,
     server_key_update: false,
-    expect_group: None,
-    expect_suite: None,
-    expect_fragmented: None,
+    expect_group: Some(NamedGroup::X25519_MLKEM768),
+    expect_suite: Some(CipherSuite::TLS_AES_128_GCM_SHA256),
+    expect_fragmented: Some(true),
 };
 
 const SERVER12: ServerCase = ServerCase {
     version: DtlsVersion::Dtls12,
+    expect_group: Some(NamedGroup::X25519),
+    expect_suite: Some(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
+    expect_fragmented: Some(false),
     ..SERVER
 };
 
@@ -260,11 +266,13 @@ server_cases! {
     server_x25519: ServerCase {
         groups: Some(&[NamedGroup::X25519]),
         expect_group: Some(NamedGroup::X25519),
+        expect_fragmented: Some(false),
         ..SERVER
     };
     server_secp256r1: ServerCase {
         groups: Some(&[NamedGroup::SECP256R1]),
         expect_group: Some(NamedGroup::SECP256R1),
+        expect_fragmented: Some(false),
         ..SERVER
     };
     server_p384: ServerCase { key: "server-p384", ..SERVER };
@@ -309,22 +317,29 @@ struct ClientCase {
     expect_scheme: Option<SignatureScheme>,
 }
 
+/// Our defaults on a 1500-byte path (an MTU of 1472: the hybrid
+/// ClientHello in one datagram, see `client_cases!`): wolfSSL's server
+/// takes X25519MLKEM768 and prefers AES-256-GCM.
 const CLIENT: ClientCase = ClientCase {
     version: DtlsVersion::Dtls13,
     wolfssl: &[],
     key: "server-p256",
-    client: |b| b,
+    client: |b| b.with_mtu(1472),
     client_cert: None,
     client_key_update: false,
     server_key_update: false,
-    expect_group: None,
-    expect_suite: None,
-    expect_scheme: None,
+    expect_group: Some(NamedGroup::X25519_MLKEM768),
+    expect_suite: Some(CipherSuite::TLS_AES_256_GCM_SHA384),
+    expect_scheme: Some(SignatureScheme::ECDSA_SECP256R1_SHA256),
 };
 
+/// DTLS 1.2: wolfSSL's server prefers AES-256-GCM, and signs with
+/// SHA-256 whatever the curve of its key (as DTLS 1.2 allows).
 const CLIENT12: ClientCase = ClientCase {
     version: DtlsVersion::Dtls12,
     client: |b| b.with_versions(&[DtlsVersion::Dtls12]),
+    expect_group: Some(NamedGroup::X25519),
+    expect_suite: Some(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384),
     ..CLIENT
 };
 
@@ -435,17 +450,26 @@ macro_rules! client_cases {
 }
 
 client_cases! {
-    client_defaults: CLIENT;
-    // the server's key share: X25519MLKEM768 (our ClientHello with the
-    // hybrid share, in two fragments at our MTU)
-    client_hybrid: ClientCase {
+    // No case with our ClientHello1 in fragments: wolfSSL 5.9.4's server
+    // never answers a fragmented first ClientHello, in DTLS 1.3 (with or
+    // without its cookie, `-J n`) and in DTLS 1.2. Our default client at
+    // its default MTU (1200) sends its 1381-byte hybrid ClientHello in
+    // two records (1166 + 215 bytes, message_seq 0): the server stays
+    // silent through every retransmission, and answers the same hello in
+    // one datagram at once (`client_hybrid_one_datagram`). Its own client
+    // sends a small first ClientHello and fragments only the second,
+    // after the cookie, which the server reassembles (seen in packet
+    // captures; interop/README.md). Hence the 1500-byte path of `CLIENT`.
+    //
+    // our defaults with the hybrid share, in one datagram
+    client_hybrid_one_datagram: CLIENT;
+    // an X25519 share, X25519MLKEM768 listed, and a server whose key
+    // share is the hybrid group (`--pqc`): its HelloRetryRequest asks for
+    // the hybrid share, and our ClientHello2 comes in two fragments at
+    // our default MTU
+    client_hybrid_via_hrr: ClientCase {
         wolfssl: &["--pqc", "X25519MLKEM768"],
-        expect_group: Some(NamedGroup::X25519_MLKEM768),
-        ..CLIENT
-    };
-    // our hybrid ClientHello in one datagram (a 1500-byte path)
-    client_hybrid_one_datagram: ClientCase {
-        client: |b| b.with_mtu(1472),
+        client: |b| b.with_key_shares(&[NamedGroup::X25519]),
         expect_group: Some(NamedGroup::X25519_MLKEM768),
         ..CLIENT
     };
@@ -458,6 +482,22 @@ client_cases! {
     client_secp256r1: ClientCase {
         client: |b| b.with_groups(&[NamedGroup::SECP256R1]),
         expect_group: Some(NamedGroup::SECP256R1),
+        ..CLIENT
+    };
+    client_aes128: ClientCase {
+        client: |b| {
+            b.with_mtu(1472)
+                .with_cipher_suites(&[CipherSuite::TLS_AES_128_GCM_SHA256])
+        },
+        expect_suite: Some(CipherSuite::TLS_AES_128_GCM_SHA256),
+        ..CLIENT
+    };
+    client_chacha20: ClientCase {
+        client: |b| {
+            b.with_mtu(1472)
+                .with_cipher_suites(&[CipherSuite::TLS_CHACHA20_POLY1305_SHA256])
+        },
+        expect_suite: Some(CipherSuite::TLS_CHACHA20_POLY1305_SHA256),
         ..CLIENT
     };
     client_p384: ClientCase {
@@ -475,9 +515,15 @@ client_cases! {
     client_key_update_client: ClientCase { client_key_update: true, ..CLIENT };
     client_key_update_server: ClientCase { server_key_update: true, ..CLIENT };
     client_dtls12: CLIENT12;
-    // our client with both versions, wolfSSL's server with DTLS 1.2
-    client_dtls12_from_both: ClientCase { client: |b| b, ..CLIENT12 };
-    client_dtls12_p384: ClientCase { key: "server-p384", ..CLIENT12 };
+    // our client with both versions (its hybrid ClientHello in one
+    // datagram), wolfSSL's server with DTLS 1.2
+    client_dtls12_from_both: ClientCase { client: |b| b.with_mtu(1472), ..CLIENT12 };
+    // the P-384 key: wolfSSL's server takes the P-384 group
+    client_dtls12_p384: ClientCase {
+        key: "server-p384",
+        expect_group: Some(NamedGroup::SECP384R1),
+        ..CLIENT12
+    };
     client_dtls12_ed25519: ClientCase {
         key: "server-ed25519",
         expect_scheme: Some(SignatureScheme::ED25519),
