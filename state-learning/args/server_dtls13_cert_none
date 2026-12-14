@@ -23,7 +23,7 @@ ${sl}/configs/dtls13_server.config
 ${sl}/alphabets/server_dtls13.xml
 -output
 ${out}/server_dtls13_cert_none
-# a full handshake first (state-learning/tests/): the paths with several
+# the full handshakes first (state-learning/tests/): the paths with several
 # silent inputs in a row are too deep for random tests to find
 -equivalenceAlgorithms
 SAMPLED_TESTS,RANDOM_WP_METHOD,WP_METHOD

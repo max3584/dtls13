@@ -9,7 +9,8 @@ docs/DESIGN.md §9.6.
   sequences of abstract inputs (`CLIENT_HELLO`, `CERTIFICATE`, `FINISHED`,
   `APPLICATION`, ...) through TLS-Attacker, records the abstract outputs,
   and builds the smallest machine that explains them (TTT, checked with
-  random Wp and Wp tests). The system under test is
+  the full handshakes of `tests/`, random Wp tests and, for DTLS 1.3, the
+  Wp method). The system under test is
   `crates/dtls13/examples/learning_sut.rs`, started afresh for each test.
 - **Regression.** Each learned model is checked for the handshake
   properties of `scripts/models.py` and compared with the committed one in
@@ -65,10 +66,12 @@ examples use RSA). The server always makes the cookie exchange
   received messages with records one to one; with several messages in a
   record it threw an exception that ended the learning of the DTLS 1.2
   client. MIT, like DTLS-Fuzzer.
-- `tests/`: one full handshake per protocol and role, which the learner
-  tries first (`SAMPLED_TESTS`): the client's paths have several silent
-  inputs in a row (ServerHello, Certificate, ServerKeyExchange,
-  ServerHelloDone), too deep for random tests to find.
+- `tests/`: the full handshakes of each protocol and role (with and
+  without the cookie exchange and a CertificateRequest), which the
+  learner tries first (`SAMPLED_TESTS`): the paths have several silent
+  inputs in a row (the DTLS 1.2 client answers only after ServerHello,
+  Certificate, ServerKeyExchange and ServerHelloDone), too deep for random
+  tests to find.
 - `models/`: the learned models, the reference of the regression.
 - `scripts/models.py`: `compare`, `check` and `summary` of models.
 

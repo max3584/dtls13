@@ -4849,12 +4849,174 @@ client, DTLS 1.3 and 1.2, over UDP on the loopback
 Nothing of ours failed against wolfSSL or pion; neither finding is
 reported upstream yet.
 
-### 9.6 State-machine learning and protocol fuzzers (later)
+### 9.6 State-machine learning and scanning
 
 DTLS-Fuzzer and model learning (as in the published DTLS state machine
 learning work) and TLS-Attacker can find state machine bugs that unit tests
 miss. Planned after the server is feature complete; licences and DTLS 1.3
 support of these tools to verify before use.
+
+#### As implemented (M14)
+
+The workflow `.github/workflows/state-learning.yml` (weekly and on
+demand; not a required check) runs two tools; state-learning/README.md
+has the files and how to run them locally.
+
+**Licences.** DTLS-Fuzzer (assist-project/dtls-fuzzer) is MIT. Its
+learning library, ProtocolState-Fuzzer, is GPL-3.0: DTLS-Fuzzer's Maven
+build fetches it as a jar and it is run as a tool only; its source is
+not read, copied or linked. TLS-Attacker and TLS-Scanner are Apache-2.0
+(checked in their repositories, and the x509-attacker library's POM).
+TLS-Anvil has no clear licence and is not used.
+
+**Learning.** DTLS-Fuzzer (pinned commit; its TLS-Attacker v6.3.4 with
+DTLS-Fuzzer's DTLS 1.3 patch) learns a Mealy machine with TTT, checked
+by the full handshakes first (`SAMPLED_TESTS`, state-learning/tests/),
+then random Wp tests (3000 for DTLS 1.3, 5000 for DTLS 1.2) and, for DTLS
+1.3, the Wp method (depth 1). With DTLS 1.2's longer handshakes the Wp
+method did not finish within the five and a half hours a run may take
+(GitHub stops a job at six), so DTLS 1.2 has more random tests instead. Ten configurations: the server in DTLS 1.3 and
+DTLS 1.2, each with no client certificate, an optional one and a
+required one; the client in DTLS 1.3 and DTLS 1.2, with and without a
+client certificate. ECDHE on P-256, ECDSA P-256 certificates (dtls13 does
+no RSA; DTLS-Fuzzer's examples use RSA), TLS_AES_128_GCM_SHA256 and
+TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256; classical groups only
+(TLS-Attacker has no X25519MLKEM768); the server always makes the
+cookie exchange.
+
+The system under test is `examples/learning_sut.rs`, which DTLS-Fuzzer
+starts for each test (`-cmd`) on a fixed port with the test keys of
+state-learning/keys/. It speaks one version, echoes application data
+both ways and never exits on its own. Its retransmission timer starts at
+one hour and it has no idle timeout: with the default 1 s timer a
+retransmitted flight would show in some runs of a test and not in
+others, so the models leave timing out. Retransmissions caused by a
+message (a repeated flight from the peer) are learned. The server binds
+its socket before anything else; the start-up (about 200 ms of CPU,
+nearly all of it aws-lc's first random bytes) is covered by a 600 ms
+`-startWait`.
+
+Each learned model is checked by `state-learning/scripts/models.py
+check` (application data only after the peer's Finished; before it the
+peer's Certificate and CertificateVerify when required, or the server's
+Certificate and CertificateVerify or ServerKeyExchange for the client;
+the server's ServerHello only after the cookie exchange) and compared
+with the committed model in state-learning/models/ as machines (up to
+the names of states; DTLS-Fuzzer's own `diff_hyps.sh` compares the
+files as text). A difference fails the job with the shortest input word
+on which the two models answer differently.
+
+**What the tools needed.** Three fixes to the tools, kept as patches in
+state-learning/patches/:
+
+- TLS-Attacker parsed only the first handshake message of a record and
+  dropped the rest. dtls13 packs a flight into as few records as fit
+  (RFC 9147 §5.5 and RFC 6347 §4.2.3 allow it), so the learner lost the
+  server's CertificateRequest, Certificate, CertificateVerify and
+  Finished, computed a wrong transcript and never finished a handshake.
+- TLS-Attacker threw a NullPointerException for a DTLS 1.3 record in an
+  epoch without keys (the learner's Finished before any ServerHello,
+  then an ACK) and for a record too short to mask its sequence number,
+  which ended the run.
+- DTLS-Fuzzer paired received messages with records one to one and
+  threw an IndexOutOfBoundsException once a record carried several.
+
+And three settings: the client's start is waited for in the learner's
+first input, not with a `-startWait` (a ClientHello that arrives before
+DTLS-Fuzzer's first step makes its receiver fail); a ClientHello that
+bounced because the learner was not listening yet (its first test, while
+the JVM warms up) starts the client's connection again, as long as
+nothing came back; and the full handshakes are tried first, because
+the DTLS 1.2 client needs four silent inputs in a row (ServerHello,
+Certificate, ServerKeyExchange, ServerHelloDone) before it answers,
+which random tests did not find: without them the client was learned as
+three states, and with one handshake only, random tests missed the
+handshake after a HelloVerifyRequest.
+
+**Results** (December 2026; two workflow runs per configuration learned
+the same machines, up to the names of states; no non-determinism on the
+runners):
+
+| configuration | states | tests | hours |
+| --- | --- | --- | --- |
+| server, DTLS 1.3, no client certificate | 5 | 3531 | 2.8 |
+| server, DTLS 1.3, optional client certificate | 9 | 4139 | 3.3 |
+| server, DTLS 1.3, required client certificate | 9 | 4079 | 3.3 |
+| server, DTLS 1.2, no client certificate | DTLS12_NONE |
+| server, DTLS 1.2, optional client certificate | DTLS12_NREQ |
+| server, DTLS 1.2, required client certificate | DTLS12_REQ |
+| client, DTLS 1.3, with a client certificate | 16 | 10679 | 3.4 |
+| client, DTLS 1.3, without | 16 | 10679 | 3.4 |
+| client, DTLS 1.2, with a client certificate | CLIENT12_CERT |
+| client, DTLS 1.2, without | CLIENT12_NOCERT |
+
+In every model application data is echoed only after the peer's
+Finished, on the handshake paths only (`models.py summary` lists them:
+with and without the HelloRetryRequest or HelloVerifyRequest, with and
+without a CertificateRequest, with an ACK of the server's flight first);
+no path skips the client's CertificateVerify after its Certificate, the
+server's Certificate and CertificateVerify (DTLS 1.3) or
+ServerKeyExchange (DTLS 1.2), or the cookie exchange.
+
+Found and fixed:
+
+- **An out-of-order message was refused with the alert of its body's
+  decoding.** Mid-handshake, the DTLS 1.3 server answered TLS-Attacker's
+  third ClientHello (protected, with its cookie extension twice) with
+  illegal_parameter, the duplicate extension's alert; RFC 8446 §4 asks
+  for unexpected_message for any message out of order. The DTLS 1.3
+  server and client now check the type against the state before they
+  decode the body (which a state that cannot take the message no longer
+  parses); regression tests in tests/handshake/state_machine.rs and
+  client_rules.rs.
+
+Seen, and as designed (no change):
+
+- The client drops a second HelloRetryRequest (message_seq 1) without
+  an alert, where RFC 8446 §4.1.4 says "MUST abort ... with an
+  unexpected_message alert": unprotected input is provisional and never
+  fatal (§3.12, "As implemented (M13)"), so a forged one cannot end the
+  handshake. Likewise an epoch-0 ACK while the ClientHello is out makes
+  the client send it again, and an epoch-0 alert while ClientHello2 is
+  out sends ClientHello1 again (both rate-limited).
+- The DTLS 1.2 server takes the client's flight 5 provisionally (§3.12,
+  "As implemented (M11)"): a message out of order, an empty Certificate
+  where one is required, or epoch-0 alerts get no answer, and the
+  Finished that follows does not complete the handshake (no alert).
+  After the handshake a ClientHello gets a no_renegotiation warning and
+  the connection goes on (RFC 5746, RFC 5246 §7.2.2).
+- After its final flight the DTLS 1.2 client sends it again when another
+  message of the server's flight 4 arrives (the server may have missed
+  it; rate-limited).
+- The DTLS 1.3 server acknowledges the client's Certificate and
+  CertificateVerify at once after the client acknowledged the server's
+  flight, and otherwise after a quarter of the retransmission timer
+  (RFC 9147 §7.1 leaves the choice to the implementation); with the SUT's
+  one-hour timer the second is never seen.
+- An empty Certificate from the server ends the client's handshake with
+  decode_error (RFC 8446 §4.4.2.4); an empty one from the client, where
+  the server requires a certificate, with certificate_required.
+
+Artefacts of the learner, not of dtls13: after TLS-Attacker sends a
+ClientHello again mid-handshake, or a ChangeCipherSpec before its
+ClientKeyExchange, its own transcript or keys no longer match, and the
+handshake never completes on those paths (dtls13 stays silent, as the
+provisional rules above say). On a loaded machine the SUT's start-up
+sometimes outlasted `-startWait`, and the learner reported
+non-determinism in the first answer; the 600 ms start wait removes it
+on the runners.
+
+
+**Scanning.** TLS-Scanner v7.8.2a (the Docker image pinned by digest)
+with `-dtls` against the echo example; the JSON report and the log are
+an artifact, not a gate. It reports "not handshaking" and scans nothing:
+its DTLS base configurations send a DTLS 1.2 ClientHello without the
+extended_master_secret extension, which dtls13 requires (RFC 7627, §2),
+so the server answers handshake_failure; and it sends no DTLS 1.3
+ClientHello (a DTLS 1.3-only server drops all its hellos as
+`DropReason::UnsupportedVersion`). Its command line has no option to add
+the extension. The job stays, to notice when a TLS-Scanner release can
+scan it.
 
 ### 9.7 Coverage
 

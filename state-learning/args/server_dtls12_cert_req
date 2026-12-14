@@ -23,7 +23,7 @@ ${sl}/configs/dtls12_server.config
 ${sl}/alphabets/server_dtls12.xml
 -output
 ${out}/server_dtls12_cert_req
-# a full handshake first (state-learning/tests/): the paths with several
+# the full handshakes first (state-learning/tests/): the paths with several
 # silent inputs in a row are too deep for random tests to find. No Wp
 # method in DTLS 1.2: with its longer handshakes it does not finish within
 # the 6 hours a GitHub job may take (docs/DESIGN.md §9.6)
@@ -32,7 +32,7 @@ SAMPLED_TESTS,RANDOM_WP_METHOD
 -testFile
 ${sl}/tests/server_dtls12
 -equivalenceQueryBound
-3000
+5000
 -randLength
 10
 -depth
