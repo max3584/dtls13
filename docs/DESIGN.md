@@ -4345,8 +4345,16 @@ captures:
 | `cert_verify` | Arbitrary client chains and CertificateVerify signatures into `WebPkiClientVerifier` with the test PKI: only the valid fixtures are accepted, a signature only under a scheme that fits the key (M7) |
 
 CI runs each target for a short time on every pull request (a few minutes in
-total) and longer in a nightly job; crashes become regression tests. Fuzzing
+total) and longer in a weekly job; crashes become regression tests. Fuzzing
 needs a nightly toolchain (cargo-fuzz), which is separate from the MSRV.
+
+**As implemented (M14).** `.github/workflows/fuzz.yml` builds all targets
+once (ASan and debug assertions) and runs each for 90 seconds in a matrix on
+every pull request and push to main; `fuzz-long.yml` runs each for up to
+about 5.5 hours, weekly and on demand, and keeps the minimised corpus of
+each target in the Actions cache, which the short run reads. A crash, leak,
+timeout or out-of-memory fails the job and uploads the input as an
+artifact. The commands are in `.github/scripts/fuzz.sh`.
 
 ### 9.4 Negative tests (summary)
 
@@ -4675,12 +4683,24 @@ lines for codec, record, fragment, cookie and keys; 85% for handshake and cert.
 Reported from the first crate, enforced (as a failing check) once two crates
 exist, so the threshold does not block early scaffolding.
 
+**As implemented (M14).** The job `coverage` of ci.yml runs the unit and
+integration tests with all features under `cargo llvm-cov` and fails when a
+module is below its goal (`.github/scripts/coverage.py`, which adds up the
+lines of `crates/dtls13/src/<module>/`); the table goes to the job summary
+and `lcov.info` to an artifact. Only lines are enforced: branch coverage
+needs a nightly compiler (`--branch`) and is not measured yet. `crypto` has
+no goal and is reported only. At the start (2026-12-13): codec 97.9%,
+record 94.3%, fragment 96.1%, cookie 98.6%, keys 97.4%, handshake 89.4%,
+cert 95.1% (crypto 88.1%).
+
 ### 9.8 CI jobs
 
 Now: `fmt`, `clippy`, `test`, `deny`, `doc`, `msrv` (all required candidates),
 and since M9 the separate workflow `interop.yml` with the job `openssl` (not
-required yet).
-Later: `coverage`, `fuzz` (short), more `interop` peers (dimpl, webrtc-rs,
+required yet). Since M14 `coverage` (§9.7), the workflows `fuzz.yml` (short,
+each pull request) and `fuzz-long.yml` (weekly) (§9.3), and `scorecard.yml`
+(OpenSSF Scorecard, weekly and on push to main), none required yet.
+Later: more `interop` peers (dimpl, webrtc-rs,
 wolfSSL), `sim` (many seeds, nightly), `semver-checks` (cargo-semver-checks
 from the first release).
 
