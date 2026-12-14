@@ -24,7 +24,7 @@ ${sl}/alphabets/server_dtls13.xml
 -output
 ${out}/server_dtls13_cert_req
 -equivalenceAlgorithms
-RANDOM_WP_METHOD
+RANDOM_WP_METHOD,WP_METHOD
 -equivalenceQueryBound
 3000
 -randLength

@@ -24,7 +24,7 @@ ${sl}/alphabets/client_dtls12.xml
 -output
 ${out}/client_dtls12_nocert
 -equivalenceAlgorithms
-RANDOM_WP_METHOD
+RANDOM_WP_METHOD,WP_METHOD
 -equivalenceQueryBound
 3000
 -randLength
