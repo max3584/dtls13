@@ -19,8 +19,10 @@ pub mod client;
 #[path = "../../../crates/dtls13/tests/handshake/common/client12.rs"]
 pub mod client12;
 
-const SERVER_CERT: &[u8] = include_bytes!("../../../crates/dtls13/tests/cert/fixtures/server-p256.der");
-const SERVER_KEY: &[u8] = include_bytes!("../../../crates/dtls13/tests/cert/fixtures/server-p256.key.der");
+const SERVER_CERT: &[u8] =
+    include_bytes!("../../../crates/dtls13/tests/cert/fixtures/server-p256.der");
+const SERVER_KEY: &[u8] =
+    include_bytes!("../../../crates/dtls13/tests/cert/fixtures/server-p256.key.der");
 
 /// 2027-01-01T00:00:00Z.
 pub const NOW: Duration = Duration::from_secs(1_798_761_600);
@@ -53,8 +55,10 @@ pub fn config(mtu: usize) -> Arc<ServerConfig> {
 }
 
 const ROOT_P256: &[u8] = include_bytes!("../../../crates/dtls13/tests/cert/fixtures/root-p256.der");
-const CLIENT_CERT: &[u8] = include_bytes!("../../../crates/dtls13/tests/cert/fixtures/client-p256.der");
-const CLIENT_KEY: &[u8] = include_bytes!("../../../crates/dtls13/tests/cert/fixtures/client-p256.key.der");
+const CLIENT_CERT: &[u8] =
+    include_bytes!("../../../crates/dtls13/tests/cert/fixtures/client-p256.der");
+const CLIENT_KEY: &[u8] =
+    include_bytes!("../../../crates/dtls13/tests/cert/fixtures/client-p256.key.der");
 
 /// [`config`] with a mandatory client certificate verifier trusting
 /// `root-p256`.

@@ -25,7 +25,9 @@ const SCHEMES: [SignatureScheme; 4] = [
 ];
 
 fuzz_target!(|data: &[u8]| {
-    let Some((&selector, rest)) = data.split_first() else { return };
+    let Some((&selector, rest)) = data.split_first() else {
+        return;
+    };
     let group = GROUPS[usize::from(selector & 3)];
     let g = PROVIDER.kx_group(group).unwrap();
     match g.accept(rest) {
@@ -48,13 +50,24 @@ fuzz_target!(|data: &[u8]| {
             .is_ok_and(|ek| ek.encapsulate().is_ok());
         assert_eq!(ours, theirs);
         if ours {
-            assert!(PROVIDER.kem(KemAlgorithm::MlKem768).unwrap().encapsulate(rest).is_ok());
+            assert!(
+                PROVIDER
+                    .kem(KemAlgorithm::MlKem768)
+                    .unwrap()
+                    .encapsulate(rest)
+                    .is_ok()
+            );
         }
     }
     if selector & 16 != 0 {
         let scheme = SCHEMES[usize::from((selector >> 5) & 3)];
         let split = rest.first().map_or(0, |b| usize::from(*b)).min(rest.len());
         let (key, sig) = rest.split_at(split);
-        assert!(PROVIDER.signature_verifier().verify(scheme, key, b"fuzz", sig).is_err());
+        assert!(
+            PROVIDER
+                .signature_verifier()
+                .verify(scheme, key, b"fuzz", sig)
+                .is_err()
+        );
     }
 });

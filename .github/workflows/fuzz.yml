@@ -1,0 +1,69 @@
+name: Fuzz
+
+# A short fuzz run of every target in fuzz/ (cargo-fuzz, libFuzzer with
+# AddressSanitizer and debug assertions) on each pull request and push to
+# main: docs/DESIGN.md §9.3 and §9.8. Not a required check yet. The long
+# weekly run is fuzz-long.yml; this run starts from the corpus it caches
+# (read only) and from fuzz/seeds/.
+#
+# The job `build` builds all targets once (nightly) and hands them to the
+# matrix `fuzz`, one job per target. A crash, a leak, a timeout or an
+# out-of-memory fails that job and uploads the input as the artifact
+# `fuzz-crash-<target>`. To reproduce one:
+#
+#   cargo +nightly fuzz run --debug-assertions <target> <the input file>
+#
+# Actions are pinned by commit SHA, with the version in a comment.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # seconds per target
+  FUZZ_SECONDS: 90
+
+jobs:
+  build:
+    uses: ./.github/workflows/fuzz-build.yml
+
+  fuzz:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.build.outputs.targets) }}
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fuzz-targets
+      # the corpus of the last long run, if there is one; never saved here
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - run: .github/scripts/fuzz.sh run "$TARGET" "$FUZZ_SECONDS"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore

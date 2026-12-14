@@ -51,6 +51,7 @@ threads or depend on an async runtime: time and datagrams are passed in.
 
 ```sh
 cargo fmt --all --check
+cargo fmt --all --check --manifest-path fuzz/Cargo.toml
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features

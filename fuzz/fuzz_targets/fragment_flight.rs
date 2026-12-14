@@ -56,7 +56,14 @@ fuzz_target!(|data: &[u8]| {
                 let len = usize::from(a) + usize::from(b % 8);
                 let body: Vec<u8> = (0..len).map(|i| (i as u8) ^ b).collect();
                 let n = m.entries.len() as u16;
-                if f.push(u64::from(b >> 3) % 3, HandshakeType::CERTIFICATE, n, Arc::from(body.as_slice())).is_ok() {
+                if f.push(
+                    u64::from(b >> 3) % 3,
+                    HandshakeType::CERTIFICATE,
+                    n,
+                    Arc::from(body.as_slice()),
+                )
+                .is_ok()
+                {
                     m.entries.push((Some(body), BTreeSet::new()));
                 }
             }
@@ -95,13 +102,19 @@ fuzz_target!(|data: &[u8]| {
                                 assert_eq!(frag.length as usize, body.len());
                                 assert_eq!(frag.fragment, &body[o..e]);
                                 for u in units(body, o, e) {
-                                    assert!(!acked.contains(&u), "acknowledged unit {u} of {i} sent again");
+                                    assert!(
+                                        !acked.contains(&u),
+                                        "acknowledged unit {u} of {i} sent again"
+                                    );
                                 }
                                 last.push((i, o, e));
                             }
                         }
                         if b & 1 == 0 {
-                            let rn = RecordNumber { epoch: p.epoch, sequence_number: seq };
+                            let rn = RecordNumber {
+                                epoch: p.epoch,
+                                sequence_number: seq,
+                            };
                             seq += 1;
                             f.record_sent(rn);
                             for &(i, o, e) in &last {
@@ -109,7 +122,9 @@ fuzz_target!(|data: &[u8]| {
                             }
                             // forgotten whole records, oldest first, past the limit
                             while m.sent.len() > TRACKED {
-                                let Some(&(old, ..)) = m.sent.front() else { break };
+                                let Some(&(old, ..)) = m.sent.front() else {
+                                    break;
+                                };
                                 while m.sent.front().is_some_and(|s| s.0 == old) {
                                     m.sent.pop_front();
                                 }
@@ -133,7 +148,10 @@ fuzz_target!(|data: &[u8]| {
                     .map(|(_, rn)| *rn)
                     .collect();
                 if k % 8 == 7 {
-                    chosen.push(RecordNumber { epoch: u64::from(b % 4), sequence_number: u64::from(a) + 10_000 });
+                    chosen.push(RecordNumber {
+                        epoch: u64::from(b % 4),
+                        sequence_number: u64::from(a) + 10_000,
+                    });
                 }
                 let ack_epoch = u64::from(b % 4);
                 match f.on_ack(now, ack_epoch, chosen.clone()) {
@@ -141,7 +159,9 @@ fuzz_target!(|data: &[u8]| {
                         for rn in &chosen {
                             for &(r, i, o, e) in &m.sent {
                                 if r == *rn && i != usize::MAX {
-                                    let (Some(body), acked) = &mut m.entries[i] else { unreachable!() };
+                                    let (Some(body), acked) = &mut m.entries[i] else {
+                                        unreachable!()
+                                    };
                                     acked.extend(units(body, o, e));
                                 }
                             }

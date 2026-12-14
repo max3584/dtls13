@@ -10,7 +10,9 @@ fuzz_target!(|data: &[u8]| {
         for rec in Records::with_cid_len(data, cid_len) {
             let Ok(rec) = rec else { break };
             assert_eq!(rec.encode_to_vec().unwrap().len(), rec.wire_len());
-            let RawRecord::Plaintext(p) = rec else { continue };
+            let RawRecord::Plaintext(p) = rec else {
+                continue;
+            };
             match p.content_type {
                 ContentType::HANDSHAKE => {
                     for f in handshake_fragments(p.fragment) {
@@ -18,7 +20,12 @@ fuzz_target!(|data: &[u8]| {
                         assert!(f.fragment_end() <= u64::from(f.length));
                         if f.is_complete() {
                             for v in [DtlsVersion::Dtls12, DtlsVersion::Dtls13] {
-                                let _ = HandshakeMessage::decode(v, f.msg_type, f.fragment, Limits::default());
+                                let _ = HandshakeMessage::decode(
+                                    v,
+                                    f.msg_type,
+                                    f.fragment,
+                                    Limits::default(),
+                                );
                             }
                         }
                     }

@@ -1,5 +1,7 @@
 # dtls13
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/max3584/dtls13/badge)](https://scorecard.dev/viewer/?uri=github.com/max3584/dtls13)
+
 A DTLS implementation in Rust, written from the specifications: DTLS 1.3
 ([RFC 9147]) first, DTLS 1.2 ([RFC 6347]) for compatibility, and the hybrid
 post-quantum key exchange X25519MLKEM768 ([RFC 10024], formerly
@@ -116,6 +118,24 @@ The design (module boundaries, APIs, the RFC section each part covers, the
 security rules and the test plan) is in [docs/DESIGN.md](docs/DESIGN.md).
 How to contribute, including which implementations may be read, is in
 [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Assurance
+
+There has been **no third-party security audit**. What there is:
+
+- unit and integration tests for each module, with the RFC test vectors
+  where they exist, property tests, and negative tests (malformed,
+  reordered, lost, duplicated and forged input);
+- handshakes over the deterministic network simulator `dtls13-sim` (loss,
+  duplication, reordering, MTU changes);
+- fuzzing: a short run of every fuzz target on each pull request and a
+  long weekly run (`.github/workflows/fuzz.yml`, `fuzz-long.yml`);
+- line coverage per module with thresholds that fail CI (`coverage` job,
+  [docs/DESIGN.md §9.7](docs/DESIGN.md#97-coverage));
+- interoperability in CI with independent implementations: OpenSSL 4.1,
+  dimpl and webrtc-rs `dtls`, with more to come.
+
+To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## References and licensing
 
