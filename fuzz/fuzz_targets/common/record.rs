@@ -6,13 +6,13 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use dtls13_codec::ContentType;
-use dtls13_crypto::aws_lc_rs::{
+use dtls13::codec::ContentType;
+use dtls13::crypto::aws_lc_rs::{
     TLS12_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, TLS13_AES_128_GCM_SHA256,
 };
-use dtls13_crypto::{HashOutput, SharedSecret};
-use dtls13_keys::{KeySchedule, LabelPrefix, MasterSecret12, ReadKeys, Side, TrafficSecret};
-use dtls13_record::{RecordConfig, RecordLayer12, RecordLayer13, SealOptions};
+use dtls13::crypto::{HashOutput, SharedSecret};
+use dtls13::keys::{KeySchedule, LabelPrefix, MasterSecret12, ReadKeys, Side, TrafficSecret};
+use dtls13::record::{RecordConfig, RecordLayer12, RecordLayer13, SealOptions};
 
 /// What the sealer made: (epoch, seq) -> (content type, payload).
 pub type Known = HashMap<(u64, u64), (ContentType, Vec<u8>)>;

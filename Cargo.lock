@@ -94,98 +94,12 @@ dependencies = [
 name = "dtls13"
 version = "0.0.0"
 dependencies = [
- "dtls13-cert",
- "dtls13-codec",
- "dtls13-cookie",
- "dtls13-crypto",
- "dtls13-fragment",
- "dtls13-handshake",
- "dtls13-keys",
- "dtls13-record",
-]
-
-[[package]]
-name = "dtls13-cert"
-version = "0.0.0"
-dependencies = [
  "aws-lc-rs",
- "dtls13-codec",
- "dtls13-crypto",
+ "dtls13-sim",
  "proptest",
  "rustls-pki-types",
  "rustls-webpki",
-]
-
-[[package]]
-name = "dtls13-codec"
-version = "0.0.0"
-dependencies = [
- "proptest",
-]
-
-[[package]]
-name = "dtls13-cookie"
-version = "0.0.0"
-dependencies = [
- "dtls13-codec",
- "dtls13-crypto",
- "dtls13-keys",
- "proptest",
  "zeroize",
-]
-
-[[package]]
-name = "dtls13-crypto"
-version = "0.0.0"
-dependencies = [
- "aws-lc-rs",
- "dtls13-codec",
- "proptest",
- "zeroize",
-]
-
-[[package]]
-name = "dtls13-fragment"
-version = "0.0.0"
-dependencies = [
- "dtls13-codec",
- "proptest",
-]
-
-[[package]]
-name = "dtls13-handshake"
-version = "0.0.0"
-dependencies = [
- "aws-lc-rs",
- "dtls13-cert",
- "dtls13-codec",
- "dtls13-cookie",
- "dtls13-crypto",
- "dtls13-fragment",
- "dtls13-keys",
- "dtls13-record",
- "dtls13-sim",
- "proptest",
-]
-
-[[package]]
-name = "dtls13-keys"
-version = "0.0.0"
-dependencies = [
- "dtls13-codec",
- "dtls13-crypto",
- "proptest",
- "zeroize",
-]
-
-[[package]]
-name = "dtls13-record"
-version = "0.0.0"
-dependencies = [
- "dtls13-codec",
- "dtls13-crypto",
- "dtls13-keys",
- "proptest",
 ]
 
 [[package]]

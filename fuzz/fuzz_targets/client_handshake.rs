@@ -27,10 +27,10 @@ mod handshake;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls13_cert::pki_types::{CertificateDer, ServerName};
-use dtls13_codec::{ContentType, Encode, HandshakeFragment, HandshakeType, NamedGroup};
-use dtls13_codec::DtlsVersion;
-use dtls13_handshake::{
+use dtls13::cert::pki_types::{CertificateDer, ServerName};
+use dtls13::codec::{ContentType, Encode, HandshakeFragment, HandshakeType, NamedGroup};
+use dtls13::codec::DtlsVersion;
+use dtls13::server::{
     Accept, Acceptor, ClientConfig, ClientConnection, Error, Event, Route, ServerConfig,
     ServerConnection,
 };
@@ -39,11 +39,11 @@ use libfuzzer_sys::fuzz_target;
 
 const MTU: usize = 600;
 const ROOT_P256: &[u8] =
-    include_bytes!("../../crates/dtls13-cert/tests/fixtures/root-p256.der");
+    include_bytes!("../../crates/dtls13/tests/cert/fixtures/root-p256.der");
 
 fn client_config() -> Arc<ClientConfig> {
-    let provider = dtls13_crypto::aws_lc_rs::provider();
-    let verifier = dtls13_cert::WebPkiServerVerifier::builder(
+    let provider = dtls13::crypto::aws_lc_rs::provider();
+    let verifier = dtls13::cert::WebPkiServerVerifier::builder(
         vec![CertificateDer::from(ROOT_P256.to_vec())],
         provider,
     )
@@ -138,10 +138,10 @@ impl Server {
 
 /// The server of [`config`] with DTLS 1.2 only.
 fn config12() -> Arc<ServerConfig> {
-    let provider = dtls13_crypto::aws_lc_rs::provider();
-    let key = dtls13_cert::CertifiedKey::from_der(
+    let provider = dtls13::crypto::aws_lc_rs::provider();
+    let key = dtls13::cert::CertifiedKey::from_der(
         vec![CertificateDer::from(SERVER_CERT.to_vec())],
-        dtls13_crypto::PrivateKeyDer::Pkcs8(SERVER_KEY),
+        dtls13::crypto::PrivateKeyDer::Pkcs8(SERVER_KEY),
         &*provider,
     )
     .unwrap();
@@ -157,9 +157,9 @@ fn config12() -> Arc<ServerConfig> {
 }
 
 const SERVER_CERT: &[u8] =
-    include_bytes!("../../crates/dtls13-cert/tests/fixtures/server-p256.der");
+    include_bytes!("../../crates/dtls13/tests/cert/fixtures/server-p256.der");
 const SERVER_KEY: &[u8] =
-    include_bytes!("../../crates/dtls13-cert/tests/fixtures/server-p256.key.der");
+    include_bytes!("../../crates/dtls13/tests/cert/fixtures/server-p256.key.der");
 
 fuzz_target!(|data: &[u8]| {
     let mut now = Instant::now();
@@ -176,7 +176,7 @@ fuzz_target!(|data: &[u8]| {
     let mut c = ClientConnection::new(client_config(), name, now).unwrap();
     let mut pending: Vec<Vec<u8>> = Vec::new();
     let mut seen: Vec<Vec<u8>> = Vec::new();
-    let mut out = vec![0u8; dtls13_handshake::MAX_RECORD_LEN];
+    let mut out = vec![0u8; dtls13::server::MAX_RECORD_LEN];
     let mut input = data;
     let mut server_ended = false;
     let mut failed = false;

@@ -294,16 +294,23 @@
 //! can still be configured with `ServerConfigBuilder::with_groups`. Without
 //! `dtls12`, the server and the client speak DTLS 1.3 only.
 //!
-//! # The crates
+//! Three more features are off by default and not for production:
+//! `conformance` (the provider conformance suite, `crypto::conformance`,
+//! for provider authors), `dangerous-keylog` (read and inject secret bytes
+//! in [`keys`], for NSS key logs and tests) and `tls13-prefix` (the TLS 1.3
+//! label prefix in [`keys`], to check the key schedule against RFC 8448).
 //!
-//! This crate re-exports the protocol crates, which can also be used on
-//! their own (for example the codec in a sniffer):
+//! # The modules
+//!
+//! Each part of the protocol is a module, which can also be used on its
+//! own (for example the codec in a sniffer):
 //! [`codec`] (wire formats), [`crypto`] (the provider traits), [`keys`]
 //! (the key schedule), [`record`] (record protection), [`fragment`]
 //! (fragmentation, flights, retransmission, ACKs), [`cookie`] (stateless
 //! cookies), [`cert`] (certificates and signatures) and, with `server`,
-//! [`server`][server] (`dtls13-handshake`). To test an integration without a
-//! network, `dtls13-sim` is a deterministic simulator with loss,
+//! [`server`][server] (the handshake), with `client`, `client`. To test an
+//! integration without a network, `dtls13-sim` (in this crate's
+//! repository, not published) is a deterministic simulator with loss,
 //! duplication, reordering and MTU changes.
 //!
 //! [RFC 9147]: https://www.rfc-editor.org/rfc/rfc9147
@@ -340,28 +347,28 @@
 #![cfg_attr(
     not(feature = "server"),
     doc = r#"
-[server::AcceptedHello::may_replace_existing]: https://docs.rs/dtls13-handshake
-[server::Acceptor]: https://docs.rs/dtls13-handshake
-[server::Acceptor::accept]: https://docs.rs/dtls13-handshake
-[server::Acceptor::accept_requiring_cookie]: https://docs.rs/dtls13-handshake
-[server::Acceptor::route]: https://docs.rs/dtls13-handshake
-[server::CookiePolicy::Always]: https://docs.rs/dtls13-handshake
-[server::CookiePolicy::WhenNeeded]: https://docs.rs/dtls13-handshake
-[server::ServerConnection]: https://docs.rs/dtls13-handshake
-[server::ServerConnection::is_closed]: https://docs.rs/dtls13-handshake
-[server::ServerConnection::poll_timeout]: https://docs.rs/dtls13-handshake
-[server::ValidatedHello::is_retransmission]: https://docs.rs/dtls13-handshake
-[server::ValidatedHello::memory_usage]: https://docs.rs/dtls13-handshake
-[server::ValidatedHello::validated_at]: https://docs.rs/dtls13-handshake
-[server::Acceptor::validate]: https://docs.rs/dtls13-handshake
-[server::Acceptor::validate_requiring_cookie]: https://docs.rs/dtls13-handshake
-[server::Route::AcceptRequiringCookie]: https://docs.rs/dtls13-handshake
-[server::Accept::New]: https://docs.rs/dtls13-handshake
-[server::Accept::Validated]: https://docs.rs/dtls13-handshake
-[server::ValidatedHello]: https://docs.rs/dtls13-handshake
-[server::ValidatedHello::build]: https://docs.rs/dtls13-handshake
-[server::ValidatedHello::client_random]: https://docs.rs/dtls13-handshake
-[server]: https://docs.rs/dtls13-handshake
+[server::AcceptedHello::may_replace_existing]: https://docs.rs/dtls13
+[server::Acceptor]: https://docs.rs/dtls13
+[server::Acceptor::accept]: https://docs.rs/dtls13
+[server::Acceptor::accept_requiring_cookie]: https://docs.rs/dtls13
+[server::Acceptor::route]: https://docs.rs/dtls13
+[server::CookiePolicy::Always]: https://docs.rs/dtls13
+[server::CookiePolicy::WhenNeeded]: https://docs.rs/dtls13
+[server::ServerConnection]: https://docs.rs/dtls13
+[server::ServerConnection::is_closed]: https://docs.rs/dtls13
+[server::ServerConnection::poll_timeout]: https://docs.rs/dtls13
+[server::ValidatedHello::is_retransmission]: https://docs.rs/dtls13
+[server::ValidatedHello::memory_usage]: https://docs.rs/dtls13
+[server::ValidatedHello::validated_at]: https://docs.rs/dtls13
+[server::Acceptor::validate]: https://docs.rs/dtls13
+[server::Acceptor::validate_requiring_cookie]: https://docs.rs/dtls13
+[server::Route::AcceptRequiringCookie]: https://docs.rs/dtls13
+[server::Accept::New]: https://docs.rs/dtls13
+[server::Accept::Validated]: https://docs.rs/dtls13
+[server::ValidatedHello]: https://docs.rs/dtls13
+[server::ValidatedHello::build]: https://docs.rs/dtls13
+[server::ValidatedHello::client_random]: https://docs.rs/dtls13
+[server]: https://docs.rs/dtls13
 "#
 )]
 // The links to the server module are defined above twice, for builds with
@@ -372,58 +379,43 @@
 #![deny(missing_docs)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-/// Records, handshake messages and extensions on the wire (the
-/// [`dtls13-codec`](https://docs.rs/dtls13-codec) crate).
-pub use dtls13_codec as codec;
+pub mod cert;
+pub mod codec;
+pub mod cookie;
+pub mod crypto;
+pub mod fragment;
+pub mod keys;
+pub mod record;
 
-/// The crypto provider traits and the aws-lc-rs provider (the
-/// [`dtls13-crypto`](https://docs.rs/dtls13-crypto) crate).
-pub use dtls13_crypto as crypto;
-
-/// Key derivation: the DTLS 1.3 key schedule, the DTLS 1.2 PRF and the
-/// transcript hash (the [`dtls13-keys`](https://docs.rs/dtls13-keys) crate).
-pub use dtls13_keys as keys;
-
-/// The record layer: record protection, epochs, the replay window and the
-/// AEAD limits (the [`dtls13-record`](https://docs.rs/dtls13-record) crate).
-pub use dtls13_record as record;
-
-/// Handshake fragmentation and reassembly, flights, the retransmission
-/// timer and ACK bookkeeping (the
-/// [`dtls13-fragment`](https://docs.rs/dtls13-fragment) crate).
-pub use dtls13_fragment as fragment;
-
-/// Stateless cookies for the DTLS 1.3 HelloRetryRequest and the DTLS 1.2
-/// HelloVerifyRequest (the [`dtls13-cookie`](https://docs.rs/dtls13-cookie)
-/// crate).
-pub use dtls13_cookie as cookie;
-
-/// Certificate selection, handshake signatures and client certificate
-/// verification (the [`dtls13-cert`](https://docs.rs/dtls13-cert) crate).
-pub use dtls13_cert as cert;
+// The handshake state machines (the server and the client of both
+// versions). The module is private: `server` re-exports all of it and
+// `client` the client's part. With `client` alone, the server's part is
+// built (the two share the connection code) but not reachable.
+#[cfg(any(feature = "server", feature = "client"))]
+#[cfg_attr(not(feature = "server"), allow(dead_code, unused_imports))]
+mod handshake;
 
 /// The server: the stateless [`Acceptor`](server::Acceptor) with
 /// HelloRetryRequest (DTLS 1.3) and HelloVerifyRequest (DTLS 1.2) cookies,
 /// the [`ServerConfig`]
-/// and the [`ServerConnection`](server::ServerConnection) (the
-/// [`dtls13-handshake`](https://docs.rs/dtls13-handshake) crate), with the
+/// and the [`ServerConnection`](server::ServerConnection), with the
 /// cookie and certificate types a server needs.
 #[cfg(feature = "server")]
 #[cfg_attr(docsrs, doc(cfg(feature = "server")))]
 pub mod server {
-    pub use dtls13_handshake::*;
+    pub use crate::handshake::*;
 
-    pub use dtls13_cert::{CertifiedKey, ClientCertVerifier, ResolvesServerCert};
-    pub use dtls13_cookie::{ClientAddress, CookieConfig, CookieKeys, CookieSecret};
+    pub use crate::cert::{CertifiedKey, ClientCertVerifier, ResolvesServerCert};
+    pub use crate::cookie::{ClientAddress, CookieConfig, CookieKeys, CookieSecret};
 }
 
 #[cfg(feature = "server")]
 #[cfg_attr(docsrs, doc(cfg(feature = "server")))]
-pub use dtls13_handshake::ServerConfig;
+pub use handshake::ServerConfig;
 
 #[cfg(any(feature = "server", feature = "client"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "server", feature = "client"))))]
-pub use dtls13_handshake::{Error, Event};
+pub use handshake::{Error, Event};
 
 /// The client (milestone M13): the `ClientConfig`, the `ClientConnection`
 /// for one server (DTLS 1.3, or DTLS 1.2 with the `dtls12` feature when the
@@ -472,7 +464,7 @@ pub use dtls13_handshake::{Error, Event};
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client {
-    pub use dtls13_handshake::{
+    pub use crate::handshake::{
         ClientConfig, ClientConfigBuilder, ClientConnection, Disposition, Error, Event, Incoming,
         KeyUpdateDirection, Limits, MAX_RECORD_LEN, MIN_MTU, Negotiated, Stats, SystemTimeProvider,
         TimeProvider,
@@ -480,7 +472,7 @@ pub mod client {
 
     #[cfg(feature = "webpki")]
     #[cfg_attr(docsrs, doc(cfg(feature = "webpki")))]
-    pub use dtls13_cert::WebPkiServerVerifier;
-    pub use dtls13_cert::pki_types::ServerName;
-    pub use dtls13_cert::{CertifiedKey, ServerCertVerified, ServerCertVerifier, danger};
+    pub use crate::cert::WebPkiServerVerifier;
+    pub use crate::cert::pki_types::ServerName;
+    pub use crate::cert::{CertifiedKey, ServerCertVerified, ServerCertVerifier, danger};
 }

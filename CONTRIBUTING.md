@@ -28,11 +28,13 @@ ML-KEM, random numbers) come from a crypto provider (aws-lc-rs by default)
 through the `CryptoProvider` trait. Do not implement a primitive, and do not
 compare secrets with `==`: use the provider's constant-time comparison.
 
-## Small crates
+## Small modules
 
-Each part of the protocol is its own crate under `crates/`, with its own tests.
-Keep the dependency graph between the crates acyclic and shallow (see the crate
-layout in the design). A crate does not open sockets, read the clock, spawn
+Each part of the protocol is its own module of the `dtls13` crate
+(`crates/dtls13/src/<module>/`), with its own tests
+(`crates/dtls13/tests/<module>/`, the test `<module>_<name>`). Keep the
+dependencies between the modules acyclic and shallow (see the module layout
+in the design). The library does not open sockets, read the clock, spawn
 threads or depend on an async runtime: time and datagrams are passed in.
 
 ## Tests
@@ -56,7 +58,7 @@ cargo deny check
 ```
 
 Use the default rustfmt settings. Public items need doc comments
-(`#![deny(missing_docs)]`), and crates use `#![forbid(unsafe_code)]`.
+(`#![deny(missing_docs)]`), and the crates use `#![forbid(unsafe_code)]`.
 
-User-visible changes get a line in the crate's `CHANGELOG.md` under
+User-visible changes get a line in `crates/dtls13/CHANGELOG.md` under
 "Unreleased" (see "Library hygiene" in the design).

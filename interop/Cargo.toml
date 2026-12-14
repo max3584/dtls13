@@ -20,7 +20,7 @@ description = "Interoperability tests of the dtls13 server against dimpl and web
 publish = false
 
 [dependencies]
-# the facade with its default features (server, DTLS 1.2, aws-lc-rs, webpki)
+# dtls13 with its default features (server, DTLS 1.2, aws-lc-rs, webpki)
 # and the client (M13)
 dtls13 = { path = "../crates/dtls13", features = ["client"] }
 # sans-I/O DTLS 1.2/1.3 (MIT OR Apache-2.0)

@@ -20,7 +20,7 @@ mod fixture;
 
 use std::collections::HashSet;
 
-use dtls13_record::{DatagramCursor, MAX_READ_EPOCHS, Opened, RecordConfig, RecordError};
+use dtls13::record::{DatagramCursor, MAX_READ_EPOCHS, Opened, RecordConfig, RecordError};
 use fixture::{Known, fixture};
 use libfuzzer_sys::fuzz_target;
 

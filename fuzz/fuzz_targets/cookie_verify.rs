@@ -12,8 +12,8 @@
 //! state or ClientHello fields and the mask.
 #![no_main]
 
-use dtls13_codec::{CipherSuite, NamedGroup, ProtocolVersion};
-use dtls13_cookie::{
+use dtls13::codec::{CipherSuite, NamedGroup, ProtocolVersion};
+use dtls13::cookie::{
     ClientAddress, ClientHelloParams, CookieConfig, CookieKeys, CookieSecret, HrrState,
     MAX_DTLS13_COOKIE_LEN, UnixTime,
 };
@@ -74,7 +74,7 @@ fuzz_target!(|data: &[u8]| {
     let now = UnixTime::from_secs(now);
 
     let config = CookieConfig::default(); // 30 s lifetime, 5 s skew
-    let provider = dtls13_crypto::aws_lc_rs::provider();
+    let provider = dtls13::crypto::aws_lc_rs::provider();
     let mut keys =
         CookieKeys::with_secret(provider, config, &CookieSecret::from_bytes([0x5a; 32]), 0)
             .unwrap();

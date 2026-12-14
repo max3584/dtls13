@@ -8,7 +8,7 @@ name: Interop
 # it yet, so it is built from the official release tarball (Apache-2.0),
 # pinned by version and SHA-256, and cached. Then:
 #
-# - `cargo test -p dtls13-handshake --test openssl -- --ignored`: one test
+# - `cargo test -p dtls13 --features client --test handshake_openssl -- --ignored`: one test
 #   per case (each group, X25519MLKEM768 with fragmented ClientHellos on a
 #   1500-byte path and lost fragments, each server key type and suite, the
 #   HelloRetryRequest paths to and from the hybrid group, no cookie,
@@ -21,8 +21,8 @@ name: Interop
 #   the server over UDP on the loopback. Each run is recorded and replayed
 #   at once; the recordings are uploaded as the artifact
 #   `openssl-recordings` (the ones in
-#   crates/dtls13-handshake/tests/vectors/openssl/ were made this way).
-# - `cargo test -p dtls13-handshake --test openssl_client -- --ignored`:
+#   crates/dtls13/tests/handshake/vectors/openssl/ were made this way).
+# - `cargo test -p dtls13 --features client --test handshake_openssl_client -- --ignored`:
 #   the client (M13) against `openssl s_server -dtls1_3`: defaults
 #   (X25519MLKEM768), each group, suite and key type, a HelloRetryRequest
 #   for another group, ALPN, client certificates, small MTUs, KeyUpdates
@@ -117,22 +117,22 @@ jobs:
         env:
           DTLS13_RECORD_DIR: ${{ runner.temp }}/openssl-recordings
         run: |
-          cargo test --locked -p dtls13-handshake --test openssl -- \
+          cargo test --locked -p dtls13 --features client --test handshake_openssl -- \
             --ignored --test-threads 1
 
       - name: the recordings replay
-        run: cargo test --locked -p dtls13-handshake --test recorded
+        run: cargo test --locked -p dtls13 --features client --test handshake_recorded
 
       - name: the client against s_server
         run: |
-          cargo test --locked -p dtls13-handshake --test openssl_client -- \
+          cargo test --locked -p dtls13 --features client --test handshake_openssl_client -- \
             --ignored --test-threads 1
 
       - name: the echo client against the echo server
         run: |
           set -euo pipefail
           cargo build --locked -p dtls13 --features client --example echo_server --example echo_client
-          fixtures=crates/dtls13-cert/tests/fixtures
+          fixtures=crates/dtls13/tests/cert/fixtures
           target/debug/examples/echo_server "$fixtures/server-p256.der" "$fixtures/server-p256.key.der" \
             --listen 127.0.0.1:24700 >"$RUNNER_TEMP/echo-pair.log" 2>&1 &
           pid=$!
@@ -156,7 +156,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked -p dtls13 --example echo_server
-          fixtures=crates/dtls13-cert/tests/fixtures
+          fixtures=crates/dtls13/tests/cert/fixtures
           server=target/debug/examples/echo_server
           port=24433
           for key in p256 p384 ed25519; do
@@ -194,7 +194,7 @@ jobs:
       - name: the echo example with three DTLS 1.2 clients at once
         run: |
           set -euo pipefail
-          fixtures=crates/dtls13-cert/tests/fixtures
+          fixtures=crates/dtls13/tests/cert/fixtures
           server=target/debug/examples/echo_server
           port=24600
           for key in p256 p384 ed25519; do
@@ -231,7 +231,7 @@ jobs:
       - name: the echo example with fragmented X25519MLKEM768 ClientHellos
         run: |
           set -euo pipefail
-          fixtures=crates/dtls13-cert/tests/fixtures
+          fixtures=crates/dtls13/tests/cert/fixtures
           server=target/debug/examples/echo_server
           port=24500
           log="$RUNNER_TEMP/echo-hybrid.log"

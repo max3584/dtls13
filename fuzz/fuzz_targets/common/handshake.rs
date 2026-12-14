@@ -1,25 +1,26 @@
-//! What the handshake targets share: the test clients of dtls13-handshake
-//! (its `tests/common/client.rs` and `client12.rs`), a server configuration
-//! with a fixture key, and the acceptor.
+//! What the handshake targets share: the test clients of the handshake
+//! tests (`crates/dtls13/tests/handshake/common/client.rs` and
+//! `client12.rs`), a server configuration with a fixture key, and the
+//! acceptor.
 #![allow(dead_code)]
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use dtls13_cert::CertifiedKey;
-use dtls13_cert::pki_types::CertificateDer;
-use dtls13_cookie::{ClientAddress, CookieConfig, CookieKeys, CookieSecret};
-use dtls13_crypto::PrivateKeyDer;
-use dtls13_handshake::{Acceptor, CookiePolicy, ServerConfig, TimeProvider};
+use dtls13::cert::CertifiedKey;
+use dtls13::cert::pki_types::CertificateDer;
+use dtls13::cookie::{ClientAddress, CookieConfig, CookieKeys, CookieSecret};
+use dtls13::crypto::PrivateKeyDer;
+use dtls13::server::{Acceptor, CookiePolicy, ServerConfig, TimeProvider};
 
-#[path = "../../../crates/dtls13-handshake/tests/common/client.rs"]
+#[path = "../../../crates/dtls13/tests/handshake/common/client.rs"]
 pub mod client;
 
-#[path = "../../../crates/dtls13-handshake/tests/common/client12.rs"]
+#[path = "../../../crates/dtls13/tests/handshake/common/client12.rs"]
 pub mod client12;
 
-const SERVER_CERT: &[u8] = include_bytes!("../../../crates/dtls13-cert/tests/fixtures/server-p256.der");
-const SERVER_KEY: &[u8] = include_bytes!("../../../crates/dtls13-cert/tests/fixtures/server-p256.key.der");
+const SERVER_CERT: &[u8] = include_bytes!("../../../crates/dtls13/tests/cert/fixtures/server-p256.der");
+const SERVER_KEY: &[u8] = include_bytes!("../../../crates/dtls13/tests/cert/fixtures/server-p256.key.der");
 
 /// 2027-01-01T00:00:00Z.
 pub const NOW: Duration = Duration::from_secs(1_798_761_600);
@@ -34,7 +35,7 @@ impl TimeProvider for Fixed {
 }
 
 pub fn config(mtu: usize) -> Arc<ServerConfig> {
-    let provider = dtls13_crypto::aws_lc_rs::provider();
+    let provider = dtls13::crypto::aws_lc_rs::provider();
     let key = CertifiedKey::from_der(
         vec![CertificateDer::from(SERVER_CERT.to_vec())],
         PrivateKeyDer::Pkcs8(SERVER_KEY),
@@ -51,21 +52,21 @@ pub fn config(mtu: usize) -> Arc<ServerConfig> {
     )
 }
 
-const ROOT_P256: &[u8] = include_bytes!("../../../crates/dtls13-cert/tests/fixtures/root-p256.der");
-const CLIENT_CERT: &[u8] = include_bytes!("../../../crates/dtls13-cert/tests/fixtures/client-p256.der");
-const CLIENT_KEY: &[u8] = include_bytes!("../../../crates/dtls13-cert/tests/fixtures/client-p256.key.der");
+const ROOT_P256: &[u8] = include_bytes!("../../../crates/dtls13/tests/cert/fixtures/root-p256.der");
+const CLIENT_CERT: &[u8] = include_bytes!("../../../crates/dtls13/tests/cert/fixtures/client-p256.der");
+const CLIENT_KEY: &[u8] = include_bytes!("../../../crates/dtls13/tests/cert/fixtures/client-p256.key.der");
 
 /// [`config`] with a mandatory client certificate verifier trusting
 /// `root-p256`.
 pub fn auth_config(mtu: usize) -> Arc<ServerConfig> {
-    let provider = dtls13_crypto::aws_lc_rs::provider();
+    let provider = dtls13::crypto::aws_lc_rs::provider();
     let key = CertifiedKey::from_der(
         vec![CertificateDer::from(SERVER_CERT.to_vec())],
         PrivateKeyDer::Pkcs8(SERVER_KEY),
         &*provider,
     )
     .unwrap();
-    let verifier = dtls13_cert::WebPkiClientVerifier::builder(
+    let verifier = dtls13::cert::WebPkiClientVerifier::builder(
         vec![CertificateDer::from(ROOT_P256.to_vec())],
         provider,
     )
@@ -88,7 +89,7 @@ pub fn client_key() -> Arc<CertifiedKey> {
         CertifiedKey::from_der(
             vec![CertificateDer::from(CLIENT_CERT.to_vec())],
             PrivateKeyDer::Pkcs8(CLIENT_KEY),
-            &*dtls13_crypto::aws_lc_rs::provider(),
+            &*dtls13::crypto::aws_lc_rs::provider(),
         )
         .unwrap(),
     )
@@ -96,7 +97,7 @@ pub fn client_key() -> Arc<CertifiedKey> {
 
 pub fn acceptor(config: Arc<ServerConfig>) -> Acceptor {
     let keys = CookieKeys::with_secret(
-        dtls13_crypto::aws_lc_rs::provider(),
+        dtls13::crypto::aws_lc_rs::provider(),
         CookieConfig::default(),
         &CookieSecret::from_bytes([7; 32]),
         1,

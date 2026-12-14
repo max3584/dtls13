@@ -5,7 +5,7 @@
 #![no_main]
 
 use bumpalo::Bump;
-use dtls13_codec::*;
+use dtls13::codec::*;
 use libfuzzer_sys::fuzz_target;
 
 fn list<'b, T: Copy + Decode<'b>>(bump: &'b Bump, l: List<'b, T>) -> List<'b, T> {

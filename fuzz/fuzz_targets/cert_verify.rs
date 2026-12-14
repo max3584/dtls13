@@ -1,5 +1,5 @@
 //! Arbitrary client chains and CertificateVerify signatures into
-//! `WebPkiClientVerifier` with the test PKI of dtls13-cert as trust
+//! `WebPkiClientVerifier` with the test PKI of the cert tests as trust
 //! anchors. Input: a selector byte (scheme and version), then up to four
 //! certificates, each with a two-byte length (the first is the end
 //! entity), then the signature. Nothing may panic, a chain is accepted only
@@ -11,14 +11,14 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use dtls13_cert::pki_types::{CertificateDer, UnixTime};
-use dtls13_cert::{ClientCertVerifier, Side, WebPkiClientVerifier, tls13_signed_content};
-use dtls13_codec::{DtlsVersion, SignatureScheme};
+use dtls13::cert::pki_types::{CertificateDer, UnixTime};
+use dtls13::cert::{ClientCertVerifier, Side, WebPkiClientVerifier, tls13_signed_content};
+use dtls13::codec::{DtlsVersion, SignatureScheme};
 use libfuzzer_sys::fuzz_target;
 
 macro_rules! fixture {
     ($name:literal) => {
-        include_bytes!(concat!("../../crates/dtls13-cert/tests/fixtures/", $name))
+        include_bytes!(concat!("../../crates/dtls13/tests/cert/fixtures/", $name))
     };
 }
 
@@ -46,7 +46,7 @@ fn verifier() -> &'static WebPkiClientVerifier {
                 .iter()
                 .map(|r| CertificateDer::from(r.to_vec()))
                 .collect(),
-            dtls13_crypto::aws_lc_rs::provider(),
+            dtls13::crypto::aws_lc_rs::provider(),
         )
         .build()
         .unwrap()
@@ -94,7 +94,7 @@ fuzz_target!(|data: &[u8]| {
     {
         // (a forger who picks the public key can make an ECDSA signature
         // verify, so this is no forgery check) the scheme fits the key
-        let info = dtls13_cert::CertInfo::parse(ee).unwrap();
+        let info = dtls13::cert::CertInfo::parse(ee).unwrap();
         assert_eq!(info.key_type().signature_scheme(), Some(scheme));
     }
 });

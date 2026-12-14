@@ -5,9 +5,9 @@
 //! must give a server share and secret of the group's lengths.
 #![no_main]
 
-use dtls13_codec::{AlertDescription, NamedGroup, SignatureScheme};
-use dtls13_crypto::aws_lc_rs::PROVIDER;
-use dtls13_crypto::{CryptoProvider, KemAlgorithm, check_encapsulation_key};
+use dtls13::codec::{AlertDescription, NamedGroup, SignatureScheme};
+use dtls13::crypto::aws_lc_rs::PROVIDER;
+use dtls13::crypto::{CryptoProvider, KemAlgorithm, check_encapsulation_key};
 use libfuzzer_sys::fuzz_target;
 
 const GROUPS: [NamedGroup; 4] = [

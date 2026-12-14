@@ -15,7 +15,7 @@ mod handshake;
 use std::time::Instant;
 
 use handshake::{acceptor, client, config, peer};
-use dtls13_handshake::Accept;
+use dtls13::server::Accept;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
     let (datagram, may_connect) = match mode % 3 {
         0 => (rest.to_vec(), false),
         m => {
-            let mut c = client::TestClient::new(dtls13_crypto::aws_lc_rs::provider(), client::ClientConfig::new());
+            let mut c = client::TestClient::new(dtls13::crypto::aws_lc_rs::provider(), client::ClientConfig::new());
             let mut d = vec![0u8; 4096];
             let n = c.poll_transmit(now, &mut d).unwrap();
             d.truncate(n);
@@ -51,9 +51,9 @@ fuzz_target!(|data: &[u8]| {
     match a.accept(now, &peer(), &datagram, &mut out) {
         Accept::Reply(n) => {
             assert!(n <= 3 * datagram.len().max(1), "reply {n} for {}", datagram.len());
-            let recs: Vec<_> = dtls13_codec::records(&out[..n]).collect();
+            let recs: Vec<_> = dtls13::codec::records(&out[..n]).collect();
             assert_eq!(recs.len(), 1);
-            assert!(matches!(recs[0], Ok(dtls13_codec::RawRecord::Plaintext(_))));
+            assert!(matches!(recs[0], Ok(dtls13::codec::RawRecord::Plaintext(_))));
         }
         Accept::New { conn, .. } => {
             assert!(may_connect, "a connection without a cookie");

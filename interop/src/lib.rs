@@ -59,11 +59,11 @@ pub const HRR_RANDOM: [u8; 32] = [
 
 // ---------------------------------------------------------------- fixtures
 
-/// The bytes of a certificate fixture of dtls13-cert
-/// (`crates/dtls13-cert/tests/fixtures/`, made by its `generate.sh`).
+/// The bytes of a certificate fixture of the cert tests
+/// (`crates/dtls13/tests/cert/fixtures/`, made by its `generate.sh`).
 pub fn fixture(name: &str) -> Vec<u8> {
     let path = format!(
-        "{}/../crates/dtls13-cert/tests/fixtures/{name}",
+        "{}/../crates/dtls13/tests/cert/fixtures/{name}",
         env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))

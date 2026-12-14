@@ -7,7 +7,7 @@
 #[path = "common/record.rs"]
 mod fixture;
 
-use dtls13_record::{Discard, RecordError, SealOptions};
+use dtls13::record::{Discard, RecordError, SealOptions};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -68,7 +68,7 @@ fuzz_target!(|data: &[u8]| {
         for i in deliveries {
             let (rec, id, ct, payload) = &sealed[i];
             let mut d = rec.clone();
-            let mut cursor = dtls13_record::DatagramCursor::new();
+            let mut cursor = dtls13::record::DatagramCursor::new();
             let r = if v13 {
                 r13.open_next(&mut d, &mut cursor)
             } else {
