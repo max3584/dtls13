@@ -367,6 +367,43 @@ jobs:
           ./bin/client --help || true
           ./bin/server --help || true
 
+      - name: diagnostics (temporary)
+        continue-on-error: true
+        run: |
+          set -x
+          mkdir -p "$RUNNER_TEMP/pcap"
+          cargo build --locked -p dtls13 --features client --tests
+          sudo tcpdump -i lo -U -w "$RUNNER_TEMP/pcap/all.pcap" udp &
+          dump=$!
+          sleep 2
+          cd "$WOLFSSL_ROOT"
+          # wolfSSL with itself: its hybrid ClientHello (in fragments?)
+          ./bin/server -u -v 4 -p 23456 > "$RUNNER_TEMP/pcap/ww-server.txt" 2>&1 &
+          sleep 1
+          timeout 20 ./bin/client -u -v 4 -p 23456 --pqc X25519MLKEM768 > "$RUNNER_TEMP/pcap/ww-client.txt" 2>&1 || echo "client: $?"
+          sleep 1; kill %2 || true
+          cat "$RUNNER_TEMP/pcap/ww-server.txt" "$RUNNER_TEMP/pcap/ww-client.txt"
+          ./bin/server -u -v 4 -p 23457 > "$RUNNER_TEMP/pcap/ww2-server.txt" 2>&1 &
+          sleep 1
+          timeout 20 ./bin/client -u -v 4 -p 23457 > "$RUNNER_TEMP/pcap/ww2-client.txt" 2>&1 || echo "client: $?"
+          sleep 1; kill %3 || true
+          cat "$RUNNER_TEMP/pcap/ww2-server.txt" "$RUNNER_TEMP/pcap/ww2-client.txt"
+          cd "$GITHUB_WORKSPACE"
+          cargo test --locked -p dtls13 --features client --test handshake_wolfssl -- \
+            --ignored --test-threads 1 --nocapture --exact client_defaults client_hybrid_one_datagram 2>&1 | tail -40
+          DTLS13_WOLFSSL_EXTRA="-J n" cargo test --locked -p dtls13 --features client --test handshake_wolfssl -- \
+            --ignored --test-threads 1 --nocapture --exact client_defaults 2>&1 | tail -40
+          sleep 1
+          sudo kill "$dump"
+          sleep 1
+          sudo chmod -R a+r "$RUNNER_TEMP/pcap"
+
+      - name: upload the diagnostics
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wolfssl-pcap
+          path: ${{ runner.temp }}/pcap
+
       - name: wolfSSL's client against the server, and the client against wolfSSL's server
         run: |
           cargo test --locked -p dtls13 --features client --test handshake_wolfssl -- \

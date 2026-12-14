@@ -58,6 +58,14 @@ fn root() -> Option<String> {
     std::env::var("WOLFSSL_ROOT").ok()
 }
 
+/// `DTLS13_WOLFSSL_EXTRA="-J n"` adds arguments to the example program,
+/// for experiments.
+fn extra() -> Vec<String> {
+    std::env::var("DTLS13_WOLFSSL_EXTRA")
+        .map(|v| v.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
 fn debug() -> bool {
     std::env::var("DTLS13_DEBUG_DUMP").is_ok()
 }
@@ -150,6 +158,7 @@ fn serve(name: &str, case: ServerCase) {
         args.push("-I".into());
     }
     args.extend(case.wolfssl.iter().map(|s| s.to_string()));
+    args.extend(extra());
     let mut wolfssl = Process::spawn_in(&bin, &args, root().as_deref());
 
     server.until(
@@ -346,6 +355,7 @@ fn connect(name: &str, case: ClientCase) {
         args.push("-U".into());
     }
     args.extend(case.wolfssl.iter().map(|s| s.to_string()));
+    args.extend(extra());
     let mut wolfssl = Process::spawn_in(&bin, &args, root().as_deref());
     // the server binds its socket at once; our ClientHello is resent
     // until it is there anyway
@@ -430,6 +440,12 @@ client_cases! {
     // hybrid share, in two fragments at our MTU)
     client_hybrid: ClientCase {
         wolfssl: &["--pqc", "X25519MLKEM768"],
+        expect_group: Some(NamedGroup::X25519_MLKEM768),
+        ..CLIENT
+    };
+    // our hybrid ClientHello in one datagram (a 1500-byte path)
+    client_hybrid_one_datagram: ClientCase {
+        client: |b| b.with_mtu(1472),
         expect_group: Some(NamedGroup::X25519_MLKEM768),
         ..CLIENT
     };

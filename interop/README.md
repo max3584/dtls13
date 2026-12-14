@@ -64,3 +64,27 @@ networks (chosen and seeded random loss).
   any small MTU) never completes with webrtc-rs. webrtc-rs/rtc's
   `rtc-dtls` fixed it (1cc463d5a4, 2026-11-29); the `dtls` 0.17 line
   (branch `v0.17.x`) still has it. Not reported upstream yet.
+
+# Peers run as processes: wolfSSL and pion/dtls
+
+Two more peers are run as programs, both ways and in both versions, by
+the integration tests `crates/dtls13/tests/handshake/wolfssl.rs` and
+`pion.rs` of the `dtls13` crate (ignored by default; the jobs `wolfssl`
+and `pion` of `.github/workflows/interop.yml` run them). The harness
+(`crates/dtls13/tests/handshake/common/peer.rs`) runs our server or our
+client over UDP on the loopback and the peer as a process, and checks
+the handshake, what was negotiated on both sides, the data echo and
+close.
+
+## pion/dtls v4 (MIT, Go)
+
+`pion/` is a small Go program on pion/dtls v4.0.3 (`go.mod` and `go.sum`
+pin it and its dependencies): a client or a server that echoes records
+and prints what it negotiated. The job builds it in a `golang:alpine`
+container without cgo (a static binary) and runs
+
+```sh
+(cd interop/pion && CGO_ENABLED=0 go build -o /tmp/pion-peer .)
+PION_PEER=/tmp/pion-peer \
+    cargo test -p dtls13 --features client --test handshake_pion -- --ignored
+```
