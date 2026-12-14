@@ -2811,6 +2811,27 @@ impl Client13 {
     }
 
     fn on_message(&mut self, now: Instant, msg: Message, epoch: u64) -> Result<(), Error> {
+        // the type first, the body after: a message that comes out of
+        // order is unexpected whatever its body holds (RFC 8446 §4), and
+        // the body of a message the state cannot take is never parsed
+        let t = msg.msg_type;
+        let expected = match self.state {
+            State::WaitEncryptedExtensions => t == HandshakeType::ENCRYPTED_EXTENSIONS,
+            State::WaitCertificateOrRequest => {
+                t == HandshakeType::CERTIFICATE_REQUEST || t == HandshakeType::CERTIFICATE
+            }
+            State::WaitCertificate => t == HandshakeType::CERTIFICATE,
+            State::WaitCertificateVerify => t == HandshakeType::CERTIFICATE_VERIFY,
+            State::WaitFinished => t == HandshakeType::FINISHED,
+            State::Established => {
+                t == HandshakeType::KEY_UPDATE || t == HandshakeType::NEW_SESSION_TICKET
+            }
+            State::WaitServerHello => false,
+            State::Closed | State::Failed => return Ok(()),
+        };
+        if !expected {
+            return Err(Error::unexpected("unexpected handshake message"));
+        }
         let decoded = HandshakeMessage::decode(
             DtlsVersion::Dtls13,
             msg.msg_type,

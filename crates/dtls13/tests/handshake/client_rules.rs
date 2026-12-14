@@ -961,6 +961,30 @@ fn protected_records_that_are_not_allowed() {
 }
 
 #[test]
+fn an_unexpected_message_is_refused_before_its_body_is_parsed() {
+    // RFC 8446 §4: a message out of order ends with unexpected_message
+    // whatever its body holds (found on the server by state-machine
+    // learning, docs/DESIGN.md §9.6; the client checks the type first
+    // too). A ClientHello with a body that does not decode, where the
+    // client expects EncryptedExtensions:
+    for body in [&[0xffu8; 3][..], &[][..]] {
+        let mut r = Run::new(script());
+        let ch = r.hello();
+        let d = r.server.answer(&ch, &mut |_| {});
+        r.deliver(d[..1].to_vec());
+        r.server.message_seq = 1;
+        let rec = r
+            .server
+            .seal_message(EPOCH_HANDSHAKE, HandshakeType::CLIENT_HELLO, body);
+        r.deliver(vec![rec]);
+        assert_eq!(
+            r.client.failure().unwrap().alert(),
+            Some(AlertDescription::UNEXPECTED_MESSAGE)
+        );
+    }
+}
+
+#[test]
 fn a_message_after_finished_in_its_record() {
     let mut r = Run::new(script());
     let ch = r.hello();

@@ -104,11 +104,10 @@ fn messages_out_of_order_end_with_unexpected_message() {
     for (t, body) in cases {
         let (mut p, _) = waiting();
         send_message(&mut p, t, FIN_SEQ, body);
-        let alert = ended_with(&mut p);
-        assert!(
-            alert == AlertDescription::UNEXPECTED_MESSAGE
-                || alert == AlertDescription::DECODE_ERROR,
-            "{t:?}: {alert:?}"
+        assert_eq!(
+            ended_with(&mut p),
+            AlertDescription::UNEXPECTED_MESSAGE,
+            "{t:?}"
         );
     }
     // a protected ClientHello or ServerHello
@@ -117,14 +116,54 @@ fn messages_out_of_order_end_with_unexpected_message() {
         let (_, ch) = client_hello1(ClientConfig::new());
         let body = plain_handshake(&ch).unwrap().3;
         send_message(&mut p, t, FIN_SEQ, &body);
-        // a ClientHello body does not decode as a ServerHello
-        let alert = ended_with(&mut p);
-        assert!(
-            alert == AlertDescription::UNEXPECTED_MESSAGE
-                || alert == AlertDescription::DECODE_ERROR,
-            "{t:?}: {alert:?}"
+        // unexpected by its type: a ClientHello body that does not decode
+        // as a ServerHello changes nothing
+        assert_eq!(
+            ended_with(&mut p),
+            AlertDescription::UNEXPECTED_MESSAGE,
+            "{t:?}"
         );
     }
+}
+
+/// A DTLS ClientHello body offering TLS_AES_128_GCM_SHA256 with the
+/// cookie extension twice (RFC 8446 §4.2: "There MUST NOT be more than
+/// one extension of the same type in a given extension block").
+fn client_hello_with_two_cookies() -> Vec<u8> {
+    let mut b = vec![0xfe, 0xfd];
+    b.extend([7u8; 32]); // random
+    b.push(0); // legacy_session_id
+    b.push(0); // legacy_cookie
+    b.extend([0, 2, 0x13, 0x01]); // cipher_suites
+    b.extend([1, 0]); // legacy_compression_methods
+    let cookie = [0u8, 44, 0, 3, 0, 1, 0x55];
+    let ext = [cookie, cookie].concat();
+    b.extend((ext.len() as u16).to_be_bytes());
+    b.extend(ext);
+    b
+}
+
+#[test]
+fn an_unexpected_message_is_refused_before_its_body_is_parsed() {
+    // Found by state-machine learning (state-learning/, docs/DESIGN.md
+    // §9.6): TLS-Attacker's third ClientHello, sent under the handshake
+    // keys with its cookie extension twice, was answered with
+    // illegal_parameter, the alert of the body's decoding. The message is
+    // out of order whatever its body holds: RFC 8446 §4, "a peer which
+    // receives a handshake message in an unexpected order MUST abort the
+    // handshake with an "unexpected_message" alert".
+    let body = client_hello_with_two_cookies();
+    let bodies: [&[u8]; 3] = [&body, &body[..10], &[0xff; 3]];
+    for body in bodies {
+        let (mut p, _) = waiting();
+        send_message(&mut p, HandshakeType::CLIENT_HELLO, FIN_SEQ, body);
+        assert_eq!(ended_with(&mut p), AlertDescription::UNEXPECTED_MESSAGE);
+    }
+    // the expected type with a body that does not decode is still a
+    // decoding error (RFC 8446 §6.2)
+    let (mut p, _) = waiting();
+    send_message(&mut p, HandshakeType::FINISHED, FIN_SEQ, &[]);
+    assert_ne!(ended_with(&mut p), AlertDescription::UNEXPECTED_MESSAGE);
 }
 
 #[test]
