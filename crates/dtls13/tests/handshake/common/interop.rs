@@ -77,6 +77,16 @@ impl DeterministicProvider {
             groups: vec![hybrid, &DET_X25519, &DET_P256, &DET_P384],
         })
     }
+
+    /// Without ML-KEM, its randomness starting at `seed`: a run picked
+    /// by its seed (one that failed is replayed exactly).
+    pub fn seeded(seed: u64) -> Arc<Self> {
+        Arc::new(Self {
+            inner: provider(),
+            counter: Mutex::new(seed << 32),
+            groups: vec![&DET_X25519, &DET_P256, &DET_P384],
+        })
+    }
 }
 
 /// One ML-KEM encapsulation: SHA-256 of the encapsulation key, the

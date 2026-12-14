@@ -48,6 +48,28 @@ fn builder12() -> ClientConfigBuilder {
     real_builder().with_versions(&[DtlsVersion::Dtls12])
 }
 
+/// [`builder12`] with the randomness of `seed`
+/// ([`common::interop::DeterministicProvider::seeded`]).
+fn seeded_builder12(seed: u64) -> ClientConfigBuilder {
+    let provider = common::interop::DeterministicProvider::seeded(seed);
+    let roots = ["root-p256", "root-p384", "root-ed25519", "names-root"]
+        .iter()
+        .map(|r| cert(r))
+        .collect();
+    let verifier = dtls13::cert::WebPkiServerVerifier::builder(roots, provider.clone())
+        .build()
+        .unwrap();
+    ClientConfig::builder_with_provider(provider)
+        .with_server_cert_verifier(Arc::new(verifier))
+        .with_time_provider(Arc::new(FixedTime(NOW_UNIX)))
+        .with_groups(&[
+            NamedGroup::X25519,
+            NamedGroup::SECP256R1,
+            NamedGroup::SECP384R1,
+        ])
+        .with_versions(&[DtlsVersion::Dtls12])
+}
+
 fn config12() -> Arc<ClientConfig> {
     Arc::new(builder12().build().unwrap())
 }
@@ -1364,9 +1386,18 @@ thread_local! { static PRE: std::cell::RefCell<bool> = const { std::cell::RefCel
 /// server's that carries handshake messages, ahead of it, behind it, or
 /// (with `PRE`) before the whole flight.
 fn starve(mtu: usize, per: u8, ahead: bool) -> (bool, String) {
+    starve_seeded(mtu, per, ahead, None)
+}
+
+/// [`starve`] with the client's randomness from `seed` (its own without).
+fn starve_seeded(mtu: usize, per: u8, ahead: bool, seed: Option<u64>) -> (bool, String) {
+    let client = match seed {
+        Some(seed) => seeded_builder12(seed),
+        None => builder12(),
+    };
     let mut p = pair(
         server12("server-p256"),
-        Arc::new(builder12().with_mtu(mtu).build().unwrap()),
+        Arc::new(client.with_mtu(mtu).build().unwrap()),
         "localhost",
     );
     let start = p.now;
@@ -1528,4 +1559,189 @@ fn forged_server_hellos_do_not_hold_off_the_hello_verify_request() {
         Some(d)
     });
     assert!(p.client.complete(), "{}", p.client.describe());
+}
+
+#[test]
+fn forged_flights_ahead_of_the_server_s_do_not_starve_it_seeded() {
+    // the probe above with the client's randomness fixed: each of these
+    // seeds failed every time before (the probe failed about 1 run in 20,
+    // in CI too): the server's Certificate or ServerHelloDone gave way at
+    // random to its own messages behind the forged ones, its ServerHello
+    // to forged ones, and the sweeps missed the flight (the two tests
+    // below). The newest message of each slot stays now
+    let failed = [
+        (28, 24, false),
+        (49, 12, false),
+        (82, 12, true),
+        (86, 12, true),
+        (92, 12, false),
+        (120, 12, false),
+        (120, 12, true),
+        (192, 24, false),
+    ]
+    .into_iter()
+    .filter_map(|(seed, per, pre)| {
+        PRE.with(|x| *x.borrow_mut() = pre);
+        let (ok, st) = starve_seeded(1200, per, true, Some(seed));
+        (!ok).then(|| format!("seed {seed} per {per} pre {pre}: {st}"))
+    })
+    .collect::<Vec<_>>();
+    assert!(
+        failed.is_empty(),
+        "{} failed:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+#[test]
+fn the_server_s_flight_is_checked_once_all_of_it_came_again() {
+    // the server's flight with twelve forged ServerHellos and
+    // ServerKeyExchanges between its ServerHello and the rest (nothing
+    // pushed out): the newest-first pass of its ServerHelloDone spends its
+    // 8 signature checks on the forged ServerHellos. Its retransmission,
+    // untouched, swept at its ServerHello, the first copy, before the rest
+    // came again, and the copies behind it swept nothing within the
+    // acknowledgement delay: the flight waited for the next retransmission
+    // (3 s). The copies that complete a flight of copies sweep it now
+    let mut p = pair(server12("server-p256"), config12(), "localhost");
+    let start = p.now;
+    let mut first = true;
+    drive_tampered(&mut p, Duration::from_millis(2500), |_, d| {
+        let sh = hs_seqs(&d)
+            .into_iter()
+            .find(|(t, _)| *t == HandshakeType::SERVER_HELLO.0);
+        let Some((_, seq)) = sh.filter(|_| first) else {
+            return Some(d);
+        };
+        first = false;
+        let mut msgs: Vec<(HandshakeType, u16, Vec<u8>)> = Vec::new();
+        map_handshake(&d, |t, b| {
+            msgs.push((t, seq + msgs.len() as u16, b.clone()));
+        });
+        assert_eq!(
+            msgs[0].0,
+            HandshakeType::SERVER_HELLO,
+            "a whole flight in one datagram"
+        );
+        assert!(msgs.iter().any(|m| m.0 == HandshakeType::SERVER_HELLO_DONE));
+        let mut out = record(msgs[0].0, seq, &msgs[0].2);
+        for c in 1..=12u32 {
+            let mut f = msgs[0].2.clone();
+            rewrite_sh(&mut f, move |h, _| {
+                h.random[3..7].copy_from_slice(&c.to_be_bytes())
+            });
+            out.extend(record(HandshakeType::SERVER_HELLO, seq, &f));
+            let mut ske = vec![3, 0, 23, 65, 4];
+            ske.extend_from_slice(&[0x6b; 64]);
+            ske.extend_from_slice(&[4, 3, 0, 8]);
+            ske.extend_from_slice(&c.to_be_bytes());
+            ske.extend_from_slice(&[0; 4]);
+            out.extend(record(HandshakeType::SERVER_KEY_EXCHANGE, seq + 2, &ske));
+        }
+        for (t, s, b) in &msgs[1..] {
+            out.extend(record(*t, *s, b));
+        }
+        Some(out)
+    });
+    assert!(
+        p.client.complete(),
+        "after {:?}: {}",
+        p.now.duration_since(start),
+        p.client.describe()
+    );
+}
+
+#[test]
+fn a_new_message_tries_the_server_hello_that_came_again_first() {
+    // the server's flight without its ServerKeyExchange, then its
+    // retransmission with twelve forged ServerHellos behind its
+    // ServerHello and the ServerKeyExchange last: the pass of the new
+    // ServerKeyExchange went newest first and spent its 8 signature checks
+    // on the forged ServerHellos (and 64 flights at most would have been
+    // looked at), so the flight waited for the next retransmission (3 s).
+    // The ServerHellos that came again are tried first now
+    let mut p = pair(server12("server-p256"), config12(), "localhost");
+    let start = p.now;
+    let mut n = 0;
+    drive_tampered(&mut p, Duration::from_millis(2500), |_, d| {
+        let sh = hs_seqs(&d)
+            .into_iter()
+            .find(|(t, _)| *t == HandshakeType::SERVER_HELLO.0);
+        let Some((_, seq)) = sh.filter(|_| n < 2) else {
+            return Some(d);
+        };
+        n += 1;
+        let mut msgs: Vec<(HandshakeType, u16, Vec<u8>)> = Vec::new();
+        map_handshake(&d, |t, b| {
+            msgs.push((t, seq + msgs.len() as u16, b.clone()));
+        });
+        assert_eq!(
+            msgs[0].0,
+            HandshakeType::SERVER_HELLO,
+            "a whole flight in one datagram"
+        );
+        let is_ske = |m: &(HandshakeType, u16, Vec<u8>)| m.0 == HandshakeType::SERVER_KEY_EXCHANGE;
+        let mut out = record(msgs[0].0, seq, &msgs[0].2);
+        if n == 2 {
+            for c in 1..=12u32 {
+                let mut f = msgs[0].2.clone();
+                rewrite_sh(&mut f, move |h, _| {
+                    h.random[3..7].copy_from_slice(&c.to_be_bytes())
+                });
+                out.extend(record(HandshakeType::SERVER_HELLO, seq, &f));
+            }
+        }
+        for (t, s, b) in msgs[1..].iter().filter(|m| !is_ske(m)) {
+            out.extend(record(*t, *s, b));
+        }
+        if n == 2 {
+            for (t, s, b) in msgs.iter().filter(|m| is_ske(m)) {
+                out.extend(record(*t, *s, b));
+            }
+        }
+        Some(out)
+    });
+    assert!(
+        p.client.complete(),
+        "after {:?}: {}",
+        p.now.duration_since(start),
+        p.client.describe()
+    );
+}
+
+#[test]
+#[ignore = "a probe: STARVE_SEEDS=n (from STARVE_SEED0) runs every case with n seeds"]
+fn forged_flights_probe_by_seed() {
+    let var = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let (from, n) = (var("STARVE_SEED0", 0), var("STARVE_SEEDS", 100));
+    let mut failed = Vec::new();
+    for seed in from..from + n {
+        for mtu in [300usize, 1200] {
+            for per in [3u8, 6, 12, 24, 40] {
+                for ahead in [true, false] {
+                    for pre in [false, true] {
+                        PRE.with(|x| *x.borrow_mut() = pre);
+                        let (ok, st) = starve_seeded(mtu, per, ahead, Some(seed));
+                        if !ok {
+                            failed.push(format!(
+                                "seed {seed} mtu {mtu} per {per} ahead {ahead} pre {pre}: {st}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} failed:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
 }
