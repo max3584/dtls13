@@ -4955,9 +4955,10 @@ client's DTLS 1.2 alphabet therefore has no HelloVerifyRequest; the unit
 tests (tests/handshake/client12.rs) and the interop tests against
 OpenSSL, wolfSSL and pion cover it.
 
-**Results** (December 2026; two workflow runs per configuration learned
-the same machines, up to the names of states; no non-determinism on the
-runners):
+**Results** (December 2026; at least two workflow runs per
+configuration learned the same machines, up to the names of states; no
+non-determinism on the runners; DTLS 1.2 times are of single-threaded
+runs for the server, four threads for the client):
 
 | configuration | states | tests | hours |
 | --- | --- | --- | --- |
@@ -4969,8 +4970,8 @@ runners):
 | server, DTLS 1.2, required client certificate | 18 | 5990 | 5.3 |
 | client, DTLS 1.3, with a client certificate | 16 | 10679 | 3.4 |
 | client, DTLS 1.3, without | 16 | 10679 | 3.4 |
-| client, DTLS 1.2, with a client certificate | CLIENT12_CERT |
-| client, DTLS 1.2, without | CLIENT12_NOCERT |
+| client, DTLS 1.2, with a client certificate (no HelloVerifyRequest) | 10 | 14364 | 0.6 |
+| client, DTLS 1.2, without (no HelloVerifyRequest) | 10 | 14364 | 0.6 |
 
 In every model application data is echoed only after the peer's
 Finished, on the handshake paths only (`models.py summary` lists them:
