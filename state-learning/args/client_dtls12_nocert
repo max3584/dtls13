@@ -24,9 +24,11 @@ ${sl}/alphabets/client_dtls12.xml
 -output
 ${out}/client_dtls12_nocert
 # a full handshake first (state-learning/tests/): the paths with several
-# silent inputs in a row are too deep for random tests to find
+# silent inputs in a row are too deep for random tests to find. No Wp
+# method in DTLS 1.2: with its longer handshakes it does not finish within
+# the 6 hours a GitHub job may take (docs/DESIGN.md §9.6)
 -equivalenceAlgorithms
-SAMPLED_TESTS,RANDOM_WP_METHOD,WP_METHOD
+SAMPLED_TESTS,RANDOM_WP_METHOD
 -testFile
 ${sl}/tests/client_dtls12
 -equivalenceQueryBound

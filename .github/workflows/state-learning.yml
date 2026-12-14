@@ -140,7 +140,8 @@ jobs:
   learn:
     needs: [dtls-fuzzer, sut]
     runs-on: ubuntu-24.04
-    timeout-minutes: 330
+    # GitHub's limit for a job is 6 hours
+    timeout-minutes: 355
     strategy:
       fail-fast: false
       matrix:
@@ -176,11 +177,10 @@ jobs:
           CONFIG: ${{ matrix.config }}
         run: |
           chmod +x "$RUNNER_TEMP/sut/learning_sut"
-          # stops after 5 hours with the last hypothesis (no
-          # learnedModel.dot then: the next steps fail)
+          # stops after 5 h 30 min with the last hypothesis
           java -jar "$RUNNER_TEMP/tool/dtls-fuzzer.jar" "@state-learning/args/$CONFIG" \
             -Dsut="$RUNNER_TEMP/sut/learning_sut" -Dsl="$PWD/state-learning" \
-            -Dport=20000 -Dout="$PWD/output" -timeLimit PT5H -quiet
+            -Dport=20000 -Dout="$PWD/output" -timeLimit PT5H30M -quiet
           ls "output/$CONFIG"
           cat "output/$CONFIG/statistics.txt" || true
           if [ -s "output/$CONFIG/nondet.log" ]; then
@@ -191,7 +191,12 @@ jobs:
             echo "::error::learning stopped: $(cat "output/$CONFIG/error.msg")"
             exit 1
           fi
-          test -f "output/$CONFIG/learnedModel.dot"
+          # at the time limit DTLS-Fuzzer writes its last hypothesis as
+          # learnedModel.dot too: only a finished run counts
+          if ! grep -q "^Learning finished: true" "output/$CONFIG/statistics.txt"; then
+            echo "::error::learning did not finish: $(grep -m1 '^Reason' "output/$CONFIG/statistics.txt")"
+            exit 1
+          fi
       - name: Check the properties
         env:
           CONFIG: ${{ matrix.config }}
