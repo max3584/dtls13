@@ -16,8 +16,8 @@ mod handshake;
 use std::time::{Duration, Instant};
 
 use handshake::{acceptor, client, config, peer};
-use dtls13_codec::ContentType;
-use dtls13_handshake::Accept;
+use dtls13::codec::ContentType;
+use dtls13::server::Accept;
 use libfuzzer_sys::fuzz_target;
 
 const MTU: usize = 600;
@@ -25,7 +25,7 @@ const MTU: usize = 600;
 fuzz_target!(|data: &[u8]| {
     let mut now = Instant::now();
     let mut a = acceptor(config(MTU));
-    let mut c = client::TestClient::new(dtls13_crypto::aws_lc_rs::provider(), client::ClientConfig::new());
+    let mut c = client::TestClient::new(dtls13::crypto::aws_lc_rs::provider(), client::ClientConfig::new());
     let mut out = vec![0u8; 4096];
     let mut d = vec![0u8; 4096];
     let n = c.poll_transmit(now, &mut d).unwrap();

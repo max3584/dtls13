@@ -65,42 +65,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "dtls13-cert"
-version = "0.0.0"
-dependencies = [
- "dtls13-codec",
- "dtls13-crypto",
- "rustls-pki-types",
- "rustls-webpki",
-]
-
-[[package]]
-name = "dtls13-codec"
-version = "0.0.0"
-
-[[package]]
-name = "dtls13-cookie"
-version = "0.0.0"
-dependencies = [
- "dtls13-codec",
- "dtls13-crypto",
- "zeroize",
-]
-
-[[package]]
-name = "dtls13-crypto"
+name = "dtls13"
 version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
- "dtls13-codec",
+ "rustls-pki-types",
+ "rustls-webpki",
  "zeroize",
-]
-
-[[package]]
-name = "dtls13-fragment"
-version = "0.0.0"
-dependencies = [
- "dtls13-codec",
 ]
 
 [[package]]
@@ -109,46 +80,8 @@ version = "0.0.0"
 dependencies = [
  "aws-lc-rs",
  "bumpalo",
- "dtls13-cert",
- "dtls13-codec",
- "dtls13-cookie",
- "dtls13-crypto",
- "dtls13-fragment",
- "dtls13-handshake",
- "dtls13-keys",
- "dtls13-record",
+ "dtls13",
  "libfuzzer-sys",
-]
-
-[[package]]
-name = "dtls13-handshake"
-version = "0.0.0"
-dependencies = [
- "dtls13-cert",
- "dtls13-codec",
- "dtls13-cookie",
- "dtls13-crypto",
- "dtls13-fragment",
- "dtls13-keys",
- "dtls13-record",
-]
-
-[[package]]
-name = "dtls13-keys"
-version = "0.0.0"
-dependencies = [
- "dtls13-codec",
- "dtls13-crypto",
- "zeroize",
-]
-
-[[package]]
-name = "dtls13-record"
-version = "0.0.0"
-dependencies = [
- "dtls13-codec",
- "dtls13-crypto",
- "dtls13-keys",
 ]
 
 [[package]]

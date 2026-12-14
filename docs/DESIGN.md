@@ -141,7 +141,38 @@ SecP256r1Kyber768Draft00 (25498) are not supported (RFC 10024 §7.4).
 
 ## 3. Crate layout
 
+**Since M14 one crate.** The owner decided on 2026-12-13 (§11) to publish
+one crate, `dtls13`, with the parts below as its modules, instead of a family
+of crates. The sections keep the names the parts had as crates
+(`dtls13-codec` and so on), because the history of each part (its "As
+implemented" notes) refers to them; read `dtls13-<part>` as the module
+`dtls13::<part>` (`dtls13-handshake` is the private module `handshake`,
+public as `dtls13::server` and `dtls13::client`). §3.1 and §3.3 describe the
+layout as it is now, §3.13 "As implemented (M14)" what changed.
+
 ### 3.1 Names and publishing
+
+**One published crate (M14).** `dtls13` is the only crate that is
+published to crates.io, as an ordinary dependency for any project; its name
+is final. Nothing is published yet. The parts of the protocol are public
+modules of it, chosen with cargo features (§3.13). `dtls13-sim` stays a
+workspace crate for the tests and is not published; `interop/` and `fuzz/`
+are workspaces of their own and are not published either.
+
+| Module | Responsibility | Was the crate |
+|---|---|---|
+| `dtls13::codec` | Wire formats: records, handshake messages, extensions | `dtls13-codec` |
+| `dtls13::crypto` | The crypto provider traits; the aws-lc-rs provider | `dtls13-crypto` |
+| `dtls13::record` | Record protection, epochs, sequence numbers, replay window, AEAD limits | `dtls13-record` |
+| `dtls13::fragment` | Handshake fragmentation, reassembly, flights, retransmission timer, ACK bookkeeping | `dtls13-fragment` |
+| `dtls13::cookie` | Stateless cookies | `dtls13-cookie` |
+| `dtls13::keys` | TLS 1.3 key schedule (with the DTLS label prefix), DTLS 1.2 PRF, transcript hash | `dtls13-keys` |
+| `dtls13::cert` | Certificate selection and verification traits; webpki verifier | `dtls13-cert` |
+| `dtls13::server`, `dtls13::client` | Sans-I/O state machines, the stateless acceptor, connections (the private module `handshake`) | `dtls13-handshake` |
+
+The rest of this section, up to the end of the table, is the plan of
+2026-12-09 for a family of crates, kept for the record; superseded by the
+decision of 2026-12-13 (§11).
 
 All crates are meant to be published to crates.io and used as ordinary
 dependencies by any project. Nothing is published yet.
@@ -189,6 +220,27 @@ the prefix is the project name, not a version limit.
   over to the server state machine (see §4).
 
 ### 3.3 Dependency graph
+
+**Since M14** the graph is between the modules of `dtls13` (each module
+uses only the modules below it; `crate::<module>` paths, no cycles):
+
+```
+server, client ─> handshake (private; built with `server` or `client`)
+handshake ──────> codec, crypto, record, fragment, cookie, keys, cert
+record ─────────> codec, crypto, keys
+keys ───────────> codec, crypto
+cert ───────────> codec, crypto       (+ optional rustls-webpki, feature `webpki`)
+cookie ─────────> codec, crypto
+fragment ───────> codec
+crypto ─────────> codec               (+ optional aws-lc-rs, feature `aws-lc-rs`)
+codec ──────────> (nothing)
+```
+
+`dtls13-sim` depends on nothing and is a dev-dependency of `dtls13`. The
+levels and the longest path below are the same as before, without the
+facade. External dependencies: `zeroize`, `rustls-pki-types`, and
+optionally `aws-lc-rs` and `rustls-webpki`. The graph of crates as it was
+until M13:
 
 Arrows point from a crate to the workspace crates it depends on.
 
@@ -529,7 +581,7 @@ of scope for this project at first, but the traits must not assume aws-lc-rs.
   ECDHE groups (aws-lc-rs's `agreement::PrivateKey` is reusable) and the
   hybrid group.
 - The conformance suite is the module `conformance` behind the feature of
-  the same name, with the vector files in `crates/dtls13-crypto/vectors/`
+  the same name, with the vector files in `crates/dtls13/vectors/crypto/`
   (each set with its source and licence).
 
 ### 3.7 `dtls13-record`
@@ -2810,6 +2862,51 @@ interop results are in §9.5.
   without its default features and with each feature alone, the facade
   with all eight combinations (clippy with all targets, doctests, docs),
   and the docs of the workspace without default features.
+
+**As implemented (M14): one crate.** The owner decided on 2026-12-13 to
+publish one crate (§11), so the eight library crates became modules of
+`dtls13` (`git mv`, so the history of each file follows):
+
+- **Paths stay.** `dtls13::codec`, `crypto`, `keys`, `record`,
+  `fragment`, `cookie` and `cert` are the modules the re-exports used to
+  name, with the same items (`dtls13::cert::pki_types` included);
+  `dtls13::server` is still all of the handshake (`pub use
+  crate::handshake::*`) plus the cookie and certificate types, and
+  `dtls13::client` the same selection as before (with `client::danger`);
+  `Error`, `Event` and `ServerConfig` are at the root as before. What was
+  `dtls13_codec::X` for a user of a part alone is now `dtls13::codec::X`.
+- **Features.** The six of the facade keep their meaning. The features of
+  the former crates become features of `dtls13` with the same names and
+  effect: `conformance` (was `dtls13-crypto`'s, the provider conformance
+  suite `dtls13::crypto::conformance`), `dangerous-keylog` and
+  `tls13-prefix` (were `dtls13-keys`'s). `aws-lc-rs` and `webpki` turn on
+  the optional dependencies directly. The protocol modules are always
+  built; the handshake module only with `server` or `client` (with
+  `client` alone, the server's part of it is built but not reachable).
+- **Tests.** `tests/<module>/<name>.rs` is the integration test
+  `<module>_<name>` (for example `handshake_openssl`), with its helpers in
+  `tests/<module>/common/` and its vectors in `tests/<module>/vectors/`
+  (the certificate fixtures in `tests/cert/fixtures/`); the crypto
+  conformance vectors moved to `crates/dtls13/vectors/crypto/`. Each test
+  names the features its former crate's dev-dependencies turned on
+  (`aws-lc-rs`; `dangerous-keylog` and `tls13-prefix` for the record
+  tests; `server`, `client`, `aws-lc-rs` and `webpki` for the handshake
+  tests), and the few unit-test modules that use the aws-lc-rs provider
+  or secret injection are gated on those features. With all features the
+  same 965 tests pass as before (69 ignored, the interop cases), now in
+  one crate.
+- **Within one crate** `#[non_exhaustive]` no longer applies between the
+  parts, so two `match` arms that only covered future variants of
+  `fragment::Push` were removed (they were unreachable; the compiler now
+  checks the match is complete). The submodule `keys::keys` became
+  `keys::traffic_keys` (clippy's `module_inception`). No `pub` item
+  changed visibility: every part was designed to be used alone and its
+  public items are its documented API.
+- **CI.** The `features` job checks the library without default features
+  and with each of its nine features alone, all sixty-four combinations of
+  the six main features (clippy with all targets, doctests, docs), and
+  the tests without `mlkem` and without `dtls12`. The changelogs of the
+  crates are merged into `crates/dtls13/CHANGELOG.md`.
 ---
 
 ## 4. The sans-I/O API
@@ -3915,15 +4012,14 @@ RFC 8446 §4.1.2, §4.4.1 (fetched 2026-12-10).
 
 ## 8. Library hygiene
 
-- **Publishing.** Every crate in §3.1 marked "yes" is published under the
-  `dtls13-` prefix. Until the first release, `publish = false` guards against
-  accidents. Path dependencies between crates also carry a version so they can
-  be published.
+- **Publishing.** One crate, `dtls13`, is published (§3.1; decided on
+  2026-12-13, §11). Until the first release, `publish = false` guards
+  against accidents. `dtls13-sim`, `interop/` and `fuzz/` are never
+  published.
 - **Semver.** 0.x until the server and client APIs have been used by rproxy and
   one other user. In 0.x, a breaking change bumps the minor version and
-  anything else bumps the patch. All crates are released together with the
-  same version number (lockstep), so users of the facade never mix versions
-  (Q3). After 1.0, normal semver; `#[non_exhaustive]` on public enums and
+  anything else bumps the patch. With one published crate there is one
+  version (Q3, lockstep between crates, is moot since M14). After 1.0, normal semver; `#[non_exhaustive]` on public enums and
   config structs keeps additions non-breaking.
 - **MSRV: Rust 1.88** (`rust-version` in the workspace, edition 2024). Edition
   2024 and rustls-webpki 0.103 need 1.85; 1.88 adds let-chains, which keep the
@@ -3937,7 +4033,7 @@ RFC 8446 §4.1.2, §4.4.1 (fetched 2026-12-10).
   (latest stable for fmt, clippy, test and doc; the MSRV for `msrv`). The cost
   is that a new stable clippy can fail CI on unchanged code; those lints are
   fixed when they appear.
-- **Lints.** `#![forbid(unsafe_code)]` in every crate (no exception is
+- **Lints.** `#![forbid(unsafe_code)]` in every crate and module (no exception is
   expected; the provider crate's FFI lives inside aws-lc-rs).
   `#![deny(missing_docs)]` for public items. Clippy with `-D warnings` in CI.
 - **docs.rs.** `[package.metadata.docs.rs] all-features = true`,
@@ -3950,7 +4046,9 @@ RFC 8446 §4.1.2, §4.4.1 (fetched 2026-12-10).
 - **No rproxy types** anywhere. rproxy is a user like any other.
 - **Examples** under `crates/dtls13/examples/`: `echo_server.rs` (std
   `UdpSocket` loop), later `echo_client.rs`.
-- **Changelog.** Each published crate has a `CHANGELOG.md` in the Keep a
+- **Changelog.** The published crate has a `CHANGELOG.md`
+  (`crates/dtls13/CHANGELOG.md`; the changelogs of the former crates were
+  merged into it in M14) in the Keep a
   Changelog format, with an "Unreleased" section updated in the same pull
   request as the change (added, changed, fixed, security). Releases move
   "Unreleased" under the version and date.
@@ -3961,7 +4059,7 @@ RFC 8446 §4.1.2, §4.4.1 (fetched 2026-12-10).
 
 The owner allows thick test coverage. The plan below is deliberately broad.
 
-### 9.1 Per crate
+### 9.1 Per module (per crate until M14)
 
 **dtls13-codec**
 
@@ -4030,7 +4128,7 @@ The owner allows thick test coverage. The plan below is deliberately broad.
   layers; a deterministic simulation (loss, duplication, reordering,
   forgeries, very late copies, KeyUpdates and grace periods) over about
   18,000 records; the negative cases of §9.4 for records. Details in
-  `crates/dtls13-record/tests/README.md`.
+  `crates/dtls13/tests/record/README.md`.
 
 **dtls13-fragment**
 
@@ -4062,7 +4160,7 @@ The owner allows thick test coverage. The plan below is deliberately broad.
   fragment probe and the other unprotected-fragment rules as regression
   tests, a property test mixing forged unprotected fragments into
   genuine protected ones, DTLS 1.2 flights sent whole, RTT samples for
-  flights over the cap. Details in `crates/dtls13-fragment/tests/README.md`.
+  flights over the cap. Details in `crates/dtls13/tests/fragment/README.md`.
 
 **dtls13-cookie**
 
@@ -4111,7 +4209,7 @@ The owner allows thick test coverage. The plan below is deliberately broad.
   block, Finished and exporters against Python and `openssl kdf
   TLS1-PRF`. The OpenSSL 4.1 handshakes came in M9 as the replayed
   recordings of `dtls13-handshake` (§9.5). Details in
-  `crates/dtls13-keys/tests/vectors/README.md`.
+  `crates/dtls13/tests/keys/vectors/README.md`.
 - Transcript: DTLS 1.3 transcript equals the TLS 1.3 transcript of the same
   messages (headers stripped); DTLS 1.2 transcript includes the DTLS fields as
   if unfragmented (RFC 6347 §4.2.6), whatever the actual fragmentation.
@@ -4329,7 +4427,7 @@ builds OpenSSL 4.1.1 from `openssl-4.1.1.tar.gz` of the GitHub release
 **Recorded-handshake vectors.** Each live case writes a recording of the
 server side (every call on the acceptor and the connection with its time,
 every datagram out, the data and events); the 22 recordings are in
-`crates/dtls13-handshake/tests/vectors/openssl/` and `tests/recorded.rs`
+`crates/dtls13/tests/handshake/vectors/openssl/` and `tests/recorded.rs`
 replays them on every `cargo test`, comparing every datagram the server
 sends byte for byte. The server is made deterministic by the test harness,
 not by the library: a test provider with fixed ECDHE server keys and a
@@ -4571,7 +4669,8 @@ support of these tools to verify before use.
 
 ### 9.7 Coverage
 
-`cargo llvm-cov` in CI reports line and branch coverage per crate. Goals: 90%
+`cargo llvm-cov` in CI reports line and branch coverage per module
+(`crates/dtls13/src/<module>/`; per crate until M14). Goals: 90%
 lines for codec, record, fragment, cookie and keys; 85% for handshake and cert.
 Reported from the first crate, enforced (as a failing check) once two crates
 exist, so the threshold does not block early scaffolding.
@@ -4625,7 +4724,9 @@ Each step is one pull request (or a few small ones), with its tests.
     rproxy's upstream DTLS. (DTLS 1.3 and DTLS 1.2 done: §3.12, "As
     implemented (M13)"; §3.11; §9.5.)
 14. **M14 hardening.** Coverage threshold, long fuzzing, wolfSSL interop,
-    state-machine learning tools, first crates.io release.
+    state-machine learning tools, first crates.io release. (Progress: the
+    library is one crate, `dtls13`, with the former crates as modules,
+    before the first release: §3.13, "As implemented (M14)"; §11.)
 15. **Later.** Connection IDs; SecP256r1MLKEM768 and SecP384r1MLKEM1024;
     `dtls13-tokio`; resumption if needed.
 
@@ -4651,7 +4752,8 @@ draft).
   amplification defence, and rproxy has no case where it can be skipped.
 - **Q2. Default limits: as proposed** (ClientHello 8 KiB, client Certificate
   16 KiB, handshake deadline 30 s, timer cap 60 s). rproxy can override them.
-- **Q3. Versioning: lockstep** for all crates.
+- **Q3. Versioning: lockstep** for all crates. (Moot since 2026-12-13: one
+  crate is published, see below.)
 - **Q4. Crypto traits: our own small `CryptoProvider`**, shaped for what DTLS
   needs, not rustls's.
 - **Q5. MSRV: 1.88.**
@@ -4666,6 +4768,20 @@ draft).
 - **Q11. Interop builds: yes.** CI may build OpenSSL 4.1 and wolfSSL from
   source tarballs (hash-pinned, cached). wolfSSL is run only, never read.
 - **Q12. `dtls13-sim`: published**, so users can test their own integrations.
+  (Superseded on 2026-12-13: only `dtls13` is published, see below;
+  `dtls13-sim` stays a workspace crate for the tests.)
+
+Decided by the owner on 2026-12-13.
+
+- **One published crate, `dtls13`, with modules.** Before the first
+  crates.io release (0.1.0), the eight library crates (`dtls13-codec`,
+  `-crypto`, `-keys`, `-record`, `-fragment`, `-cookie`, `-cert`,
+  `-handshake`) are merged into `dtls13` as modules; only `dtls13` will
+  ever be published, and its name is final. This supersedes the family of
+  crates of §3.1 (the `dtls13-` prefix for every crate) and makes Q3
+  (lockstep versioning) moot. The public paths (`dtls13::codec::...`,
+  `dtls13::server::...` and so on) are the ones the facade had, and the
+  features keep their meaning (§3.13, "As implemented (M14)").
 
 ---
 

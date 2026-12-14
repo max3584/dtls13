@@ -1,4 +1,4 @@
-# Fuzz targets for the dtls13 crates (cargo-fuzz). This is its own workspace:
+# Fuzz targets for the dtls13 crate (cargo-fuzz). This is its own workspace:
 # cargo-fuzz needs a nightly toolchain, separate from the MSRV.
 #
 #   cargo +nightly fuzz run codec_records
@@ -16,14 +16,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 # arena for the rebuilt item slices in codec_rebuild
 bumpalo = "3"
-dtls13-codec = { path = "../crates/dtls13-codec" }
-dtls13-crypto = { path = "../crates/dtls13-crypto" }
-dtls13-keys = { path = "../crates/dtls13-keys" }
-dtls13-record = { path = "../crates/dtls13-record" }
-dtls13-fragment = { path = "../crates/dtls13-fragment" }
-dtls13-cookie = { path = "../crates/dtls13-cookie" }
-dtls13-cert = { path = "../crates/dtls13-cert" }
-dtls13-handshake = { path = "../crates/dtls13-handshake" }
+# the library with its default features (server, aws-lc-rs, webpki, mlkem,
+# dtls12) and the client
+dtls13 = { path = "../crates/dtls13", features = ["client"] }
 # to compare with AWS-LC's own ML-KEM key check directly
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 

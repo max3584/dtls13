@@ -1,10 +1,11 @@
 # Interop tests against Rust DTLS peers
 
-The dtls13 server (the facade, default features) against the DTLS 1.2
+The dtls13 server (the `dtls13` crate, default features) against the DTLS 1.2
 clients of two Rust implementations (docs/DESIGN.md §9.5, "As done in
 M11"), and the dtls13 client (M13) against their servers: dimpl's DTLS
 1.3, DTLS 1.2 and either-version servers and webrtc-rs's DTLS 1.2 server
-(§9.5, "As done in M13"). OpenSSL's cases are in `crates/dtls13-handshake/tests/openssl.rs` and `openssl_client.rs`.
+(§9.5, "As done in M13"). OpenSSL's cases are in
+`crates/dtls13/tests/handshake/openssl.rs` and `openssl_client.rs`.
 
 This is a workspace of its own, excluded from the main one: dimpl 0.9
 needs Rust 1.89, above the library's MSRV (1.88), and the peers'

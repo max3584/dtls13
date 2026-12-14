@@ -39,7 +39,7 @@ allow = [
     "BSD-3-Clause",
     # Functionally the same terms as MIT (keep the notice). aws-lc-rs and
     # aws-lc-sys (BoringSSL-derived code), rustls-webpki and untrusted
-    # (dtls13-cert).
+    # (`dtls13::cert`, feature `webpki`).
     "ISC",
     "MIT",
     "Unicode-3.0",

@@ -29,8 +29,8 @@ mod handshake;
 
 use std::time::{Duration, Instant};
 
-use dtls13_codec::{ContentType, Encode, HandshakeFragment, HandshakeType};
-use dtls13_handshake::{Accept, Event};
+use dtls13::codec::{ContentType, Encode, HandshakeFragment, HandshakeType};
+use dtls13::server::{Accept, Event};
 use handshake::{acceptor, auth_config, client12, client_key, config, peer};
 use libfuzzer_sys::fuzz_target;
 
@@ -47,7 +47,7 @@ fuzz_target!(|data: &[u8]| {
     if auth {
         cc.client_cert = Some(client_key());
     }
-    let mut c = client12::TestClient12::new(dtls13_crypto::aws_lc_rs::provider(), cc);
+    let mut c = client12::TestClient12::new(dtls13::crypto::aws_lc_rs::provider(), cc);
     let mut out = vec![0u8; 4096];
     let mut d = vec![0u8; 4096];
     let n = c.poll_transmit(now, &mut d).unwrap();
@@ -99,7 +99,7 @@ fuzz_target!(|data: &[u8]| {
                         let end = (at + 13 + len).min(m);
                         let rec = &d[at..end];
                         if rec[0] == 22 && rec[3..5] == [0, 0] {
-                            for f in dtls13_codec::handshake_fragments(&rec[13..]).flatten() {
+                            for f in dtls13::codec::handshake_fragments(&rec[13..]).flatten() {
                                 rewrapped += 1;
                                 let f = f.encode_to_vec().unwrap();
                                 pieces.push(client12::forged_plaintext(

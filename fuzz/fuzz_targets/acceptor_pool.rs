@@ -28,9 +28,9 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use dtls13_codec::{ContentType, HandshakeFragment, HandshakeType, NamedGroup};
-use dtls13_cookie::ClientAddress;
-use dtls13_handshake::{Accept, ENTRY_OVERHEAD, PoolConfig};
+use dtls13::codec::{ContentType, HandshakeFragment, HandshakeType, NamedGroup};
+use dtls13::cookie::ClientAddress;
+use dtls13::server::{Accept, ENTRY_OVERHEAD, PoolConfig};
 use handshake::{acceptor, client, config};
 use libfuzzer_sys::fuzz_target;
 
@@ -50,7 +50,7 @@ fn genuine() -> &'static [(u16, Vec<u8>); 2] {
         cfg.mtu = 16000;
         cfg.groups.insert(0, NamedGroup::X25519_MLKEM768);
         cfg.key_shares = vec![NamedGroup::X25519_MLKEM768, NamedGroup::X25519];
-        let mut c = client::TestClient::new(dtls13_crypto::aws_lc_rs::provider(), cfg);
+        let mut c = client::TestClient::new(dtls13::crypto::aws_lc_rs::provider(), cfg);
         let mut d = vec![0u8; 16384];
         let n = c.poll_transmit(now, &mut d).unwrap();
         let ch1 = body(&d[..n]);
@@ -67,10 +67,10 @@ fn genuine() -> &'static [(u16, Vec<u8>); 2] {
 }
 
 fn body(d: &[u8]) -> (u16, Vec<u8>) {
-    let Some(Ok(dtls13_codec::RawRecord::Plaintext(r))) = dtls13_codec::records(d).next() else {
+    let Some(Ok(dtls13::codec::RawRecord::Plaintext(r))) = dtls13::codec::records(d).next() else {
         panic!()
     };
-    let f = dtls13_codec::handshake_fragments(r.fragment)
+    let f = dtls13::codec::handshake_fragments(r.fragment)
         .next()
         .unwrap()
         .unwrap();
@@ -85,7 +85,7 @@ fn datagram(seq: u64, message_seq: u16, length: usize, offset: usize, bytes: &[u
         fragment_offset: offset as u32,
         fragment: bytes,
     };
-    let f = dtls13_codec::Encode::encode_to_vec(&f).unwrap();
+    let f = dtls13::codec::Encode::encode_to_vec(&f).unwrap();
     let mut out = vec![0u8; f.len() + 13];
     let n = client::plaintext(ContentType::HANDSHAKE, seq, &f, &mut out);
     out.truncate(n);
@@ -165,16 +165,16 @@ fuzz_target!(|data: &[u8]| {
                 let r = replied.entry(who).or_default();
                 *r += m;
                 assert!(*r <= 3 * sent[&who], "replies {r} for {}", sent[&who]);
-                let recs: Vec<_> = dtls13_codec::records(&out[..m]).collect();
+                let recs: Vec<_> = dtls13::codec::records(&out[..m]).collect();
                 assert_eq!(recs.len(), 1);
-                assert!(matches!(recs[0], Ok(dtls13_codec::RawRecord::Plaintext(_))));
+                assert!(matches!(recs[0], Ok(dtls13::codec::RawRecord::Plaintext(_))));
             }
             Accept::PendingAck(m) => {
                 let r = replied.entry(who).or_default();
                 *r += m;
                 assert!(*r <= 3 * sent[&who], "replies {r} for {}", sent[&who]);
                 assert!(m <= sent[&who], "an ACK of {m} for {}", sent[&who]);
-                let recs: Vec<_> = dtls13_codec::records(&out[..m]).collect();
+                let recs: Vec<_> = dtls13::codec::records(&out[..m]).collect();
                 assert_eq!(recs.len(), 1);
                 assert!(pool.tuning.ack_requests);
             }

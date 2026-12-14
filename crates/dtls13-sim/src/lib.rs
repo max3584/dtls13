@@ -12,9 +12,10 @@
 //! The simulator knows nothing about DTLS: an endpoint is anything that
 //! implements [`Endpoint`] (the shape of a sans-I/O connection:
 //! `handle_datagram`, `poll_transmit`, `poll_timeout`,
-//! `handle_timeout`). It was written to test `dtls13-handshake`
-//! (docs/DESIGN.md §9.2) and is published so that users can test their
-//! own integrations the same way.
+//! `handle_timeout`). It was written to test the handshake of `dtls13`
+//! (docs/DESIGN.md §9.2). It is not published (only `dtls13` is, decision
+//! of 2026-12-13 in docs/DESIGN.md §11): it is a test tool of this
+//! repository.
 //!
 //! Time is an [`Instant`] fixed when the simulator is made plus a
 //! simulated offset; nothing sleeps. [`SimClock`] gives the same simulated

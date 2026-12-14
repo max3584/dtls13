@@ -11,8 +11,8 @@
 //! fragment is never fatal.
 #![no_main]
 
-use dtls13_codec::{HandshakeFragment, HandshakeType};
-use dtls13_fragment::{Protection, Push, Reassembler, ReassemblyLimits};
+use dtls13::codec::{HandshakeFragment, HandshakeType};
+use dtls13::fragment::{Protection, Push, Reassembler, ReassemblyLimits};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_BUFFERED: usize = 4096;

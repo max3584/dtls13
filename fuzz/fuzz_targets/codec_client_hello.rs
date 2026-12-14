@@ -2,7 +2,7 @@
 //! acceptor uses for routing (docs/DESIGN.md §9.3).
 #![no_main]
 
-use dtls13_codec::*;
+use dtls13::codec::*;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

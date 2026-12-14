@@ -1,43 +1,37 @@
 #!/usr/bin/env bash
-# Builds every crate with its default features off and with each feature
-# alone, the facade with every combination of its features (lints,
-# examples and doctests included), and the documentation without default
-# features, so that a feature-gated item or link cannot break a build the
-# default one does not try. Run by the `features` job of ci.yml.
+# Builds the library with its default features off and with each feature
+# alone, every combination of the six main features (lints, unit and
+# integration tests, examples and doctests included), the handshake tests
+# without `mlkem` and without `dtls12`, and the documentation without
+# default features, so that a feature-gated item or link cannot break a
+# build the default one does not try. Run by the `features` job of ci.yml.
 set -euo pipefail
 
 cargo=${CARGO:-cargo}
 
-# crate: its features (besides `default`)
-crates=(
-  "dtls13-crypto:aws-lc-rs conformance"
-  "dtls13-cert:webpki"
-  "dtls13-keys:dangerous-keylog"
-  "dtls13-handshake:aws-lc-rs mlkem dtls12"
-)
-for entry in "${crates[@]}"; do
-  crate=${entry%%:*}
-  echo "::group::$crate"
-  "$cargo" check --locked -p "$crate" --lib --no-default-features
-  for f in ${entry#*:}; do
-    "$cargo" check --locked -p "$crate" --lib --no-default-features --features "$f"
-  done
-  echo "::endgroup::"
+# the library alone: no feature, then each feature by itself (including
+# the ones for tests and provider authors, which the combinations below
+# leave out)
+echo "::group::dtls13 --lib, each feature alone"
+"$cargo" check --locked -p dtls13 --lib --no-default-features
+for f in server client aws-lc-rs webpki mlkem dtls12 conformance dangerous-keylog tls13-prefix; do
+  "$cargo" check --locked -p dtls13 --lib --no-default-features --features "$f"
 done
+echo "::endgroup::"
 
-# the handshake's tests without `mlkem` (the hybrid group is then not a
-# default; the tests set the groups they need)
-echo "::group::dtls13-handshake tests without mlkem"
-"$cargo" test --locked -p dtls13-handshake --no-default-features --features aws-lc-rs,dtls12
+# the tests without `mlkem` (the hybrid group is then not a default; the
+# tests set the groups they need)
+echo "::group::dtls13 tests without mlkem"
+"$cargo" test --locked -p dtls13 --no-default-features --features server,client,aws-lc-rs,webpki,dtls12
 echo "::endgroup::"
 
 # and without `dtls12` (DTLS 1.3 only: the DTLS 1.2 tests are gated off,
 # a DTLS 1.2 hello is dropped as UnsupportedVersion)
-echo "::group::dtls13-handshake tests without dtls12"
-"$cargo" test --locked -p dtls13-handshake --no-default-features --features aws-lc-rs,mlkem
+echo "::group::dtls13 tests without dtls12"
+"$cargo" test --locked -p dtls13 --no-default-features --features server,client,aws-lc-rs,webpki,mlkem
 echo "::endgroup::"
 
-# the facade: all sixty-four combinations
+# all sixty-four combinations of the main features
 for server in "" server; do
   for client in "" client; do
     for aws in "" aws-lc-rs; do

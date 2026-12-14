@@ -8,7 +8,8 @@ license.workspace = true
 repository.workspace = true
 keywords = ["dtls", "simulator", "testing", "network", "sans-io"]
 categories = ["development-tools::testing", "network-programming", "simulation"]
-# Nothing is published before the first release (docs/DESIGN.md, "Library hygiene").
+# A test tool of this repository, never published: only `dtls13` is
+# (docs/DESIGN.md §11, decision of 2026-12-13).
 publish = false
 
 # No dependencies: the simulator carries bytes between endpoints that

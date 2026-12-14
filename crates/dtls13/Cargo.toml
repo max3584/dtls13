@@ -14,64 +14,80 @@ categories = ["cryptography", "network-programming"]
 publish = false
 
 [dependencies]
-# The codec is level 0 of the crate graph and needed by every feature, so it
-# is always on and re-exported as `dtls13::codec` (docs/DESIGN.md §3.13).
-dtls13-codec = { version = "0.0.0", path = "../dtls13-codec" }
-# The crypto provider traits are needed by every protocol feature, so they are
-# always on and re-exported as `dtls13::crypto`; the `aws-lc-rs` feature
-# chooses whether the default provider is built.
-dtls13-crypto = { version = "0.0.0", path = "../dtls13-crypto", default-features = false }
-# Key derivation and the transcript hash, needed by both versions of the
-# handshake, so always on and re-exported as `dtls13::keys`.
-dtls13-keys = { version = "0.0.0", path = "../dtls13-keys" }
-# The record layer (protection, epochs, replay window, AEAD limits), needed
-# by both versions of the handshake, so always on and re-exported as
-# `dtls13::record`.
-dtls13-record = { version = "0.0.0", path = "../dtls13-record" }
-# Handshake fragmentation, flights, the retransmission timer and ACKs,
-# needed by both versions of the handshake, so always on and re-exported as
-# `dtls13::fragment`.
-dtls13-fragment = { version = "0.0.0", path = "../dtls13-fragment" }
-# Stateless HelloRetryRequest and HelloVerifyRequest cookies, needed by the
-# acceptor of both versions, so always on and re-exported as
-# `dtls13::cookie`.
-dtls13-cookie = { version = "0.0.0", path = "../dtls13-cookie" }
-# Certificate selection, handshake signatures and client certificate
-# verification, re-exported as `dtls13::cert`; the `webpki` feature builds
-# its rustls-webpki verifier.
-dtls13-cert = { version = "0.0.0", path = "../dtls13-cert", default-features = false }
-# The server and the client: the stateless acceptor and the server connection (DTLS 1.3,
-# and DTLS 1.2 with `dtls12`), behind the `server` feature as
-# `dtls13::server`, and the client connection behind the `client` feature as
-# `dtls13::client` (docs/DESIGN.md §3.13).
-dtls13-handshake = { version = "0.0.0", path = "../dtls13-handshake", default-features = false, optional = true }
+# Apache-2.0 OR MIT. Key material and secrets are wiped when they are
+# dropped.
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+# MIT OR Apache-2.0. The common certificate types of the Rust TLS ecosystem
+# (CertificateDer, UnixTime, TrustAnchor) and the signature algorithm trait
+# rustls-webpki calls (docs/DESIGN.md §6), re-exported as
+# `dtls13::cert::pki_types`.
+rustls-pki-types = { version = "1.12", default-features = false, features = ["std"] }
+# The default crypto provider, `dtls13::crypto::aws_lc_rs` (docs/DESIGN.md
+# §3.6). Only the non-FIPS build of AWS-LC; the default features of
+# aws-lc-rs (ring compatibility shims) are not used.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"], optional = true }
+# ISC. Path building, validity, key usage and name constraints for the
+# webpki verifiers (docs/DESIGN.md §6). Its own crypto backends (ring,
+# aws-lc-rs) are not turned on: chain signatures are checked through the
+# crypto provider.
+rustls-webpki = { version = "0.103", default-features = false, features = ["std"], optional = true }
 
 [features]
 # docs/DESIGN.md §3.13 plans server, client, dtls12, mlkem, aws-lc-rs,
 # webpki and std. Each comes with what it turns on, so that no feature is
 # a no-op. `client` is off by default (docs/DESIGN.md §3.13). `std` stays out: no_std is not a
 # goal (decision Q7).
+#
+# The modules `codec`, `crypto`, `keys`, `record`, `fragment`, `cookie` and
+# `cert` are always built; `server` and `client` add the handshake state
+# machines.
 default = ["server", "aws-lc-rs", "webpki", "mlkem", "dtls12"]
 # The server, `dtls13::server`: Acceptor, ServerConfig, ServerConnection.
-server = ["dep:dtls13-handshake"]
+server = []
 # The client, `dtls13::client`: ClientConfig, ClientConnection, and the
 # server certificate verifiers (M13; docs/DESIGN.md §3.12).
-client = ["dep:dtls13-handshake"]
+client = []
 # The default crypto provider, `dtls13::crypto::aws_lc_rs`, and
-# `ServerConfig::builder` with it.
-aws-lc-rs = ["dtls13-crypto/aws-lc-rs", "dtls13-handshake?/aws-lc-rs"]
+# `ServerConfig::builder` and `ClientConfig::builder` with it.
+aws-lc-rs = ["dep:aws-lc-rs"]
 # The default certificate verifiers, `dtls13::cert::WebPkiClientVerifier`
 # (server side) and `dtls13::cert::WebPkiServerVerifier` (client side).
-webpki = ["dtls13-cert/webpki"]
+webpki = ["dep:rustls-webpki"]
 # X25519MLKEM768 (RFC 10024) first in the server's default groups
 # (`dtls13::server::DEFAULT_GROUPS`, docs/DESIGN.md §7.4). Without it the
 # group can still be configured with `ServerConfigBuilder::with_groups`.
-mlkem = ["dtls13-handshake?/mlkem"]
+mlkem = []
 # The DTLS 1.2 server (RFC 6347): the HelloVerifyRequest cookie exchange and
 # the DTLS 1.2 state machine, in the server's default versions
-# (`dtls13::server::DEFAULT_VERSIONS`, docs/DESIGN.md §2). Without it the
-# server speaks DTLS 1.3 only.
-dtls12 = ["dtls13-handshake?/dtls12"]
+# (`dtls13::server::DEFAULT_VERSIONS`, docs/DESIGN.md §2), and DTLS 1.2 in
+# the client. Without it the server and the client speak DTLS 1.3 only.
+dtls12 = []
+# The provider conformance suite with its test vectors:
+# `dtls13::crypto::conformance`. Off by default: it is for provider authors
+# and for tests, and it embeds the vector files (vectors/crypto/).
+conformance = []
+# Read and inject secret bytes (`dtls13::keys`: `dangerous_secret`,
+# `dangerous_from_secret`), for NSS key logs and tests. Never on in
+# production: a secret built from its bytes can be built twice, and so can
+# its sealing keys.
+dangerous-keylog = []
+# `dtls13::keys::LabelPrefix::TLS13` ("tls13 "), to check the key schedule
+# against the TLS 1.3 vectors of RFC 8448. A DTLS connection must never use
+# it.
+tls13-prefix = []
+
+[dev-dependencies]
+# The deterministic network simulator of the handshake tests.
+dtls13-sim = { version = "0.0.0", path = "../dtls13-sim" }
+proptest = { version = "1", default-features = false, features = ["std"] }
+# For the tests that need aws-lc-rs directly: the known-answer tests with
+# static ECDH keys and ML-KEM decapsulation keys from the vectors (which the
+# provider traits cannot express), an RSA chain algorithm for the test of
+# `with_extra_chain_algorithms` (the library never does RSA), and the
+# deterministic provider of the OpenSSL recordings (ECDHE with fixed server
+# keys). The provider itself, `dtls13::crypto::aws_lc_rs`, needs the
+# `aws-lc-rs` feature.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 
 [[example]]
 name = "echo_server"
@@ -80,6 +96,350 @@ required-features = ["server", "aws-lc-rs", "webpki"]
 [[example]]
 name = "echo_client"
 required-features = ["client", "aws-lc-rs", "webpki"]
+
+# The integration tests, by module: tests/<module>/<name>.rs is the test
+# <module>_<name>, with the helpers of that module in tests/<module>/common/.
+# Each test names the features it needs; `cargo test --all-features` runs
+# them all.
+
+# the wire formats (src/codec)
+[[test]]
+name = "codec_extensions"
+path = "tests/codec/extensions.rs"
+
+[[test]]
+name = "codec_messages"
+path = "tests/codec/messages.rs"
+
+[[test]]
+name = "codec_properties"
+path = "tests/codec/properties.rs"
+
+[[test]]
+name = "codec_records"
+path = "tests/codec/records.rs"
+
+[[test]]
+name = "codec_regressions"
+path = "tests/codec/regressions.rs"
+
+[[test]]
+name = "codec_vectors"
+path = "tests/codec/vectors.rs"
+
+# the crypto provider traits and the aws-lc-rs provider (src/crypto)
+[[test]]
+name = "crypto_aws_lc_rs_kat"
+path = "tests/crypto/aws_lc_rs_kat.rs"
+required-features = ["aws-lc-rs", "conformance"]
+
+[[test]]
+name = "crypto_conformance"
+path = "tests/crypto/conformance.rs"
+required-features = ["aws-lc-rs", "conformance"]
+
+[[test]]
+name = "crypto_hybrid_fake"
+path = "tests/crypto/hybrid_fake.rs"
+
+[[test]]
+name = "crypto_hybrid_kat"
+path = "tests/crypto/hybrid_kat.rs"
+required-features = ["aws-lc-rs", "conformance"]
+
+[[test]]
+name = "crypto_kx_agree"
+path = "tests/crypto/kx_agree.rs"
+required-features = ["aws-lc-rs"]
+
+[[test]]
+name = "crypto_properties"
+path = "tests/crypto/properties.rs"
+required-features = ["aws-lc-rs"]
+
+# the key schedule (src/keys)
+[[test]]
+name = "keys_dimpl"
+path = "tests/keys/dimpl.rs"
+required-features = ["aws-lc-rs"]
+
+[[test]]
+name = "keys_dtls13_derived"
+path = "tests/keys/dtls13_derived.rs"
+required-features = ["aws-lc-rs", "dangerous-keylog", "tls13-prefix"]
+
+[[test]]
+name = "keys_keylog"
+path = "tests/keys/keylog.rs"
+required-features = ["aws-lc-rs", "dangerous-keylog"]
+
+[[test]]
+name = "keys_negative"
+path = "tests/keys/negative.rs"
+required-features = ["aws-lc-rs"]
+
+[[test]]
+name = "keys_properties"
+path = "tests/keys/properties.rs"
+required-features = ["aws-lc-rs", "dangerous-keylog", "tls13-prefix"]
+
+[[test]]
+name = "keys_rfc8448"
+path = "tests/keys/rfc8448.rs"
+required-features = ["aws-lc-rs", "dangerous-keylog", "tls13-prefix"]
+
+[[test]]
+name = "keys_tls12"
+path = "tests/keys/tls12.rs"
+required-features = ["aws-lc-rs", "dangerous-keylog"]
+
+# the record layer (src/record)
+[[test]]
+name = "record_dimpl"
+path = "tests/record/dimpl.rs"
+required-features = ["aws-lc-rs", "dangerous-keylog", "tls13-prefix"]
+
+[[test]]
+name = "record_negative"
+path = "tests/record/negative.rs"
+required-features = ["aws-lc-rs", "dangerous-keylog", "tls13-prefix"]
+
+[[test]]
+name = "record_properties"
+path = "tests/record/properties.rs"
+required-features = ["aws-lc-rs", "dangerous-keylog", "tls13-prefix"]
+
+[[test]]
+name = "record_regressions"
+path = "tests/record/regressions.rs"
+required-features = ["aws-lc-rs", "dangerous-keylog", "tls13-prefix"]
+
+[[test]]
+name = "record_roundtrip"
+path = "tests/record/roundtrip.rs"
+required-features = ["aws-lc-rs", "dangerous-keylog", "tls13-prefix"]
+
+[[test]]
+name = "record_simulation"
+path = "tests/record/simulation.rs"
+required-features = ["aws-lc-rs", "dangerous-keylog", "tls13-prefix"]
+
+# fragmentation, flights, the timer and ACKs (src/fragment)
+[[test]]
+name = "fragment_captures"
+path = "tests/fragment/captures.rs"
+
+[[test]]
+name = "fragment_flight"
+path = "tests/fragment/flight.rs"
+
+[[test]]
+name = "fragment_properties"
+path = "tests/fragment/properties.rs"
+
+[[test]]
+name = "fragment_reassembly"
+path = "tests/fragment/reassembly.rs"
+
+[[test]]
+name = "fragment_simulation"
+path = "tests/fragment/simulation.rs"
+
+[[test]]
+name = "fragment_timer"
+path = "tests/fragment/timer.rs"
+
+[[test]]
+name = "fragment_unprotected"
+path = "tests/fragment/unprotected.rs"
+
+# the stateless cookies (src/cookie)
+[[test]]
+name = "cookie_allocation"
+path = "tests/cookie/allocation.rs"
+required-features = ["aws-lc-rs"]
+
+[[test]]
+name = "cookie_captures"
+path = "tests/cookie/captures.rs"
+required-features = ["aws-lc-rs"]
+
+[[test]]
+name = "cookie_dtls12"
+path = "tests/cookie/dtls12.rs"
+required-features = ["aws-lc-rs"]
+
+[[test]]
+name = "cookie_dtls13"
+path = "tests/cookie/dtls13.rs"
+required-features = ["aws-lc-rs"]
+
+[[test]]
+name = "cookie_properties"
+path = "tests/cookie/properties.rs"
+required-features = ["aws-lc-rs"]
+
+[[test]]
+name = "cookie_rotation"
+path = "tests/cookie/rotation.rs"
+required-features = ["aws-lc-rs"]
+
+# certificates and signatures (src/cert)
+[[test]]
+name = "cert_errors"
+path = "tests/cert/errors.rs"
+required-features = ["aws-lc-rs"]
+
+[[test]]
+name = "cert_properties"
+path = "tests/cert/properties.rs"
+required-features = ["aws-lc-rs"]
+
+[[test]]
+name = "cert_server"
+path = "tests/cert/server.rs"
+required-features = ["aws-lc-rs"]
+
+[[test]]
+name = "cert_server_verify"
+path = "tests/cert/server_verify.rs"
+required-features = ["aws-lc-rs", "webpki"]
+
+[[test]]
+name = "cert_signatures"
+path = "tests/cert/signatures.rs"
+required-features = ["aws-lc-rs"]
+
+[[test]]
+name = "cert_webpki"
+path = "tests/cert/webpki.rs"
+required-features = ["aws-lc-rs", "webpki"]
+
+[[test]]
+name = "cert_x509"
+path = "tests/cert/x509.rs"
+required-features = ["aws-lc-rs"]
+
+# the server and the client (src/handshake)
+[[test]]
+name = "handshake_acceptor"
+path = "tests/handshake/acceptor.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_allocation"
+path = "tests/handshake/allocation.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_app_data"
+path = "tests/handshake/app_data.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_captures"
+path = "tests/handshake/captures.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_client"
+path = "tests/handshake/client.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_client12"
+path = "tests/handshake/client12.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_client_auth"
+path = "tests/handshake/client_auth.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_client_rules"
+path = "tests/handshake/client_rules.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_client_simulation"
+path = "tests/handshake/client_simulation.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_deferred"
+path = "tests/handshake/deferred.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_dtls12"
+path = "tests/handshake/dtls12.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_dtls12_state"
+path = "tests/handshake/dtls12_state.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_handshake"
+path = "tests/handshake/handshake.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_key_update"
+path = "tests/handshake/key_update.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_openssl"
+path = "tests/handshake/openssl.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_openssl_client"
+path = "tests/handshake/openssl_client.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_pool"
+path = "tests/handshake/pool.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_pool_memory"
+path = "tests/handshake/pool_memory.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_properties"
+path = "tests/handshake/properties.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_properties12"
+path = "tests/handshake/properties12.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_recorded"
+path = "tests/handshake/recorded.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_simulation"
+path = "tests/handshake/simulation.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_simulation12"
+path = "tests/handshake/simulation12.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
+
+[[test]]
+name = "handshake_state_machine"
+path = "tests/handshake/state_machine.rs"
+required-features = ["server", "client", "aws-lc-rs", "webpki"]
 
 [package.metadata.docs.rs]
 all-features = true

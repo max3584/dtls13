@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use dtls13_record::{ReplayCheck, ReplayWindow};
+use dtls13::record::{ReplayCheck, ReplayWindow};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

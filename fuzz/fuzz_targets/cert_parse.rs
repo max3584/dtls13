@@ -1,4 +1,4 @@
-//! Arbitrary bytes as a certificate: into the DER reader of dtls13-cert
+//! Arbitrary bytes as a certificate: into the DER reader of `dtls13::cert`
 //! (`CertInfo::parse`) and, as a one-certificate chain, into
 //! `CertifiedKey::new` with a fixed key. Nothing may panic; whatever parses
 //! must point inside the input; a chain is accepted only for the key's own
@@ -7,15 +7,15 @@
 
 use std::sync::{Arc, OnceLock};
 
-use dtls13_cert::{CertInfo, CertifiedKey};
-use dtls13_crypto::aws_lc_rs::PROVIDER;
-use dtls13_crypto::{CryptoProvider, PrivateKeyDer, SigningKey};
+use dtls13::cert::{CertInfo, CertifiedKey};
+use dtls13::crypto::aws_lc_rs::PROVIDER;
+use dtls13::crypto::{CryptoProvider, PrivateKeyDer, SigningKey};
 use libfuzzer_sys::fuzz_target;
 
 const SERVER_CERT: &[u8] =
-    include_bytes!("../../crates/dtls13-cert/tests/fixtures/server-p256.der");
+    include_bytes!("../../crates/dtls13/tests/cert/fixtures/server-p256.der");
 const SERVER_KEY: &[u8] =
-    include_bytes!("../../crates/dtls13-cert/tests/fixtures/server-p256.key.der");
+    include_bytes!("../../crates/dtls13/tests/cert/fixtures/server-p256.key.der");
 
 fn key() -> Arc<dyn SigningKey> {
     static KEY: OnceLock<Arc<dyn SigningKey>> = OnceLock::new();

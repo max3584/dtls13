@@ -11,8 +11,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls13_codec::{ContentType, HandshakeType, RecordNumber, handshake_fragments};
-use dtls13_fragment::{Flight, FlightConfig};
+use dtls13::codec::{ContentType, HandshakeType, RecordNumber, handshake_fragments};
+use dtls13::fragment::{Flight, FlightConfig};
 use libfuzzer_sys::fuzz_target;
 
 const CAP: usize = 3;
