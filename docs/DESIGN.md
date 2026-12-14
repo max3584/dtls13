@@ -4202,10 +4202,13 @@ The owner allows thick test coverage. The plan below is deliberately broad.
   overlaps, missing fragments, interleaved messages, conflicting bytes and
   the memory bounds as property tests; the Fragmenter's exact cover;
   random ACK subsets (acknowledged bytes never resent, unacknowledged ones
-  always); the timer schedule, cap, RTT, idle reset and the peer-resend
-  rate limit on simulated time; the unprotected handshake messages of the
-  dimpl 0.9.0 captures of `dtls13-codec` reassembled, refragmented,
-  shuffled and reassembled again; and a seeded two-party simulation (1000
+  always; "acknowledged" means named in an ACK while the flight still
+  remembers the record, since past `max_tracked_fragments` an ACK for a
+  forgotten record has no effect, §3.8); the timer schedule, cap, RTT,
+  idle reset and the peer-resend rate limit on simulated time; the
+  unprotected handshake messages of the dimpl 0.9.0 captures of
+  `dtls13-codec` reassembled, refragmented, shuffled and reassembled
+  again; and a seeded two-party simulation (1000
   seeds; loss up to 40 %, duplication, reordering, a changing path MTU,
   and forged unprotected fragments in half the seeds) in which every
   recovery path (timeout, partial ACK, the peer's retransmission, the

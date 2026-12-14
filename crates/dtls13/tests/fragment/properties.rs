@@ -290,73 +290,9 @@ proptest! {
         room in 13usize..1500,
         room2 in 13usize..1500,
         acked in proptest::collection::vec(any::<bool>(), 0..400),
+        tracked in prop_oneof![Just(usize::MAX), 1usize..64, 64usize..16_000],
     ) {
-        let mut cfg = FlightConfig::default();
-        cfg.max_records_per_transmission = usize::MAX;
-        cfg.max_tracked_fragments = 10_000;
-        let mut f = Flight::new(cfg).unwrap();
-        let bodies: Vec<Vec<u8>> = lens.iter().enumerate().map(|(i, &l)| common::body(l, i as u8)).collect();
-        for (i, b) in bodies.iter().enumerate() {
-            f.push(2, CERT, i as u16, Arc::from(b.as_slice())).unwrap();
-        }
-        let t = Instant::now();
-        let mut seq = 0u64;
-        let send = |f: &mut Flight, room: usize, seq: &mut u64| {
-            f.begin_transmission(t);
-            let mut out = Vec::new();
-            let mut buf = vec![0u8; room];
-            while let Some(p) = f.next_record(&mut buf).unwrap() {
-                let rn = RecordNumber { epoch: 2, sequence_number: *seq };
-                *seq += 1;
-                f.record_sent(rn);
-                out.push((rn, buf[..p.len].to_vec()));
-            }
-            out
-        };
-        let first = send(&mut f, room, &mut seq);
-        // per message, the set of acknowledged units (an empty message is one unit)
-        let mut acked_units: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); bodies.len()];
-        let mut ack = Vec::new();
-        for (i, (rn, payload)) in first.iter().enumerate() {
-            if *acked.get(i).unwrap_or(&false) {
-                ack.push(*rn);
-                for frag in handshake_fragments(payload) {
-                    let frag = frag.unwrap();
-                    let s = usize::from(frag.message_seq);
-                    let o = frag.fragment_offset as usize;
-                    if bodies[s].is_empty() {
-                        acked_units[s].insert(0);
-                    }
-                    acked_units[s].extend(o..o + frag.fragment.len());
-                }
-            }
-        }
-        let outcome = f.on_ack(t, 2, ack).unwrap();
-        let all_acked = acked_units.iter().zip(&bodies).all(|(a, b)| a.len() == b.len().max(1));
-        prop_assert_eq!(outcome.complete, all_acked);
-        let again = send(&mut f, room2, &mut seq);
-        if all_acked {
-            prop_assert!(again.is_empty());
-        }
-        let mut sent_units: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); bodies.len()];
-        for (_, payload) in &again {
-            for frag in handshake_fragments(payload) {
-                let frag = frag.unwrap();
-                let s = usize::from(frag.message_seq);
-                let o = frag.fragment_offset as usize;
-                prop_assert_eq!(frag.fragment, &bodies[s][o..o + frag.fragment.len()]);
-                if bodies[s].is_empty() {
-                    prop_assert!(sent_units[s].insert(0), "sent twice");
-                }
-                for u in o..o + frag.fragment.len() {
-                    prop_assert!(sent_units[s].insert(u), "sent twice");
-                }
-            }
-        }
-        for (s, b) in bodies.iter().enumerate() {
-            let unacked: BTreeSet<usize> = (0..b.len().max(1)).filter(|u| !acked_units[s].contains(u)).collect();
-            prop_assert_eq!(&sent_units[s], &unacked);
-        }
+        acks_property(&lens, room, room2, &acked, tracked)?;
     }
 
     /// Timer: whatever happens, the value stays within its bounds and the
@@ -520,4 +456,128 @@ fn encoded_fragments_match_the_reassembled_header() {
     let mut tls = m.tls_header().to_vec();
     tls.extend(&m.body);
     assert_eq!(tls[..4], [11, 0, 0x03, 0xe8]);
+}
+
+/// The body of `acked_bytes_are_never_resent_and_unacked_ones_always_are`:
+/// send the flight in records of `room` bytes, acknowledge the records
+/// `acked` names, send again in records of `room2` bytes. The flight
+/// remembers at most `tracked` fragments ([`FlightConfig::max_tracked_fragments`]):
+/// an ACK for a record it forgot has no effect, so that record's bytes count
+/// as unacknowledged and must be sent again.
+fn acks_property(
+    lens: &[usize],
+    room: usize,
+    room2: usize,
+    acked: &[bool],
+    tracked: usize,
+) -> Result<(), TestCaseError> {
+    let mut cfg = FlightConfig::default();
+    cfg.max_records_per_transmission = usize::MAX;
+    cfg.max_tracked_fragments = tracked;
+    let mut f = Flight::new(cfg).unwrap();
+    let bodies: Vec<Vec<u8>> = lens
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| common::body(l, i as u8))
+        .collect();
+    for (i, b) in bodies.iter().enumerate() {
+        f.push(2, CERT, i as u16, Arc::from(b.as_slice())).unwrap();
+    }
+    let t = Instant::now();
+    let mut seq = 0u64;
+    let send = |f: &mut Flight, room: usize, seq: &mut u64| {
+        f.begin_transmission(t);
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; room];
+        while let Some(p) = f.next_record(&mut buf).unwrap() {
+            let rn = RecordNumber {
+                epoch: 2,
+                sequence_number: *seq,
+            };
+            *seq += 1;
+            f.record_sent(rn);
+            out.push((rn, buf[..p.len].to_vec()));
+        }
+        out
+    };
+    let first = send(&mut f, room, &mut seq);
+    // the records still remembered: after each record, the oldest ones are
+    // forgotten whole while more than `tracked` fragments are remembered
+    let mut remembered = std::collections::VecDeque::new();
+    let mut fragments = 0usize;
+    for (rn, payload) in &first {
+        let n = handshake_fragments(payload).count();
+        remembered.push_back((*rn, n));
+        fragments += n;
+        while fragments > tracked {
+            let (_, old) = remembered.pop_front().unwrap();
+            fragments -= old;
+        }
+    }
+    let remembered: BTreeSet<RecordNumber> = remembered.into_iter().map(|(rn, _)| rn).collect();
+    // per message, the set of acknowledged units (an empty message is one unit)
+    let mut acked_units: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); bodies.len()];
+    let mut ack = Vec::new();
+    for (i, (rn, payload)) in first.iter().enumerate() {
+        if *acked.get(i).unwrap_or(&false) {
+            ack.push(*rn);
+            if !remembered.contains(rn) {
+                continue;
+            }
+            for frag in handshake_fragments(payload) {
+                let frag = frag.unwrap();
+                let s = usize::from(frag.message_seq);
+                let o = frag.fragment_offset as usize;
+                if bodies[s].is_empty() {
+                    acked_units[s].insert(0);
+                }
+                acked_units[s].extend(o..o + frag.fragment.len());
+            }
+        }
+    }
+    let outcome = f.on_ack(t, 2, ack).unwrap();
+    let all_acked = acked_units
+        .iter()
+        .zip(&bodies)
+        .all(|(a, b)| a.len() == b.len().max(1));
+    prop_assert_eq!(outcome.complete, all_acked);
+    let again = send(&mut f, room2, &mut seq);
+    if all_acked {
+        prop_assert!(again.is_empty());
+    }
+    let mut sent_units: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); bodies.len()];
+    for (_, payload) in &again {
+        for frag in handshake_fragments(payload) {
+            let frag = frag.unwrap();
+            let s = usize::from(frag.message_seq);
+            let o = frag.fragment_offset as usize;
+            prop_assert_eq!(frag.fragment, &bodies[s][o..o + frag.fragment.len()]);
+            if bodies[s].is_empty() {
+                prop_assert!(sent_units[s].insert(0), "sent twice");
+            }
+            for u in o..o + frag.fragment.len() {
+                prop_assert!(sent_units[s].insert(u), "sent twice");
+            }
+        }
+    }
+    for (s, b) in bodies.iter().enumerate() {
+        let unacked: BTreeSet<usize> = (0..b.len().max(1))
+            .filter(|u| !acked_units[s].contains(u))
+            .collect();
+        prop_assert_eq!(&sent_units[s], &unacked);
+    }
+    Ok(())
+}
+
+/// The case CI found (run 49225330422) when the property fixed the limit at
+/// 10 000 fragments and assumed every record remembered: records of 13
+/// bytes carry one byte each, so the flight of 10 001 bytes takes 10 001
+/// records, and the first one (the only one acknowledged) is forgotten
+/// before the ACK. Its byte is sent again, as documented.
+#[test]
+fn acks_property_regression_one_byte_records() {
+    let lens = [1319, 1936, 2518, 1776, 2452];
+    acks_property(&lens, 13, 13, &[true], 10_000).unwrap();
+    acks_property(&lens, 13, 13, &[true], 10_001).unwrap();
+    acks_property(&lens, 13, 13, &[true], usize::MAX).unwrap();
 }
