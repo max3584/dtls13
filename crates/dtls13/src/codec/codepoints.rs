@@ -380,6 +380,7 @@ codepoint! {
 /// True for the GREASE values of RFC 8701 §2 (`0x?A?A` with both bytes
 /// equal), which apply to cipher suites, extensions, named groups,
 /// signature algorithms and versions.
+#[cfg(feature = "unstable-internals")]
 pub fn is_grease(value: u16) -> bool {
     let [hi, lo] = value.to_be_bytes();
     hi == lo && hi & 0x0f == 0x0a

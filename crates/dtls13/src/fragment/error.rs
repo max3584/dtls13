@@ -188,6 +188,7 @@ impl FragmentError {
     }
 
     /// True for [`Disposition::Drop`].
+    #[cfg(feature = "unstable-internals")]
     pub fn is_drop(&self) -> bool {
         self.disposition() == Disposition::Drop
     }

@@ -24,6 +24,7 @@ pub const VERIFY_DATA_LEN: usize = 12;
 
 /// The longest DTLS 1.2 exporter context: its length is a `uint16` (RFC
 /// 5705 §4).
+#[cfg(feature = "unstable-internals")]
 pub const MAX_EXPORTER_CONTEXT_LEN: usize = u16::MAX as usize;
 
 /// The longest key block: two 32-byte keys and two 12-byte IVs, with no MAC
@@ -199,6 +200,7 @@ impl MasterSecret12 {
     }
 
     /// The cipher suite.
+    #[cfg(feature = "unstable-internals")]
     pub fn suite(&self) -> &'static Tls12Suite {
         self.suite
     }

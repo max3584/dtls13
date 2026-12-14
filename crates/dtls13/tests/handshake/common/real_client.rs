@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use dtls13::cert::WebPkiServerVerifier;
 use dtls13::cert::pki_types::ServerName;
-use dtls13::server::{ClientConfig, ClientConfigBuilder, ClientConnection, Error, Event};
+use dtls13::client::{ClientConfig, ClientConfigBuilder, ClientConnection};
+use dtls13::server::{Error, Event};
 
 use super::{FixedTime, NOW_UNIX, PeerClient, cert, provider};
 

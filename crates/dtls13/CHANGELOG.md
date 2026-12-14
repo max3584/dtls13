@@ -11,6 +11,35 @@ changes of each former crate are listed below under its module.
 
 ### Changed
 
+- (M14) The public API of the first release: only what a user of a
+  sans-I/O DTLS library needs is public (docs/DESIGN.md §3.13, "As
+  implemented (M14): the public API of 0.1.0"). `dtls13::server`,
+  `dtls13::client`, `Error`, `Event`, `ServerConfig`, the provider API of
+  `dtls13::crypto`, the certificate types and verifiers of `dtls13::cert`
+  and the cookie keys of `dtls13::cookie` stay public. `dtls13::codec`
+  keeps the code points, `DtlsVersion`, `Limits`, `DistinguishedName` and
+  `DecodeErrorKind`; `dtls13::record` keeps `RecordConfig`, `RecordError`,
+  `Discard` and `Misuse`; `dtls13::fragment` keeps `TimerConfig` and
+  `ReassemblyLimits`. Everything else became internal: the record layers,
+  fragmentation, flights, the timer and the ACK tracker, the key schedule
+  (`dtls13::keys` is gone from the public API), the encoding and decoding
+  of handshake messages, cookie minting and checking (`HrrState`,
+  `ClientHelloParams`, `CookieKeys::mint_dtls13` and the like), the
+  signature contents and scheme rules (`tls13_signed_content`,
+  `select_scheme`, `usable_for_handshake`, `CLIENT_CONTEXT`,
+  `SERVER_CONTEXT`, `PAD_LEN`, `Side`), `CertInfo` and `KeyType`,
+  `CertifiedKey::suitability`, `key_type`, `certificate_body` and
+  `sign_certificate_verify`, and the `disposition` methods of
+  `CertError`, `CookieError` and `RecordError` (`is_invalid`,
+  `is_discard`, `is_fatal` and `alert` remain).
+- (M14) `dtls13::server` no longer re-exports `ClientConfig`,
+  `ClientConfigBuilder` and `ClientConnection`: they are in
+  `dtls13::client`, and the client's code is built only with the
+  `client` feature.
+- (M14) `dangerous-keylog` and `tls13-prefix` turn on
+  `unstable-internals`: they act on the key schedule, which is internal.
+- (M14) The overview of the server's and the client's state machines is
+  the documentation of `dtls13::server` and `dtls13::client`.
 - (M14) One crate: `dtls13-codec`, `dtls13-crypto`, `dtls13-keys`,
   `dtls13-record`, `dtls13-fragment`, `dtls13-cookie`, `dtls13-cert` and
   `dtls13-handshake` are now the modules `dtls13::codec`, `crypto`, `keys`,
@@ -24,6 +53,10 @@ changes of each former crate are listed below under its module.
 
 ### Added
 
+- (M14) The feature `unstable-internals`: the internals, reachable (and
+  hidden from the documentation) for this repository's integration tests
+  and fuzz targets. **Not part of the stable API**: semver does not apply
+  to it, and anything behind it may change or go away in any release.
 - (M13) The `client` feature (off by default): `dtls13::client` with
   `ClientConfig`, `ClientConnection`, the server certificate verifiers
   (`WebPkiServerVerifier` with `webpki`, `danger::AcceptAnyServerCert`)
@@ -50,12 +83,10 @@ changes of each former crate are listed below under its module.
   server's default groups. The echo example handles `Accept::Pending`
   (fragments of a ClientHello in the acceptor's pool).
 
-- `dtls13::codec`, a re-export of `dtls13-codec`.
+- `dtls13::codec`, `dtls13::record` and `dtls13::fragment` (re-exports of
+  the former crates, now the public parts listed under "Changed").
 - `dtls13::crypto`, a re-export of `dtls13-crypto`, and the default feature
   `aws-lc-rs` that builds its aws-lc-rs provider.
-- `dtls13::keys`, a re-export of `dtls13-keys`.
-- `dtls13::record`, a re-export of `dtls13-record`.
-- `dtls13::fragment`, a re-export of `dtls13-fragment`.
 - `dtls13::cookie`, a re-export of `dtls13-cookie`.
 - `dtls13::cert`, a re-export of `dtls13-cert`, and the default feature
   `webpki` that builds its rustls-webpki client certificate verifier.
@@ -70,6 +101,10 @@ changes of each former crate are listed below under its module.
 - `examples/echo_server.rs`: an echo server on `std::net::UdpSocket` with
   PEM or DER keys, optional client certificates, a connection cap and an
   idle timeout; a failed send drops that peer only.
+
+The sections below are the history of the former crates, by module.
+Much of what they list is internal now (see "Changed" above); it is kept
+as the record of how the parts were built.
 
 ### `dtls13::codec`, formerly the crate `dtls13-codec`
 

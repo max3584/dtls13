@@ -1,11 +1,17 @@
 //! ClientHello, ServerHello (and HelloRetryRequest), HelloVerifyRequest.
 
-use crate::codec::ExtensionType;
 use crate::codec::codepoints::{CipherSuite, ProtocolVersion};
 use crate::codec::error::{DecodeError, EncodeError};
-use crate::codec::extension::{Extension, ExtensionContext, Extensions, KeyShareEntry, ServerName};
+#[cfg(feature = "unstable-internals")]
+use crate::codec::extension::KeyShareEntry;
+use crate::codec::extension::{ExtensionContext, Extensions};
 use crate::codec::list::List;
 use crate::codec::wire::{Decode, Encode, LenPrefix, Reader, Writer};
+#[cfg(any(all(test, feature = "aws-lc-rs"), feature = "unstable-internals"))]
+use crate::codec::{
+    ExtensionType,
+    extension::{Extension, ServerName},
+};
 
 /// The `random` of a ServerHello that makes it a HelloRetryRequest: the
 /// SHA-256 of "HelloRetryRequest" (RFC 8446 §4.1.3).
@@ -50,6 +56,7 @@ impl<'a> ClientHello<'a> {
     }
 
     /// The `host_name` from `server_name` (RFC 6066 §3), if present.
+    #[cfg(any(all(test, feature = "aws-lc-rs"), feature = "unstable-internals"))]
     pub fn server_name(&self) -> Option<&'a [u8]> {
         match self.extensions().get(ExtensionType::SERVER_NAME)? {
             Extension::ServerName(list) => list
@@ -61,6 +68,7 @@ impl<'a> ClientHello<'a> {
     }
 
     /// The versions from `supported_versions` (RFC 8446 §4.2.1), if present.
+    #[cfg(any(all(test, feature = "aws-lc-rs"), feature = "unstable-internals"))]
     pub fn supported_versions(&self) -> Option<List<'a, ProtocolVersion>> {
         match self.extensions().get(ExtensionType::SUPPORTED_VERSIONS)? {
             Extension::SupportedVersions(list) => Some(list),
@@ -69,12 +77,14 @@ impl<'a> ClientHello<'a> {
     }
 
     /// True if `supported_versions` offers DTLS 1.3.
+    #[cfg(any(all(test, feature = "aws-lc-rs"), feature = "unstable-internals"))]
     pub fn offers_dtls13(&self) -> bool {
         self.supported_versions()
             .is_some_and(|v| v.contains(&ProtocolVersion::DTLS1_3))
     }
 
     /// The shares from `key_share` (RFC 8446 §4.2.8), if present.
+    #[cfg(feature = "unstable-internals")]
     pub fn key_shares(&self) -> Option<List<'a, KeyShareEntry<'a>>> {
         match self.extensions().get(ExtensionType::KEY_SHARE)? {
             Extension::KeyShareClient(list) => Some(list),
@@ -176,6 +186,7 @@ impl<'a> ServerHello<'a> {
     }
 
     /// The version from `supported_versions`, if present.
+    #[cfg(feature = "unstable-internals")]
     pub fn selected_version(&self) -> Option<ProtocolVersion> {
         match self.extensions().get(ExtensionType::SUPPORTED_VERSIONS)? {
             Extension::SelectedVersion(v) => Some(v),

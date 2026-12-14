@@ -58,11 +58,11 @@ pub trait ServerCertVerifier: Send + Sync + fmt::Debug {
         now: UnixTime,
     ) -> Result<ServerCertVerified, CertError>;
 
-    /// Verifies the server's signature: `message` is what it covers
-    /// ([`tls13_signed_content`](crate::cert::tls13_signed_content) with
-    /// [`Side::Server`](crate::cert::Side::Server) for DTLS 1.3,
-    /// [`dtls12_server_key_exchange_content`](crate::cert::dtls12_server_key_exchange_content)
-    /// for DTLS 1.2).
+    /// Verifies the server's signature: `message` is what it covers, built
+    /// by the handshake (for DTLS 1.3 the CertificateVerify content of RFC
+    /// 8446 §4.4.3 with "TLS 1.3, server CertificateVerify", for DTLS 1.2
+    /// the ServerKeyExchange params of RFC 8422 §5.4).
+    /// [`verify_signature`](crate::cert::verify_signature) does the checks.
     ///
     /// # Errors
     ///

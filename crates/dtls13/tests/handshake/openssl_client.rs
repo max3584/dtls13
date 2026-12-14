@@ -38,11 +38,10 @@ use common::real_client::{dns, full_key};
 use common::{FixedTime, NOW_UNIX, cert, fixture, provider};
 use dtls13::cert::pki_types::ServerName;
 use dtls13::cert::{CertError, CertifiedKey, WebPkiServerVerifier};
+use dtls13::client::{ClientConfig, ClientConfigBuilder, ClientConnection};
 use dtls13::codec::{CipherSuite, DtlsVersion, NamedGroup, SignatureScheme};
 use dtls13::crypto::PrivateKeyDer;
-use dtls13::server::{
-    ClientConfig, ClientConfigBuilder, ClientConnection, Error, Event, KeyUpdateDirection,
-};
+use dtls13::server::{Error, Event, KeyUpdateDirection};
 
 fn openssl() -> String {
     std::env::var("OPENSSL_BIN").unwrap_or_else(|_| "openssl".to_owned())

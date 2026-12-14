@@ -203,6 +203,7 @@ impl UnifiedHeader<'_> {
     }
 
     /// Always false: a header has at least two bytes.
+    #[cfg(feature = "unstable-internals")]
     pub fn is_empty(&self) -> bool {
         false
     }
@@ -345,6 +346,7 @@ impl<'a> RawRecord<'a> {
     }
 
     /// The record's size on the wire.
+    #[cfg(feature = "unstable-internals")]
     pub fn wire_len(&self) -> usize {
         match self {
             Self::Plaintext(p) => 13usize.saturating_add(p.fragment.len()),
@@ -395,6 +397,7 @@ impl<'a> Records<'a> {
     }
 
     /// Offset of the next record in the datagram.
+    #[cfg(feature = "unstable-internals")]
     pub fn offset(&self) -> usize {
         self.r.offset()
     }
@@ -415,6 +418,31 @@ impl<'a> Iterator for Records<'a> {
 
 /// The records of a datagram without connection IDs. Shorthand for
 /// [`Records::new`].
+///
+/// # Example
+///
+/// The ClientHellos of a datagram, as a sniffer would read them.
+///
+/// ```
+/// # #[cfg(feature = "unstable-internals")]
+/// # fn f(datagram: &[u8]) -> Result<(), dtls13::codec::DecodeError> {
+/// use dtls13::codec::{handshake_fragments, records, Decode, HandshakeType, RawRecord, ClientHello};
+/// for record in records(datagram) {
+///     // A record that cannot be framed is dropped silently (RecordError
+///     // never maps to an alert); so is the rest of the datagram.
+///     let Ok(record) = record else { break };
+///     if let RawRecord::Plaintext(rec) = record {
+///         for frag in handshake_fragments(rec.fragment) {
+///             let frag = frag?;
+///             if frag.msg_type == HandshakeType::CLIENT_HELLO && frag.is_complete() {
+///                 let hello = ClientHello::decode_exact(frag.fragment)?;
+///                 println!("SNI {:?}, DTLS 1.3: {}", hello.server_name(), hello.offers_dtls13());
+///             }
+///         }
+///     }
+/// }
+/// # Ok(()) }
+/// ```
 pub fn records(datagram: &[u8]) -> Records<'_> {
     Records::new(datagram)
 }

@@ -19,6 +19,7 @@ pub struct SendSequence {
 
 impl SendSequence {
     /// A counter that starts at 0.
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub const fn new() -> Self {
         Self { next: 0 }
     }

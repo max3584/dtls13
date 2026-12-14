@@ -86,6 +86,7 @@ impl AckTracker {
     }
 
     /// The record numbers noted, in increasing order.
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub fn records(&self) -> impl Iterator<Item = RecordNumber> + '_ {
         self.entries.iter().map(|e| e.rn)
     }
@@ -96,11 +97,13 @@ impl AckTracker {
     }
 
     /// True if no record number is noted.
+    #[cfg(feature = "unstable-internals")]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// True if any noted record was not carried by an ACK yet.
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub fn has_unsent(&self) -> bool {
         self.entries.iter().any(|e| !e.sent)
     }
@@ -128,6 +131,7 @@ impl AckTracker {
 
     /// Cancels a scheduled ACK (the responding flight is being sent
     /// instead, which acknowledges implicitly).
+    #[cfg(feature = "unstable-internals")]
     pub fn cancel(&mut self) {
         self.deadline = None;
     }

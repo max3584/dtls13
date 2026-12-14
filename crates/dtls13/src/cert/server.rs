@@ -262,9 +262,12 @@ impl CertifiedKey {
         &self.key
     }
 
-    /// The type of the end-entity key.
-    pub fn key_type(&self) -> KeyType {
-        self.key_type
+    internal! {
+        /// The type of the end-entity key.
+        #[cfg(feature = "unstable-internals")]
+        pub fn key_type(&self) -> KeyType {
+            self.key_type
+        }
     }
 
     /// The scheme of every signature this key makes.
@@ -272,79 +275,83 @@ impl CertifiedKey {
         self.key.scheme()
     }
 
-    /// The encoded body of the Certificate message (without the handshake
-    /// header): for DTLS 1.3 with an empty certificate_request_context and
-    /// no extensions per entry (RFC 8446 §4.4.2), for DTLS 1.2 the plain
-    /// list (RFC 5246 §7.4.2).
-    pub fn certificate_body(&self, version: DtlsVersion) -> &Arc<[u8]> {
-        match version {
-            DtlsVersion::Dtls12 => &self.body12,
-            _ => &self.body13,
+    internal! {
+        /// The encoded body of the Certificate message (without the handshake
+        /// header): for DTLS 1.3 with an empty certificate_request_context and
+        /// no extensions per entry (RFC 8446 §4.4.2), for DTLS 1.2 the plain
+        /// list (RFC 5246 §7.4.2).
+        pub fn certificate_body(&self, version: DtlsVersion) -> &Arc<[u8]> {
+            match version {
+                DtlsVersion::Dtls12 => &self.body12,
+                _ => &self.body13,
+            }
         }
     }
 
-    /// How well this key fits `hello`, or `None` if it cannot be used.
-    ///
-    /// It cannot be used when:
-    ///
-    /// - the client did not offer the key's scheme in signature_algorithms
-    ///   (RFC 8446 §4.4.2.2: the key "MUST be compatible with the selected
-    ///   authentication algorithm from the client's "signature_algorithms"
-    ///   extension"; RFC 8446 §4.4.3: the CertificateVerify scheme "MUST be
-    ///   one offered in the client's "signature_algorithms" extension"),
-    ///   or the scheme may not sign handshake messages in the version. This
-    ///   holds in DTLS 1.2 too, although its ECDSA values name only the hash:
-    ///   the key signs with its own scheme ([`SigningKey`] has one), so a
-    ///   P-384 key needs ecdsa_secp384r1_sha384 offered (aws-lc-rs signs
-    ///   P-384 only with SHA-384 and P-256 only with SHA-256);
-    /// - for DTLS 1.2, the key is ECDSA and its curve is not in the
-    ///   client's supported_groups (RFC 8422 §5.3: "If the client has used
-    ///   a Supported Elliptic Curves Extension, the public key in the
-    ///   server's certificate MUST respect the client's choice of elliptic
-    ///   curves");
-    /// - the chain is not advertised and uses SHA-1 that the client did not
-    ///   advertise (RFC 8446 §4.4.2.2: the fallback chain "MAY do so if the
-    ///   client's advertisement permits it, and MUST NOT do so otherwise").
-    pub fn suitability(&self, hello: &ClientHelloInfo<'_>) -> Option<Suitability> {
-        let scheme = self.scheme();
-        if !hello.signature_schemes.contains(&scheme)
-            || !usable_for_handshake(hello.version, scheme)
-        {
-            return None;
-        }
-        if hello.version == DtlsVersion::Dtls12
-            && let (Some(group), Some(groups)) =
-                (self.key_type.named_group(), hello.supported_groups)
-            && !groups.contains(&group)
-        {
-            return None;
-        }
-        let cert_schemes = hello.cert_schemes();
-        // In DTLS 1.2 the ECDSA values name only the hash (RFC 8446 §4.2.3:
-        // "the old semantics did not constrain the signing curve"), so the
-        // issuer's curve does not matter there.
-        let dtls12 = hello.version == DtlsVersion::Dtls12;
-        let chain_advertised = self.signatures.iter().all(|(alg, issuer)| {
-            alg.scheme(if dtls12 { None } else { *issuer })
-                .is_some_and(|s| cert_schemes.contains(&s))
-        });
-        if !chain_advertised {
-            // each SHA-1 signature needs its own legacy scheme advertised
-            let sha1_unadvertised = self.signatures.iter().any(|(alg, _)| {
-                alg.is_sha1() && !alg.scheme(None).is_some_and(|s| cert_schemes.contains(&s))
-            });
-            if sha1_unadvertised {
+    internal! {
+        /// How well this key fits `hello`, or `None` if it cannot be used.
+        ///
+        /// It cannot be used when:
+        ///
+        /// - the client did not offer the key's scheme in signature_algorithms
+        ///   (RFC 8446 §4.4.2.2: the key "MUST be compatible with the selected
+        ///   authentication algorithm from the client's "signature_algorithms"
+        ///   extension"; RFC 8446 §4.4.3: the CertificateVerify scheme "MUST be
+        ///   one offered in the client's "signature_algorithms" extension"),
+        ///   or the scheme may not sign handshake messages in the version. This
+        ///   holds in DTLS 1.2 too, although its ECDSA values name only the hash:
+        ///   the key signs with its own scheme ([`SigningKey`] has one), so a
+        ///   P-384 key needs ecdsa_secp384r1_sha384 offered (aws-lc-rs signs
+        ///   P-384 only with SHA-384 and P-256 only with SHA-256);
+        /// - for DTLS 1.2, the key is ECDSA and its curve is not in the
+        ///   client's supported_groups (RFC 8422 §5.3: "If the client has used
+        ///   a Supported Elliptic Curves Extension, the public key in the
+        ///   server's certificate MUST respect the client's choice of elliptic
+        ///   curves");
+        /// - the chain is not advertised and uses SHA-1 that the client did not
+        ///   advertise (RFC 8446 §4.4.2.2: the fallback chain "MAY do so if the
+        ///   client's advertisement permits it, and MUST NOT do so otherwise").
+        pub fn suitability(&self, hello: &ClientHelloInfo<'_>) -> Option<Suitability> {
+            let scheme = self.scheme();
+            if !hello.signature_schemes.contains(&scheme)
+                || !usable_for_handshake(hello.version, scheme)
+            {
                 return None;
             }
+            if hello.version == DtlsVersion::Dtls12
+                && let (Some(group), Some(groups)) =
+                    (self.key_type.named_group(), hello.supported_groups)
+                && !groups.contains(&group)
+            {
+                return None;
+            }
+            let cert_schemes = hello.cert_schemes();
+            // In DTLS 1.2 the ECDSA values name only the hash (RFC 8446 §4.2.3:
+            // "the old semantics did not constrain the signing curve"), so the
+            // issuer's curve does not matter there.
+            let dtls12 = hello.version == DtlsVersion::Dtls12;
+            let chain_advertised = self.signatures.iter().all(|(alg, issuer)| {
+                alg.scheme(if dtls12 { None } else { *issuer })
+                    .is_some_and(|s| cert_schemes.contains(&s))
+            });
+            if !chain_advertised {
+                // each SHA-1 signature needs its own legacy scheme advertised
+                let sha1_unadvertised = self.signatures.iter().any(|(alg, _)| {
+                    alg.is_sha1() && !alg.scheme(None).is_some_and(|s| cert_schemes.contains(&s))
+                });
+                if sha1_unadvertised {
+                    return None;
+                }
+            }
+            let known_authority = hello
+                .certificate_authorities
+                .iter()
+                .any(|ca| self.names.iter().any(|n| n.as_slice() == ca.0));
+            Some(Suitability {
+                chain_advertised,
+                known_authority,
+            })
         }
-        let known_authority = hello
-            .certificate_authorities
-            .iter()
-            .any(|ca| self.names.iter().any(|n| n.as_slice() == ca.0));
-        Some(Suitability {
-            chain_advertised,
-            known_authority,
-        })
     }
 
     /// Signs `message` with the key's scheme.
@@ -356,20 +363,22 @@ impl CertifiedKey {
         self.key.sign(message).map_err(CertError::Crypto)
     }
 
-    /// The scheme and signature of a DTLS 1.3 CertificateVerify over
-    /// `transcript_hash` = Transcript-Hash(Handshake Context, Certificate)
-    /// (RFC 8446 §4.4.3), signed as `side`.
-    ///
-    /// # Errors
-    ///
-    /// As [`CertifiedKey::sign`].
-    pub fn sign_certificate_verify(
-        &self,
-        side: Side,
-        transcript_hash: &[u8],
-    ) -> Result<(SignatureScheme, Vec<u8>), CertError> {
-        let content = tls13_signed_content(side, transcript_hash);
-        Ok((self.scheme(), self.sign(&content)?))
+    internal! {
+        /// The scheme and signature of a DTLS 1.3 CertificateVerify over
+        /// `transcript_hash` = Transcript-Hash(Handshake Context, Certificate)
+        /// (RFC 8446 §4.4.3), signed as `side`.
+        ///
+        /// # Errors
+        ///
+        /// As [`CertifiedKey::sign`].
+        pub fn sign_certificate_verify(
+            &self,
+            side: Side,
+            transcript_hash: &[u8],
+        ) -> Result<(SignatureScheme, Vec<u8>), CertError> {
+            let content = tls13_signed_content(side, transcript_hash);
+            Ok((self.scheme(), self.sign(&content)?))
+        }
     }
 }
 
@@ -392,7 +401,9 @@ pub trait ResolvesServerCert: Send + Sync + fmt::Debug {
     fn resolve(&self, hello: &ClientHelloInfo<'_>) -> Option<Arc<CertifiedKey>>;
 }
 
-/// The best key of `keys` for `hello`: the largest [`Suitability`], the
+/// The best key of `keys` for `hello`: the one that fits best (the
+/// client's signature_algorithms, signature_algorithms_cert, the DTLS 1.2
+/// curves, certificate_authorities; RFC 8446 §4.4.2.2, RFC 8422 §5.3), the
 /// earliest on a tie (so the order of `keys` is the server's preference).
 /// `None` when none fits.
 pub fn choose_key<'k>(

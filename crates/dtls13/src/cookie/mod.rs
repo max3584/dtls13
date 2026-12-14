@@ -3,16 +3,25 @@
 //! address before it allocates anything for it. Sans-I/O: time is passed
 //! in, and nothing reads a clock or opens a socket.
 //!
-//! - [`CookieKeys::mint_dtls13`] / [`CookieKeys::verify_dtls13`]: the
-//!   `cookie` extension of a stateless HelloRetryRequest. It carries what
-//!   the server needs to continue when ClientHello2 arrives ([`HrrState`]):
-//!   the cipher suite, the `selected_group` of the HelloRetryRequest and
-//!   `Hash(ClientHello1)`, from which the transcript restarts (RFC 8446
-//!   §4.4.1, RFC 9846 §4.1; `ClientHello1Hash` and
-//!   `Transcript::after_hello_retry` in `dtls13::keys`).
-//! - [`CookieKeys::mint_dtls12`] / [`CookieKeys::verify_dtls12`]: the
-//!   cookie of a HelloVerifyRequest, bound to the ClientHello fields RFC
-//!   6347 §4.2.1 lists ([`ClientHelloParams`]).
+//! The `Acceptor` of `dtls13::server` mints and
+//! checks the cookies; this module has what it needs from the application:
+//!
+//! - [`CookieKeys`]: the keys that make and check cookies, rotated by hand
+//!   ([`CookieKeys::new`], [`CookieKeys::rotate`]) or derived per period from
+//!   a seed that several server instances share ([`CookieKeys::with_schedule`],
+//!   [`CookieSecret`]), with their [`CookieConfig`] (lifetime, clock skew,
+//!   rotation period);
+//! - [`ClientAddress`]: the address a cookie is bound to, from a
+//!   `SocketAddr` or opaque bytes;
+//! - [`UnixTime`]: the time cookies carry.
+//!
+//! The DTLS 1.3 cookie (the `cookie` extension of a stateless
+//! HelloRetryRequest) carries what the server needs to continue when
+//! ClientHello2 arrives: the cipher suite, the `selected_group` of the
+//! HelloRetryRequest and `Hash(ClientHello1)`, from which the transcript
+//! restarts (RFC 8446 §4.4.1, RFC 9846 §4.1). The DTLS 1.2 cookie (of a
+//! HelloVerifyRequest) is bound to the ClientHello fields RFC 6347 §4.2.1
+//! lists.
 //!
 //! Every cookie is bound to the client's IP address and port
 //! ([`ClientAddress`]), carries the time it was issued and the id of the
@@ -25,53 +34,36 @@
 //! instances).
 //!
 //! What to do with an invalid cookie depends on the version
-//! ([`Disposition::Invalid`]): DTLS 1.3 ends the handshake with
+//! ([`CookieError::is_invalid`]): DTLS 1.3 ends the handshake with
 //! illegal_parameter (RFC 9147 §5.1, MUST), DTLS 1.2 answers with a new
 //! HelloVerifyRequest (RFC 6347 §4.2.1, SHOULD). The client must not learn
 //! which check failed.
 //!
 //! # Example
 //!
-//! ```
-//! use std::net::SocketAddr;
+//! Keys shared by every instance of a server: each derives the same key per
+//! rotation period from one seed, so a cookie minted by one instance is
+//! accepted by another.
 //!
-//! use dtls13::codec::{CipherSuite, NamedGroup};
-//! use dtls13::cookie::{ClientAddress, CookieConfig, CookieError, CookieKeys, HrrState, UnixTime};
+//! ```
 //! # #[cfg(feature = "aws-lc-rs")]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let mut keys = CookieKeys::new(dtls13::crypto::aws_lc_rs::provider(), CookieConfig::default())?;
-//! let client = ClientAddress::from("198.51.100.7:40000".parse::<SocketAddr>()?);
-//! let now = UnixTime::from_secs(1_800_000_000);
+//! use std::time::{Duration, SystemTime};
 //!
-//! // ClientHello1 offered no X25519 share: ask for one, keep no state
-//! let ch1_hash = [0x5a; 32]; // Transcript::client_hello1_hash() in `dtls13::keys`
-//! let state = HrrState {
-//!     cipher_suite: CipherSuite::TLS_AES_128_GCM_SHA256,
-//!     selected_group: Some(NamedGroup::X25519),
-//!     client_hello1_hash: &ch1_hash,
-//!     extra: &[],
-//! };
-//! let mut cookie = [0u8; dtls13::cookie::MAX_DTLS13_COOKIE_LEN];
-//! let n = keys.mint_dtls13(now, &client, &state, &mut cookie)?;
-//! // ... HelloRetryRequest with this cookie; ClientHello2 echoes it ...
+//! use dtls13::cookie::{CookieConfig, CookieKeys, CookieSecret, UnixTime};
 //!
-//! let later = now.saturating_add_secs(1);
-//! assert_eq!(keys.verify_dtls13(later, &client, &cookie[..n])?, state);
-//!
-//! // from another port: refused (illegal_parameter in DTLS 1.3)
-//! let other = ClientAddress::from("198.51.100.7:40001".parse::<SocketAddr>()?);
-//! let e = keys.verify_dtls13(later, &other, &cookie[..n]).unwrap_err();
-//! assert_eq!(e, CookieError::BadTag);
-//! assert!(e.is_invalid());
-//!
-//! // after a rotation the previous key is still accepted, for the lifetime
-//! keys.rotate()?;
-//! assert!(keys.verify_dtls13(later, &client, &cookie[..n]).is_ok());
-//! let expired = now.saturating_add_secs(31);
-//! assert_eq!(keys.verify_dtls13(expired, &client, &cookie[..n]), Err(CookieError::Expired));
-//! // a second rotation drops it
-//! keys.rotate()?;
-//! assert_eq!(keys.verify_dtls13(later, &client, &cookie[..n]), Err(CookieError::UnknownKey));
+//! let provider = dtls13::crypto::aws_lc_rs::provider();
+//! // the same 32 bytes on every instance (from a secret store)
+//! let seed = CookieSecret::from_bytes([0x5a; 32]);
+//! let mut config = CookieConfig::default();
+//! config.rotation_period = Duration::from_secs(600);
+//! let now = UnixTime::from(SystemTime::now());
+//! let mut keys = CookieKeys::with_schedule(provider, config, &seed, now)?;
+//! assert!(keys.is_scheduled());
+//! // keys of other periods are derived on demand; `refresh` moves the
+//! // cached ones on (about once per period, for example from a timer)
+//! keys.refresh(now.saturating_add_secs(600))?;
+//! // then: Acceptor::with_config(server_config, CookiePolicy::Always(keys))
 //! # Ok(()) }
 //! # #[cfg(not(feature = "aws-lc-rs"))]
 //! # fn main() {}
@@ -109,10 +101,10 @@
 //!
 //! | What | Limit | Why |
 //! |---|---|---|
-//! | DTLS 1.3 cookie | 58 to 140 bytes ([`MIN_DTLS13_COOKIE_LEN`], [`MAX_DTLS13_COOKIE_LEN`]); anything else is refused before the MAC | RFC 8446 §4.2.2 allows `<1..2^16-1>` |
-//! | `extra` in a DTLS 1.3 cookie | 64 bytes ([`MAX_EXTRA_LEN`]) | Bounded cookie |
-//! | DTLS 1.2 cookie | 21 bytes ([`DTLS12_COOKIE_LEN`]) | RFC 6347 §4.2.1: up to 255 (32 for DTLS 1.0) |
-//! | Tag | 16 bytes of HMAC-SHA256 ([`TAG_LEN`]) | RFC 2104 §5 |
+//! | DTLS 1.3 cookie | 58 to 140 bytes; anything else is refused before the MAC | RFC 8446 §4.2.2 allows `<1..2^16-1>` |
+//! | Server data in a DTLS 1.3 cookie | 64 bytes | Bounded cookie |
+//! | DTLS 1.2 cookie | 21 bytes | RFC 6347 §4.2.1: up to 255 (32 for DTLS 1.0) |
+//! | Tag | 16 bytes of HMAC-SHA256 | RFC 2104 §5 |
 //! | Lifetime | 30 s by default, 1 s to 1 h | docs/DESIGN.md §5.1 |
 //! | Clock skew | 5 s by default, up to 60 s | Several instances |
 //! | Keys held | The current key and the previous one; on a schedule the generations around `now` are cached, others derived on demand | RFC 9147 §5.1 (overlapping lifetimes) |
@@ -122,6 +114,13 @@
 //! [RFC 6347]: https://www.rfc-editor.org/rfc/rfc6347
 
 #![forbid(unsafe_code)]
+// Most of this module serves the handshake only. A build without part of
+// the handshake (no `server`, no `client` or no `dtls12`) leaves some of it
+// without a caller; the full build checks that everything has one.
+#![cfg_attr(
+    not(all(feature = "server", feature = "client", feature = "dtls12")),
+    allow(dead_code, unused_imports)
+)]
 #![deny(missing_docs)]
 #![cfg_attr(
     not(test),
@@ -147,8 +146,11 @@ pub use config::{
     CookieConfig, DEFAULT_LIFETIME, DEFAULT_MAX_SKEW, DEFAULT_ROTATION_PERIOD, MAX_LIFETIME,
     MAX_ROTATION_PERIOD, MAX_SKEW_LIMIT,
 };
-pub use dtls12::{ClientHelloParams, DTLS12_COOKIE_LEN};
-pub use dtls13::{HrrState, MAX_DTLS13_COOKIE_LEN, MAX_EXTRA_LEN, MIN_DTLS13_COOKIE_LEN};
-pub use error::{CookieError, Disposition};
-pub use keys::{CookieKeys, CookieSecret, SECRET_LEN, TAG_LEN};
+internal_use!(dtls12::{ClientHelloParams, DTLS12_COOKIE_LEN});
+internal_use!(dtls13::{HrrState, MAX_DTLS13_COOKIE_LEN});
+internals_only_use!(dtls13::{MAX_EXTRA_LEN, MIN_DTLS13_COOKIE_LEN});
+pub use error::CookieError;
+internals_only_use!(error::Disposition);
+pub use keys::{CookieKeys, CookieSecret, SECRET_LEN};
+internals_only_use!(keys::TAG_LEN);
 pub use time::UnixTime;

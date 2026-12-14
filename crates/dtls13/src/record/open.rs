@@ -38,6 +38,7 @@ impl DatagramCursor {
 
     /// Whether the rest of the datagram was dropped: it could not be
     /// framed, a per-datagram cap was reached, or the layer failed.
+    #[cfg(feature = "unstable-internals")]
     pub fn is_stopped(&self) -> bool {
         self.done
     }

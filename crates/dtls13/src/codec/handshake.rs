@@ -264,6 +264,7 @@ impl<'a> HandshakeMessage<'a> {
     }
 
     /// The message type.
+    #[cfg(feature = "unstable-internals")]
     pub fn msg_type(&self) -> HandshakeType {
         use HandshakeType as T;
         match self {

@@ -11,7 +11,7 @@ use crate::codec::error::{DecodeError, DecodeErrorKind, EncodeError};
 /// sends before anything else looks at it. Encoding checks the bounds and
 /// rules of the specifications but not these caps, because a sender cannot
 /// know the peer's policy. Per-message-type size limits belong to the
-/// reassembly layer (`dtls13::fragment`).
+/// reassembly layer ([`ReassemblyLimits`](crate::fragment::ReassemblyLimits)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
@@ -19,8 +19,8 @@ pub struct Limits {
     pub max_extensions: usize,
     /// Most entries in a ClientHello `key_share` extension. Default 16.
     pub max_key_shares: usize,
-    /// Largest DTLSHandshake `length` accepted by
-    /// [`HandshakeFragment`](crate::codec::HandshakeFragment) decoding. Default
+    /// Largest DTLSHandshake `length` accepted when a handshake fragment
+    /// is decoded. Default
     /// 65536 bytes.
     pub max_handshake_len: usize,
 }

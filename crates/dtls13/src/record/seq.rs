@@ -35,6 +35,7 @@ impl SeqLen {
     }
 
     /// Whether the S bit is set for this width.
+    #[cfg(feature = "unstable-internals")]
     pub const fn s_bit(self) -> bool {
         matches!(self, Self::Sixteen)
     }

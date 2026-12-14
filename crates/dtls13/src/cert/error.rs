@@ -6,7 +6,9 @@ use std::sync::Arc;
 use crate::codec::{AlertDescription, DtlsVersion};
 use crate::crypto::CryptoError;
 
-/// What the caller does with a [`CertError`].
+/// What the caller does with a [`CertError`] (the tests check the mapping;
+/// the handshake decides by the variant).
+#[cfg(any(test, feature = "unstable-internals"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Disposition {
@@ -110,10 +112,11 @@ impl fmt::Display for OtherError {
 
 /// An error of certificate selection or verification.
 ///
-/// Errors about the peer's certificate or signature are
-/// [`Disposition::Fatal`] and name the alert of RFC 8446 §6.2 (and RFC
-/// 9846 §6.2) through [`CertError::alert`]. Configuration mistakes are
-/// [`Disposition::Refused`]. No error carries secret material.
+/// Errors about the peer's certificate or signature end the handshake and
+/// name the alert of RFC 8446 §6.2 (and RFC 9846 §6.2) through
+/// [`CertError::alert`]. Configuration mistakes ([`CertError::Config`])
+/// refuse a local call and have no alert. No error carries secret
+/// material.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum CertError {
@@ -191,18 +194,21 @@ pub enum CertError {
     AccessDenied,
     /// Another error, from a user-supplied verifier. certificate_unknown.
     Other(OtherError),
-    /// A configuration mistake. [`Disposition::Refused`].
+    /// A configuration mistake: a local call is refused.
     Config(ConfigError),
     /// A local signing failure. internal_error.
     Crypto(CryptoError),
 }
 
 impl CertError {
-    /// What the caller does with the error.
-    pub fn disposition(&self) -> Disposition {
-        match self {
-            Self::Config(_) => Disposition::Refused,
-            _ => Disposition::Fatal,
+    internal! {
+        /// What the caller does with the error.
+        #[cfg(any(test, feature = "unstable-internals"))]
+        pub fn disposition(&self) -> Disposition {
+            match self {
+                Self::Config(_) => Disposition::Refused,
+                _ => Disposition::Fatal,
+            }
         }
     }
 

@@ -17,8 +17,10 @@ libfuzzer-sys = "0.4"
 # arena for the rebuilt item slices in codec_rebuild
 bumpalo = "3"
 # the library with its default features (server, aws-lc-rs, webpki, mlkem,
-# dtls12) and the client
-dtls13 = { path = "../crates/dtls13", features = ["client"] }
+# dtls12), the client, and its internals (the codec, the record layer,
+# fragmentation and cookies are fuzzed directly; `unstable-internals` is not
+# part of the stable API)
+dtls13 = { path = "../crates/dtls13", features = ["client", "unstable-internals"] }
 # to compare with AWS-LC's own ML-KEM key check directly
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 

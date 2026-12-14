@@ -38,14 +38,15 @@ pub const DEFAULT_MAX_AHEAD_BYTES: usize = 8 * 1024;
 /// Finished), so a Finished that arrives first is still kept.
 pub const DEFAULT_MAX_MESSAGES_AHEAD: u16 = 8;
 
-/// Bounds on what a [`Reassembler`] buffers. Every buffer that grows with
-/// the peer's input is bounded by these (docs/DESIGN.md §5.4).
+/// Bounds on what a connection buffers of the peer's handshake messages.
+/// Every buffer that grows with the peer's input is bounded by these
+/// (docs/DESIGN.md §5.4).
 ///
 /// The memory a reassembler holds for message bodies is at most
 /// [`max_buffered_bytes`](Self::max_buffered_bytes), plus a fixed amount
 /// of bookkeeping per message (at most
 /// [`max_messages_ahead`](Self::max_messages_ahead) + 1 messages, each
-/// with at most [`MAX_RANGES_PER_MESSAGE`] ranges).
+/// with at most 32 ranges).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReassemblyLimits {
     default_max_len: usize,
@@ -153,24 +154,26 @@ impl ReassemblyLimits {
         self
     }
 
-    /// Checks the limits: no message limit above `2^24 - 1`, and room for
-    /// the largest message beside everything buffered ahead of it
-    /// (`largest_message_len + max_ahead_bytes <= max_buffered_bytes`),
-    /// so that the next expected message always fits and messages ahead
-    /// cannot crowd it out.
-    pub fn validate(&self) -> Result<(), FragmentError> {
-        let largest = self.largest_message_len();
-        if largest > MAX_HANDSHAKE_LEN {
-            return Err(FragmentError::InvalidConfig(
-                "a message length limit is above 2^24 - 1",
-            ));
+    internal! {
+        /// Checks the limits: no message limit above `2^24 - 1`, and room for
+        /// the largest message beside everything buffered ahead of it
+        /// (`largest_message_len + max_ahead_bytes <= max_buffered_bytes`),
+        /// so that the next expected message always fits and messages ahead
+        /// cannot crowd it out.
+        pub fn validate(&self) -> Result<(), FragmentError> {
+            let largest = self.largest_message_len();
+            if largest > MAX_HANDSHAKE_LEN {
+                return Err(FragmentError::InvalidConfig(
+                    "a message length limit is above 2^24 - 1",
+                ));
+            }
+            if largest.saturating_add(self.max_ahead_bytes) > self.max_buffered_bytes {
+                return Err(FragmentError::InvalidConfig(
+                    "largest message limit + max_ahead_bytes is above max_buffered_bytes",
+                ));
+            }
+            Ok(())
         }
-        if largest.saturating_add(self.max_ahead_bytes) > self.max_buffered_bytes {
-            return Err(FragmentError::InvalidConfig(
-                "largest message limit + max_ahead_bytes is above max_buffered_bytes",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -198,6 +201,7 @@ impl Message {
     /// message transcript is computed over the original TLS 1.3-style
     /// Handshake messages without the message_seq, fragment_offset, and
     /// fragment_length values").
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub fn tls_header(&self) -> [u8; 4] {
         let [a, b, c] = self.len24();
         [self.msg_type.0, a, b, c]
@@ -268,6 +272,7 @@ pub enum Push {
 
 impl Push {
     /// True for [`Push::Buffered`]: the record may be acknowledged.
+    #[cfg(feature = "unstable-internals")]
     pub fn is_buffered(&self) -> bool {
         matches!(self, Self::Buffered { .. })
     }
@@ -322,6 +327,7 @@ pub struct Reassembler {
 
 impl Reassembler {
     /// A reassembler that expects `message_seq` 0 first.
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub fn new(limits: ReassemblyLimits) -> Result<Self, FragmentError> {
         Self::starting_at(limits, 0)
     }
@@ -341,6 +347,7 @@ impl Reassembler {
     }
 
     /// The limits.
+    #[cfg(feature = "unstable-internals")]
     pub fn limits(&self) -> &ReassemblyLimits {
         &self.limits
     }
@@ -358,6 +365,7 @@ impl Reassembler {
     }
 
     /// The bytes of the bodies of messages past the next expected one.
+    #[cfg(feature = "unstable-internals")]
     pub fn ahead_bytes(&self) -> usize {
         self.slots
             .iter()
@@ -385,11 +393,13 @@ impl Reassembler {
     }
 
     /// True if nothing is buffered.
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
 
     /// The number of messages held (partial or complete).
+    #[cfg(feature = "unstable-internals")]
     pub fn messages(&self) -> usize {
         self.slots.len()
     }
@@ -447,6 +457,7 @@ impl Reassembler {
     }
 
     /// True after [`refuse_unprotected`](Self::refuse_unprotected).
+    #[cfg(feature = "unstable-internals")]
     pub fn refuses_unprotected(&self) -> bool {
         self.protected_only
     }

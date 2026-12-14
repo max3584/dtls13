@@ -7,10 +7,12 @@ use crate::codec::{ContentType, Encode, PlaintextRecord, ProtocolVersion, Unifie
 use crate::crypto::{AeadKey, CryptoError, SN_SAMPLE_LEN, SnMaskKey, TAG_LEN, Tls13Suite};
 use crate::keys::{OpenKey, ReadKeys, WriteKeys};
 
+#[cfg(feature = "unstable-internals")]
+use crate::record::config::ReadUsage;
 use crate::record::config::{
     KeyLimits, MAX_CIPHERTEXT_LEN_13, MAX_INNER_PLAINTEXT_LEN, MAX_PLAINTEXT_LEN, MAX_READ_EPOCHS,
-    MAX_SEND_EPOCH, MAX_SEQ_48, MAX_WRITE_EPOCHS, MIN_RECORD_SIZE_LIMIT, ReadUsage, RecordConfig,
-    SealOptions, Sealed, WriteUsage,
+    MAX_SEND_EPOCH, MAX_SEQ_48, MAX_WRITE_EPOCHS, MIN_RECORD_SIZE_LIMIT, RecordConfig, SealOptions,
+    Sealed, WriteUsage,
 };
 use crate::record::error::{Discard, Misuse, RecordError};
 use crate::record::inner::{OpenFailure, open_inner, seal_inner};
@@ -100,6 +102,53 @@ struct ReadEpoch {
 /// After a [`Disposition::Fatal`](crate::record::Disposition::Fatal) error the
 /// layer is spent: every call returns that error, except that an alert can
 /// still be sealed (to send the fatal alert, docs/DESIGN.md §5.7).
+///
+/// # Example
+///
+/// Keys come from the key schedule and are taken by value: a traffic
+/// secret gives its sealing keys once, so the record layer is the one owner
+/// of each epoch's sealing key and sequence numbers, and the AEAD key
+/// refuses any sequence number twice. Opening keys cannot seal.
+///
+/// ```
+/// # #[cfg(all(feature = "aws-lc-rs", feature = "unstable-internals"))]
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use dtls13::codec::ContentType;
+/// use dtls13::crypto::{aws_lc_rs, HashOutput, SharedSecret};
+/// use dtls13::keys::{KeySchedule, LabelPrefix, Side};
+/// use dtls13::record::{DatagramCursor, RecordConfig, RecordLayer13, SealOptions};
+///
+/// let suite = &aws_lc_rs::TLS13_AES_128_GCM_SHA256;
+/// # let shared = SharedSecret::new(&[7; 32])?;
+/// # let hello_hash = HashOutput::new(&[1; 32])?;
+/// let (_, secrets) = KeySchedule::new(suite, LabelPrefix::DTLS13)?.into_handshake(&shared, &hello_hash)?;
+/// let (mut write, read) = secrets.into_write_read(Side::Server);
+///
+/// // the server seals with its handshake keys (epoch 2)
+/// let mut server = RecordLayer13::new(suite, RecordConfig::default())?;
+/// server.install_write(write.write_keys()?)?;
+/// let mut datagram = [0u8; 1200];
+/// let sealed = server.seal(2, ContentType::HANDSHAKE, b"EncryptedExtensions", &SealOptions::default(), &mut datagram)?;
+///
+/// // a client opens it with the server's read keys
+/// # let (_, client_secrets) = KeySchedule::new(suite, LabelPrefix::DTLS13)?.into_handshake(&shared, &hello_hash)?;
+/// # let (_, server_secret) = client_secrets.into_write_read(Side::Client);
+/// let mut client = RecordLayer13::new(suite, RecordConfig::default())?;
+/// client.install_read(server_secret.read_keys()?)?;
+/// let datagram = &mut datagram[..sealed.len];
+/// let mut cursor = DatagramCursor::new();
+/// while let Some(record) = client.open_next(datagram, &mut cursor) {
+///     match record {
+///         Ok(opened) => assert_eq!(&datagram[opened.plaintext], b"EncryptedExtensions"),
+///         Err(e) if e.is_discard() => continue, // silently
+///         Err(e) => return Err(e.into()),      // close, with e.alert() if any
+///     }
+/// }
+/// # let _ = read;
+/// # Ok(()) }
+/// # #[cfg(not(all(feature = "aws-lc-rs", feature = "unstable-internals")))]
+/// # fn main() {}
+/// ```
 pub struct RecordLayer13 {
     suite: &'static Tls13Suite,
     limits: KeyLimits,
@@ -153,11 +202,13 @@ impl RecordLayer13 {
     }
 
     /// The cipher suite.
+    #[cfg(feature = "unstable-internals")]
     pub fn suite(&self) -> &'static Tls13Suite {
         self.suite
     }
 
     /// The fatal error that ended this layer, if any.
+    #[cfg(feature = "unstable-internals")]
     pub fn fatal_error(&self) -> Option<RecordError> {
         self.fatal
     }
@@ -297,16 +348,19 @@ impl RecordLayer13 {
     }
 
     /// Whether unprotected records are still passed through.
+    #[cfg(feature = "unstable-internals")]
     pub fn accepts_unprotected(&self) -> bool {
         self.unprotected_ok
     }
 
     /// The epochs with read keys, oldest first.
+    #[cfg(feature = "unstable-internals")]
     pub fn read_epochs(&self) -> impl Iterator<Item = u64> + '_ {
         self.read.iter().map(|r| r.epoch)
     }
 
     /// The epochs with write keys, oldest first; the last is the current.
+    #[cfg(feature = "unstable-internals")]
     pub fn write_epochs(&self) -> impl Iterator<Item = u64> + '_ {
         self.write.iter().map(|w| w.epoch)
     }
@@ -398,6 +452,7 @@ impl RecordLayer13 {
 
     /// The longest payload of a protected record that fits in `space`
     /// bytes (for example what is left of the path MTU) with `options`.
+    #[cfg(feature = "unstable-internals")]
     pub fn max_payload_within(&self, space: usize, options: &SealOptions) -> usize {
         self.max_payload(options)
             .min(space.saturating_sub(self.overhead(options)))
@@ -445,6 +500,7 @@ impl RecordLayer13 {
     }
 
     /// The usage of the opening keys of `epoch`.
+    #[cfg(feature = "unstable-internals")]
     pub fn read_usage(&self, epoch: u64) -> Option<ReadUsage> {
         self.read
             .iter()
@@ -722,6 +778,7 @@ impl RecordLayer13 {
     /// Opens every record of `datagram`: an iterator over
     /// [`RecordLayer13::open_next`]. To install keys between records, use
     /// `open_next` with a [`DatagramCursor`] instead.
+    #[cfg(feature = "unstable-internals")]
     pub fn open_datagram<'a>(&'a mut self, datagram: &'a mut [u8]) -> OpenDatagram13<'a> {
         OpenDatagram13 {
             layer: self,
@@ -972,19 +1029,23 @@ fn open_plaintext13(
 
 /// The records of one datagram, opened in order by a [`RecordLayer13`]
 /// ([`RecordLayer13::open_datagram`]).
+#[cfg(feature = "unstable-internals")]
 pub struct OpenDatagram13<'a> {
     layer: &'a mut RecordLayer13,
     datagram: &'a mut [u8],
     cursor: DatagramCursor,
 }
 
+#[cfg(feature = "unstable-internals")]
 impl OpenDatagram13<'_> {
     /// The datagram, with the records opened so far deprotected in place.
+    #[cfg(feature = "unstable-internals")]
     pub fn datagram(&self) -> &[u8] {
         self.datagram
     }
 }
 
+#[cfg(feature = "unstable-internals")]
 impl Iterator for OpenDatagram13<'_> {
     type Item = Result<Opened, RecordError>;
 
@@ -993,6 +1054,7 @@ impl Iterator for OpenDatagram13<'_> {
     }
 }
 
+#[cfg(feature = "unstable-internals")]
 impl fmt::Debug for OpenDatagram13<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenDatagram13")

@@ -1,6 +1,7 @@
 //! Splitting handshake messages into fragments (RFC 9147 §5.5, RFC 6347
 //! §4.2.3).
 
+#[cfg(any(test, feature = "unstable-internals"))]
 use core::ops::Range;
 
 use crate::codec::{HandshakeFragment, HandshakeType};
@@ -32,11 +33,13 @@ pub const HANDSHAKE_HEADER_LEN: usize = HandshakeFragment::HEADER_LEN;
 /// assert_eq!(covered, body.len());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[cfg(any(test, feature = "unstable-internals"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fragmenter {
     max_len: usize,
 }
 
+#[cfg(any(test, feature = "unstable-internals"))]
 impl Fragmenter {
     /// The smallest `max_len`: a header and one byte.
     pub const MIN_LEN: usize = HANDSHAKE_HEADER_LEN + 1;
@@ -54,6 +57,7 @@ impl Fragmenter {
     }
 
     /// The largest encoded fragment, header included.
+    #[cfg(feature = "unstable-internals")]
     pub fn max_len(&self) -> usize {
         self.max_len
     }
@@ -114,6 +118,7 @@ pub(crate) fn message_length(msg_type: HandshakeType, body: &[u8]) -> Result<u32
 }
 
 /// The fragments of one message, from [`Fragmenter`].
+#[cfg(any(test, feature = "unstable-internals"))]
 #[derive(Clone, Debug)]
 pub struct Fragments<'m> {
     msg_type: HandshakeType,
@@ -126,6 +131,7 @@ pub struct Fragments<'m> {
     empty_pending: bool,
 }
 
+#[cfg(any(test, feature = "unstable-internals"))]
 impl<'m> Iterator for Fragments<'m> {
     type Item = HandshakeFragment<'m>;
 
@@ -166,6 +172,7 @@ impl<'m> Iterator for Fragments<'m> {
     }
 }
 
+#[cfg(any(test, feature = "unstable-internals"))]
 impl ExactSizeIterator for Fragments<'_> {}
 
 #[cfg(test)]

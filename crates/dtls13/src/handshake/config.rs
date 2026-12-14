@@ -74,7 +74,7 @@ pub const DEFAULT_KEY_UPDATE_ANSWER_INTERVAL: Duration = Duration::from_secs(1);
 pub struct Limits {
     /// Reassembly of the client's handshake messages: the size of each
     /// message type, the bytes buffered, how far ahead
-    /// (`dtls13::fragment`).
+    /// ([`ReassemblyLimits`]).
     pub reassembly: ReassemblyLimits,
     /// Record numbers kept for ACKs (RFC 9147 §7).
     pub max_ack_records: usize,

@@ -13,13 +13,14 @@ use common::client::plaintext;
 use common::real_client::*;
 use common::server13::*;
 use common::*;
+use dtls13::client::ClientConfig;
 use dtls13::codec::{
     AlertDescription, CertificateRequest, CipherSuite, ContentType, Decode, Encode, Extension,
     Extensions, HandshakeFragment, HandshakeType, KeyShareEntry, List, NamedGroup, ProtocolVersion,
     RecordNumber, ServerHello, SignatureScheme,
 };
 use dtls13::keys::{EPOCH_APPLICATION, EPOCH_HANDSHAKE};
-use dtls13::server::{ClientConfig, Error};
+use dtls13::server::Error;
 
 fn config() -> Arc<ClientConfig> {
     Arc::new(

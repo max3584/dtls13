@@ -35,8 +35,9 @@ use std::time::Duration;
 use common::peer::{Process, UdpClient, UdpServer, client_key, client_verifier, fixtures};
 use common::real_client::{ALL_GROUPS, full_key, real_builder};
 use common::{FixedTime, NOW_UNIX};
+use dtls13::client::ClientConfigBuilder;
 use dtls13::codec::{CipherSuite, DtlsVersion, NamedGroup, SignatureScheme};
-use dtls13::server::{ClientConfigBuilder, Event, KeyUpdateDirection, ServerConfig};
+use dtls13::server::{Event, KeyUpdateDirection, ServerConfig};
 
 fn peer() -> Option<String> {
     let bin = std::env::var("PION_PEER").ok()?;
