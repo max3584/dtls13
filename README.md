@@ -134,6 +134,8 @@ There has been **no third-party security audit**. What there is:
   long weekly run (`.github/workflows/fuzz.yml`, `fuzz-long.yml`);
 - line coverage per module with thresholds that fail CI (`coverage` job,
   [docs/DESIGN.md §9.7](docs/DESIGN.md#97-coverage));
+- static analysis with CodeQL on every pull request and weekly
+  (`.github/workflows/codeql.yml`), and dependency updates by Dependabot;
 - interoperability in CI with independent implementations: OpenSSL 4.1,
   dimpl and webrtc-rs `dtls`, with more to come.
 

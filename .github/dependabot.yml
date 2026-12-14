@@ -1,0 +1,39 @@
+# Dependabot version updates (OpenSSF Scorecard "Dependency-Update-Tool").
+# Weekly, with minor and patch updates grouped per ecosystem to keep the
+# number of PRs small. Major updates (and 0.x minor updates, which cargo
+# treats as breaking) come as their own PRs. Every update PR is reviewed
+# like any other change: read the changelog of what moves before merging.
+version: 2
+updates:
+  # the workspace: crates/dtls13, crates/dtls13-sim
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        update-types: [minor, patch]
+  # separate workspaces with their own Cargo.lock
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: weekly
+    groups:
+      fuzz:
+        update-types: [minor, patch]
+  - package-ecosystem: cargo
+    directory: /interop
+    schedule:
+      interval: weekly
+    groups:
+      interop:
+        update-types: [minor, patch]
+  # actions are pinned by commit SHA; Dependabot updates the SHA and the
+  # version comment together
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        update-types: [minor, patch]
