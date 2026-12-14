@@ -2618,15 +2618,25 @@ DTLS 1.3 until a DTLS 1.2 server's first flight is taken; `key_update` is
     of its own (32 copies, 64 KiB; so that a trickle of forged
     ServerHello pieces cannot push out a Certificate that needs several
     retransmissions under loss: 22 of 10,000 simulated seeds stalled
-    with a shared table), into whole messages (at most 16 and 64 KiB,
-    one past the acknowledgement delay gives way at random; all counted
-    in `memory_usage`, which did not count them before the review).
-    Each new ServerHello or message tries the flights it completes,
-    newest first, and each retransmission of the server (a copy of a
-    message taken) the flights not tried yet, oldest first, at most once
-    per acknowledgement delay, first those all of whose messages came
-    again (the server resends its whole flight; a forger's copies come
-    again only if it replays them), then the others; 8 signature checks
+    with a shared table), into whole messages (at most 16 and 64 KiB;
+    all counted in `memory_usage`, which did not count them before the
+    review). A message is taken only at a message_seq its type can have
+    after a ServerHello at 0 or 1: nine **slots** (message_seq and type).
+    When the ServerHellos (16) or the messages are full, the newest of
+    each slot stays (a newcomer is the newest of its own; a ServerHello's
+    slot is its message_seq); of the others
+    one that did not come again gives way if there is one, one past the
+    acknowledgement delay at random, else any at random (when only the
+    newest are left, the bytes being full, any of them). Each new
+    ServerHello or message tries the flights it completes, newest first
+    but the ServerHellos that came again before the others, and each
+    retransmission of the server (a copy of a message taken) the
+    flights not tried yet, oldest first, at most once per
+    acknowledgement delay, first those all of whose messages came again
+    (the server resends its whole flight; a forger's copies come again
+    only if it replays them), then the others; in between, a copy that
+    marks a ServerHello or message as sent again for the first time
+    tries the flights all of whose messages came again; 8 signature checks
     per call (cheap refusals, a message that does not decode, do not
     count; 64 flights looked at at most), a flight refused is never
     checked again (1024 remembered). The final re-review starved the
@@ -2641,7 +2651,50 @@ DTLS 1.3 until a DTLS 1.2 server's first flight is taken; `key_update` is
     a forger who does not replay its own forgeries delays the server's
     flight by one retransmission at most; one who does, by one
     retransmission per 8 replayed forged flights (each refused once and
-    never again), and a forged message costs at most 8 signature checks (about 40 µs a forged ServerKeyExchange measured). The
+    never again), and a forged message costs at most 8 signature checks (about 40 µs a forged ServerKeyExchange measured).
+    The same probe still failed about 1 run in 20 (once in CI), with 12
+    or 24 triples per datagram. With the client's randomness fixed by
+    seed (the tests' `DeterministicProvider::seeded`), a failing run
+    replays exactly, and its trace showed three causes. The messages
+    gave way at random from one pool: the server's Certificate or
+    ServerHelloDone to its own later messages behind 24 forged ones (16
+    kept), its ServerHello to forged ServerHellos. The sweep of a
+    retransmission ran at the server's ServerHello, the first of its
+    copies, and the copies behind it, within the acknowledgement delay,
+    swept nothing: the flight waited for the next retransmission. And
+    the newest-first pass of a new message spent its checks (8, and 64
+    flights looked at) on forged ServerHellos taken after the server's.
+    Hence the three rules above. The newest of each slot stays:
+    forgeries that come before a message of the server's, copies of it
+    or of other messages, cannot push it out (those behind it push it
+    out at random, as before; then the server's next copy is the newest
+    again); the nine slots are fewer than the 16 messages, so a full
+    table always has an older one to give way. The ServerHellos and
+    messages that came again stay before the others, and those
+    ServerHellos are tried first by a new message: the server's, once
+    its retransmission came, is not behind forged ones taken after it.
+    The first mark of a copy sweeps the flights all of whose messages
+    came again: each entry is marked once, so it costs at most 8 more
+    signature checks per message, as a new message does. The limits are
+    those before: 16 ServerHellos, 16 messages and 64 KiB, 8 signature
+    checks and 64 flights looked at per call, a full sweep once per
+    acknowledgement delay. The newest-of-slot rule alone made the probe
+    pass (300 seeds, 12,000 runs); without the other two the tests
+    `the_server_s_flight_is_checked_once_all_of_it_came_again` and
+    `a_new_message_tries_the_server_hello_that_came_again_first` wait
+    one retransmission more (they fail). Before: 24 of 12,000 runs of
+    the probe failed, and
+    `forged_flights_ahead_of_the_server_s_do_not_starve_it_seeded`
+    replays 8 seeds that failed every time; after: none of 3,000 seeds
+    of the probe (120,000 runs), of 10,000 seeds each of four of its
+    cases (12, 24 and 40 triples between the server's ServerHello and
+    the rest, 12 before the whole flight) and of 1,000 runs of the test
+    with the real randomness. The
+    DTLS 1.3 client has no such sweep (each protected record is tried
+    with the keys of every candidate, and the kept records with each new
+    one, without a cap), and the DTLS 1.2 server takes the client's
+    flight 5 provisionally, one message at a time (§3.12 "As implemented
+    (M11)"): neither keeps candidates to combine, so neither changed. The
     flights are: a ServerHello at message_seq n, a
     Certificate at n+1, a ServerKeyExchange at n+2, a
     CertificateRequest perhaps, a ServerHelloDone. The ServerKeyExchange
