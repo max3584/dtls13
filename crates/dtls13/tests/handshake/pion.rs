@@ -174,13 +174,7 @@ fn serve(name: &str, case: ServerCase) {
         server.until("ping 1", Duration::from_secs(10), &mut pion, |s, _| {
             s.got("ping 1")
         });
-        // a KeyUpdate waits for the ACK of the session ticket (RFC 9147
-        // §8): try again until it goes
-        let end = std::time::Instant::now() + Duration::from_secs(5);
-        while server.key_update(true).is_err() {
-            assert!(std::time::Instant::now() < end, "{}", server.dump());
-            server.step(Duration::from_millis(20));
-        }
+        server.key_update_soon();
     }
     server.until(
         "pion's close",
@@ -465,10 +459,7 @@ fn connect(name: &str, case: ClientCase) {
     };
     ping(&mut client, &mut pion, 1);
     if case.client_key_update {
-        client
-            .conn
-            .key_update(std::time::Instant::now(), true)
-            .unwrap();
+        client.key_update_soon();
         client.until(
             "our KeyUpdate acknowledged",
             Duration::from_secs(10),

@@ -427,6 +427,18 @@ impl UdpServer {
         r
     }
 
+    /// A KeyUpdate requesting the client's, tried again until the server
+    /// may send one: it waits for the ACK of its last flight (the session
+    /// ticket; RFC 9147 §8).
+    pub fn key_update_soon(&mut self) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while let Err(e) = self.key_update(true) {
+            assert_eq!(e, dtls13::server::Error::KeyUpdateInProgress);
+            assert!(Instant::now() < end, "{}", self.dump());
+            self.step(Duration::from_millis(20));
+        }
+    }
+
     /// close_notify.
     pub fn close(&mut self) {
         let now = Instant::now();
@@ -615,6 +627,18 @@ impl UdpClient {
         self.step(Duration::from_millis(1));
         let n = self.conn.send(Instant::now(), data, &mut self.out).unwrap();
         let _ = self.socket.send(&self.out[..n]);
+    }
+
+    /// A KeyUpdate requesting the server's, tried again until the client
+    /// may send one: it waits for the ACK of its final flight (RFC 9147
+    /// §8).
+    pub fn key_update_soon(&mut self) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while let Err(e) = self.conn.key_update(Instant::now(), true) {
+            assert_eq!(e, dtls13::server::Error::KeyUpdateInProgress);
+            assert!(Instant::now() < end, "{}", self.dump());
+            self.step(Duration::from_millis(20));
+        }
     }
 
     pub fn close(&mut self) {

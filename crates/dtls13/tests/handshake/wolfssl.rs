@@ -180,13 +180,7 @@ fn serve(name: &str, case: ServerCase) {
         |s, _| !s.received.is_empty(),
     );
     if case.server_key_update {
-        // a KeyUpdate waits for the ACK of the session ticket (RFC 9147
-        // §8): try again until it goes
-        let end = Instant::now() + Duration::from_secs(5);
-        while server.key_update(true).is_err() {
-            assert!(Instant::now() < end, "{}", server.dump());
-            server.step(Duration::from_millis(20));
-        }
+        server.key_update_soon();
         let data = server.received[0].clone();
         server.send(&data);
     }
@@ -387,7 +381,7 @@ fn connect(name: &str, case: ClientCase) {
         |c, _| c.complete(),
     );
     if case.client_key_update {
-        client.conn.key_update(Instant::now(), true).unwrap();
+        client.key_update_soon();
         client.until(
             "our KeyUpdate acknowledged",
             Duration::from_secs(10),
