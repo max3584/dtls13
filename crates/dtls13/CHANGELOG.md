@@ -4,7 +4,7 @@ All notable changes to `dtls13` are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 the rules in docs/DESIGN.md ("Library hygiene").
 
-## 0.1.0 - 2026-12-14
+## 0.1.0 - 2026-12-15
 
 The first release on crates.io.
 
