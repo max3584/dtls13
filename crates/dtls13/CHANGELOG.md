@@ -4,7 +4,9 @@ All notable changes to `dtls13` are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 the rules in docs/DESIGN.md ("Library hygiene").
 
-## Unreleased
+## 0.1.0 - 2026-12-14
+
+The first release on crates.io.
 
 The library was a family of crates until M14; it is one crate now. The
 changes of each former crate are listed below under its module.
