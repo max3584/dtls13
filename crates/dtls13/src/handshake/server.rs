@@ -1183,6 +1183,21 @@ impl Connection13 {
     /// A complete message from the client; `epoch` is the epoch of the
     /// record that completed it.
     fn on_message(&mut self, now: Instant, msg: Message, epoch: u64) -> Result<(), Error> {
+        // the type first, the body after: a message that comes out of
+        // order is unexpected whatever its body holds (RFC 8446 §4: "a peer
+        // which receives a handshake message in an unexpected order MUST
+        // abort the handshake with an "unexpected_message" alert"), and the
+        // body of a message the state cannot take is never parsed
+        let expected = match self.state {
+            State::WaitCertificate => HandshakeType::CERTIFICATE,
+            State::WaitCertificateVerify => HandshakeType::CERTIFICATE_VERIFY,
+            State::WaitFinished => HandshakeType::FINISHED,
+            State::Established => HandshakeType::KEY_UPDATE,
+            State::Closed | State::Failed => return Ok(()),
+        };
+        if msg.msg_type != expected {
+            return Err(Error::unexpected("unexpected handshake message"));
+        }
         let decoded = HandshakeMessage::decode(
             DtlsVersion::Dtls13,
             msg.msg_type,

@@ -53,6 +53,10 @@ changes of each former crate are listed below under its module.
 
 ### Added
 
+- (M14) `examples/learning_sut.rs`: the system under test of the
+  state-machine learning with DTLS-Fuzzer (state-learning/,
+  docs/DESIGN.md §9.6).
+
 - (M14) The feature `unstable-internals`: the internals, reachable (and
   hidden from the documentation) for this repository's integration tests
   and fuzz targets. **Not part of the stable API**: semver does not apply
@@ -513,6 +517,13 @@ are listed under "Changed", not only "Added", because code matching on
   client's extra epoch-0 candidates.
 
 #### Changed
+
+- (M14) DTLS 1.3 server and client: a protected handshake message the
+  state cannot take is refused with unexpected_message by its type
+  before its body is decoded (RFC 8446 §4); one whose body did not
+  decode was refused with the decoding's alert (decode_error or
+  illegal_parameter). Found by state-machine learning (docs/DESIGN.md
+  §9.6).
 
 - `ServerConnection::send` is no longer limited by the MTU: a record
   carries up to the client's record_size_limit, else 2^14 bytes of data

@@ -1,0 +1,41 @@
+state-fuzzer-server
+
+# The dtls13 server, DTLS 1.3, client authentication: none.
+# Variables (-D): sut (the learning_sut binary), sl (this state-learning
+# directory), port, out (the output directory).
+
+# SUT
+-connect
+127.0.0.1:${port}
+-startWait
+600
+-responseWait
+100
+-protocol
+DTLS13
+-cmd
+${sut} server --listen 127.0.0.1:${port} --version 1.3 --cert ${sl}/keys/server_cert.pem --key ${sl}/keys/server_key.pem --client-auth none --client-ca ${sl}/keys/ca_cert.pem
+-sulConfig
+${sl}/configs/dtls13_server.config
+
+# learning
+-alphabet
+${sl}/alphabets/server_dtls13.xml
+-output
+${out}/server_dtls13_cert_none
+# the full handshakes first (state-learning/tests/): the paths with several
+# silent inputs in a row are too deep for random tests to find
+-equivalenceAlgorithms
+SAMPLED_TESTS,RANDOM_WP_METHOD,WP_METHOD
+-testFile
+${sl}/tests/server_dtls13
+-equivalenceQueryBound
+3000
+-randLength
+10
+-depth
+1
+-ceReruns
+3
+-seed
+1
