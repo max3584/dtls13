@@ -24,9 +24,6 @@ include = [
     "/LICENSE",
     "/Cargo.toml",
 ]
-# Nothing is published before the first release (docs/DESIGN.md, "Library
-# hygiene"). Remove this line for the first release.
-publish = false
 
 [dependencies]
 # Apache-2.0 OR MIT. Key material and secrets are wiped when they are

@@ -90,7 +90,7 @@ forwarding rules, but the crates are meant to be usable on their own.
 ## The crate
 
 `dtls13` is one crate, meant to be an ordinary dependency for any project and
-published on crates.io (nothing is published yet). Its public API is what
+published on crates.io (from 0.1.0). Its public API is what
 an application of a sans-I/O DTLS library needs; the layers under the
 handshake (the record layer, fragmentation and retransmission, the key
 schedule, the encoding of handshake messages) are internal. Cargo features

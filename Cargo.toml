@@ -7,7 +7,7 @@ members = ["crates/*"]
 exclude = ["fuzz", "interop"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 # MSRV: tested by the `msrv` job in .github/workflows/ci.yml; see docs/DESIGN.md
 rust-version = "1.88"

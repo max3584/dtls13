@@ -154,7 +154,7 @@ layout as it is now, §3.13 "As implemented (M14)" what changed.
 
 **One published crate (M14).** `dtls13` is the only crate that is
 published to crates.io, as an ordinary dependency for any project; its name
-is final. Nothing is published yet. The parts of the protocol are public
+is final. The first release is 0.1.0. The parts of the protocol are public
 modules of it, chosen with cargo features (§3.13). `dtls13-sim` stays a
 workspace crate for the tests and is not published; `interop/` and `fuzz/`
 are workspaces of their own and are not published either.
@@ -175,7 +175,8 @@ The rest of this section, up to the end of the table, is the plan of
 decision of 2026-12-13 (§11).
 
 All crates are meant to be published to crates.io and used as ordinary
-dependencies by any project. Nothing is published yet.
+dependencies by any project. (Superseded in M14: only `dtls13` is
+published, from 0.1.0.)
 
 Name check on crates.io (API `https://crates.io/api/v1/crates/<name>`,
 2026-12-09): `dtls13`, `dtls-codec`, `dtls-record`, `dtls-fragment`,
@@ -4136,8 +4137,7 @@ RFC 8446 §4.1.2, §4.4.1 (fetched 2026-12-10).
 ## 8. Library hygiene
 
 - **Publishing.** One crate, `dtls13`, is published (§3.1; decided on
-  2026-12-13, §11). Until the first release, `publish = false` guards
-  against accidents. `dtls13-sim`, `interop/` and `fuzz/` are never
+  2026-12-13, §11), from 0.1.0. `dtls13-sim`, `interop/` and `fuzz/` are never
   published.
 - **Semver.** 0.x until the server and client APIs have been used by rproxy and
   one other user. In 0.x, a breaking change bumps the minor version and
@@ -5111,9 +5111,11 @@ Each step is one pull request (or a few small ones), with its tests.
     rproxy's upstream DTLS. (DTLS 1.3 and DTLS 1.2 done: §3.12, "As
     implemented (M13)"; §3.11; §9.5.)
 14. **M14 hardening.** Coverage threshold, long fuzzing, wolfSSL interop,
-    state-machine learning tools, first crates.io release. (Progress: the
-    library is one crate, `dtls13`, with the former crates as modules,
-    before the first release: §3.13, "As implemented (M14)"; §11.)
+    state-machine learning tools, first crates.io release. (Done: one
+    crate, `dtls13`, with the former crates as modules, §3.13 "As
+    implemented (M14)", §11; coverage thresholds §9.7; fuzzing in CI §9.3;
+    wolfSSL and pion/dtls interop §9.5; state-machine learning §9.6;
+    released as 0.1.0.)
 15. **Later.** Connection IDs; SecP256r1MLKEM768 and SecP384r1MLKEM1024;
     `dtls13-tokio`; resumption if needed.
 
