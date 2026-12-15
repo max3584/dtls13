@@ -63,3 +63,14 @@ Use the default rustfmt settings. Public items need doc comments
 
 User-visible changes get a line in `crates/dtls13/CHANGELOG.md` under
 "Unreleased" (see "Library hygiene" in the design).
+
+## Releases
+
+1. A pull request sets the version in the workspace `Cargo.toml` (and the
+   lock files) and turns "Unreleased" in the changelog into the version and
+   date.
+2. After it is merged and main's CI is green, tag that commit on main:
+   `git tag -a vX.Y.Z -m "dtls13 X.Y.Z"` and push the tag.
+3. `.github/workflows/release.yml` checks that the tag matches the crate's
+   version and is on main, and publishes to crates.io with Trusted
+   Publishing (no stored token). Then write the GitHub release.

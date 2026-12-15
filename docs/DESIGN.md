@@ -4138,7 +4138,10 @@ RFC 8446 §4.1.2, §4.4.1 (fetched 2026-12-10).
 
 - **Publishing.** One crate, `dtls13`, is published (§3.1; decided on
   2026-12-13, §11), from 0.1.0. `dtls13-sim`, `interop/` and `fuzz/` are never
-  published.
+  published. 0.1.0 was published by hand; later versions are published by
+  `.github/workflows/release.yml` on a version tag, with crates.io Trusted
+  Publishing (GitHub's OIDC token exchanged for a short-lived crates.io
+  token; the environment `crates-io`). The steps are in CONTRIBUTING.md.
 - **Semver.** 0.x until the server and client APIs have been used by rproxy and
   one other user. In 0.x, a breaking change bumps the minor version and
   anything else bumps the patch. With one published crate there is one

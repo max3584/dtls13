@@ -1,0 +1,58 @@
+name: Release
+
+# Publishes `dtls13` to crates.io when a version tag (`v*`) is pushed, with
+# crates.io Trusted Publishing: rust-lang/crates-io-auth-action (MIT OR
+# Apache-2.0) exchanges this job's OIDC token for a short-lived crates.io
+# token, which its post step revokes. No long-lived token is stored. The
+# crate's Trusted Publishing settings on crates.io name this repository,
+# this file (release.yml) and the environment `crates-io`.
+#
+# How to release: merge the PR that sets the version in Cargo.toml and the
+# CHANGELOG, then tag that commit on main (`git tag -a vX.Y.Z` and push the
+# tag). The job checks that the tag matches the crate's version and that the
+# tagged commit is on main before publishing.
+# Actions are pinned by commit SHA, with the version in a comment.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      # for the crates.io Trusted Publishing token exchange
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # the whole history, to check that the tag is on main
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Check the tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "dtls13") | .version')
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match dtls13 $version"
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$TAG is not on main"
+            exit 1
+          fi
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked -p dtls13
