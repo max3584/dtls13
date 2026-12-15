@@ -54,7 +54,7 @@ networks (chosen and seeded random loss).
   reads each datagram into an 8192-byte buffer (`INBOUND_BUFFER_SIZE`),
   so it loses records longer than that; the test waits only for the
   echoes that fit.
-- **webrtc-rs 0.17.3 misparses a record that holds a partial handshake
+- **webrtc-rs 0.17.3 and 0.17.4 misparse a record that holds a partial handshake
   fragment followed by another fragment**: `FragmentBuffer::push`
   (`src/fragment_buffer/mod.rs`) ends each fragment at the handshake
   header plus the *message* length, not the fragment_length, so the
