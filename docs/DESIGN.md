@@ -4957,17 +4957,18 @@ OpenSSL, wolfSSL and pion cover it.
 
 **Results** (December 2026; at least two workflow runs per
 configuration learned the same machines, up to the names of states; no
-non-determinism on the runners; DTLS 1.2 times are of single-threaded
-runs for the server, four threads for the client):
+non-determinism on the runners; DTLS 1.2 with four threads of random
+tests; one thread took 4.9 to 5.3 hours for the DTLS 1.2 server and
+learned the same machines):
 
 | configuration | states | tests | hours |
 | --- | --- | --- | --- |
 | server, DTLS 1.3, no client certificate | 5 | 3531 | 2.8 |
 | server, DTLS 1.3, optional client certificate | 9 | 4139 | 3.3 |
 | server, DTLS 1.3, required client certificate | 9 | 4079 | 3.3 |
-| server, DTLS 1.2, no client certificate | 11 | 5518 | 4.9 |
-| server, DTLS 1.2, optional client certificate | 16 | 5901 | 5.2 |
-| server, DTLS 1.2, required client certificate | 18 | 5990 | 5.3 |
+| server, DTLS 1.2, no client certificate | 11 | 14256 | 0.9 |
+| server, DTLS 1.2, optional client certificate | 16 | 15956 | 1.1 |
+| server, DTLS 1.2, required client certificate | 18 | 16312 | 1.2 |
 | client, DTLS 1.3, with a client certificate | 16 | 10679 | 3.4 |
 | client, DTLS 1.3, without | 16 | 10679 | 3.4 |
 | client, DTLS 1.2, with a client certificate (no HelloVerifyRequest) | 10 | 14364 | 0.6 |

@@ -31,10 +31,6 @@ on:
     # weekly
     - cron: "23 2 * * 0"
   workflow_dispatch:
-  # TEMPORARY: to try the workflow on its pull request branch (a
-  # workflow_dispatch needs the file on main first); removed before merging
-  push:
-    branches: [m14-state-learning]
 
 permissions:
   contents: read
