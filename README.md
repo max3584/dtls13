@@ -77,7 +77,7 @@ forwarding rules, but the crates are meant to be usable on their own.
 - **No home-made cryptography.** AEAD, ECDHE, ECDSA, Ed25519 and ML-KEM come
   from a vetted provider ([aws-lc-rs]). This project implements the protocol
   around them.
-- **Small crates.** Each part of the protocol is its own crate with its own
+- **Small modules.** Each part of the protocol is its own module with its own
   tests, so it can be read, reviewed, fuzzed and changed alone.
 - **Sans-I/O.** No sockets, no clock, no async runtime. You feed datagrams
   and time in, and poll datagrams and events out.
@@ -145,6 +145,16 @@ There has been **no third-party security audit**. What there is:
   ([interop/README.md](interop/README.md)).
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
+
+## Getting it, feedback and contributing
+
+Add it with `cargo add dtls13` ([crates.io](https://crates.io/crates/dtls13);
+API documentation on [docs.rs](https://docs.rs/dtls13)). Report bugs and
+request features in [GitHub Issues](https://github.com/max3584/dtls13/issues);
+questions and ideas go to
+[Discussions](https://github.com/max3584/dtls13/discussions). Report
+vulnerabilities privately as described in [SECURITY.md](SECURITY.md). How to
+contribute is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## References and licensing
 

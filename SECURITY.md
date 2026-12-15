@@ -36,14 +36,15 @@ please send a reminder on the same report.
 
 ## Supported versions
 
-The crate is at 0.x and nothing is published on crates.io yet. Only the
-latest release gets security fixes; until the first release, that is the
-`main` branch. Older 0.x releases are not patched: upgrade to the latest
+The crate is at 0.x on [crates.io](https://crates.io/crates/dtls13) (the
+first release, 0.1.0, came out on 2026-12-15). Only the latest release gets
+security fixes. Older 0.x releases are not patched: upgrade to the latest
 one.
 
 | Version | Supported |
 |---|---|
-| latest 0.x release (until the first: `main`) | yes |
+| latest 0.x release (now 0.1.x) | yes |
+| `main` | best effort |
 | older 0.x releases | no |
 
 ## Scope
