@@ -140,6 +140,9 @@ jobs:
     timeout-minutes: 355
     strategy:
       fail-fast: false
+      # at most 3 at once: the account shares 20 concurrent jobs across all its
+      # repositories, and these run for hours (see fuzz-long.yml)
+      max-parallel: 3
       matrix:
         config:
           - server_dtls13_cert_none

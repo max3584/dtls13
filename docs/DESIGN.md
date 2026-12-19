@@ -4479,8 +4479,9 @@ needs a nightly toolchain (cargo-fuzz), which is separate from the MSRV.
 
 **As implemented (M14).** `.github/workflows/fuzz.yml` builds all targets
 once (ASan and debug assertions) and runs each for 90 seconds in a matrix on
-every pull request and push to main; `fuzz-long.yml` runs each for up to
-about 5.5 hours, weekly and on demand, and keeps the minimised corpus of
+every pull request and push to main; `fuzz-long.yml` runs each for an hour
+weekly (up to about 5.5 hours on demand), at most 4 targets at once so that
+the account's 20 concurrent jobs stay mostly free for other CI, and keeps the minimised corpus of
 each target in the Actions cache, which the short run reads. A crash, leak,
 timeout or out-of-memory fails the job and uploads the input as an
 artifact. The commands are in `.github/scripts/fuzz.sh`.
