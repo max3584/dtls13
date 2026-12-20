@@ -64,6 +64,15 @@ Use the default rustfmt settings. Public items need doc comments
 User-visible changes get a line in `crates/dtls13/CHANGELOG.md` under
 "Unreleased" (see "Library hygiene" in the design).
 
+## Review
+
+Every pull request to `main` gets an automatic review from GitHub Copilot,
+again on each new push (a repository ruleset). Its approval may count as a
+review, but it is no substitute for reading the change: the maintainer still
+reviews every pull request, and the CI checks above must all pass. Copilot
+does not review lock files, so dependency updates that only touch
+`Cargo.lock` or `go.sum` are reviewed by reading the upstream changes.
+
 ## Releases
 
 1. A pull request sets the version in the workspace `Cargo.toml` (and the

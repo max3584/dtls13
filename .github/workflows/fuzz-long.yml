@@ -1,7 +1,11 @@
 name: Fuzz (long)
 
-# The long fuzz run: every target in fuzz/ for up to about 5.5 hours, one
-# job per target, weekly and on demand (docs/DESIGN.md §9.3). Each job
+# The long fuzz run: every target in fuzz/ for an hour (up to about 5.5 hours
+# on demand), one job per target, weekly and on demand (docs/DESIGN.md §9.3).
+# At most 4 jobs run at once: the account shares 20 concurrent jobs across
+# all its repositories, and 19 targets at once for 5.5 hours held the other
+# repositories' CI in the queue (2026-12-19). 19 targets in batches of 4 take
+# about 5 hours. Each job
 # starts from the corpus of the last run (actions/cache) and fuzz/seeds/,
 # minimises the corpus with libFuzzer's -merge=1 and caches it again, also
 # after a crash. The short run on pull requests (fuzz.yml) reads the same
@@ -26,7 +30,7 @@ on:
       seconds:
         description: Seconds per target (at most 19500, the job limit is 6 hours)
         required: false
-        default: "19500"
+        default: "3600"
 
 permissions:
   contents: read
@@ -49,6 +53,8 @@ jobs:
     timeout-minutes: 355
     strategy:
       fail-fast: false
+      # see the top: keep most of the account's concurrent jobs free
+      max-parallel: 4
       matrix:
         target: ${{ fromJSON(needs.build.outputs.targets) }}
     env:
@@ -68,7 +74,7 @@ jobs:
           restore-keys: fuzz-corpus-${{ matrix.target }}-
       - name: fuzz
         run: |
-          seconds="${SECONDS_INPUT:-19500}"
+          seconds="${SECONDS_INPUT:-3600}"
           case "$seconds" in
             ''|*[!0-9]*) echo "::error::seconds must be a number"; exit 1 ;;
           esac
